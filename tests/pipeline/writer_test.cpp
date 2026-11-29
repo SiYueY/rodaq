@@ -120,7 +120,7 @@ protected:
         limits.max_streams = 2;
         limits.max_descriptors = 4;
         return pipeline::RecordingSegment::prepare(
-            std::move(identity), {1, 2}, envelope(), limits, *capacity_, 65536, 100);
+            std::move(identity), {1, 2}, envelope(), limits, *capacity_, 1016384, 100);
     }
 
     pipeline::DescriptorRef make_descriptor(rodaq::StreamId stream, std::uint64_t id) {

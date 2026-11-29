@@ -824,14 +824,29 @@ void TaskService::State::start_reset(
             StatusCode fail = StatusCode::Ok;
             std::size_t deleted_count = 0;
             std::size_t failed_count = 0;
+            std::string diagnostic;
+            const auto remember = [&](StatusCode code, std::string_view message) noexcept {
+                if (fail != StatusCode::Ok) {
+                    return;
+                }
+                fail = code;
+                try {
+                    diagnostic.assign(message.substr(0, 512));
+                } catch (...) {
+                    // Preserve the first status even if diagnostic allocation fails.
+                }
+            };
 
             try {
                 if (!data.reset_targets || !data.delete_for_reset) {
-                    fail = StatusCode::Unavailable;
+                    remember(StatusCode::Unavailable, "Reset backend unavailable");
                 } else {
                     auto targets = data.reset_targets(entry->id);
                     if (!targets.ok()) {
-                        fail = targets.status().code();
+                        remember(
+                            targets.status().code(), targets.status().message().empty()
+                                                         ? "Reset target selection failed"
+                                                         : targets.status().message());
                     } else {
                         const auto deadline = std::chrono::steady_clock::now() +
                                               owner->options->execution->native_timeout;
@@ -841,31 +856,33 @@ void TaskService::State::start_reset(
                                 ++deleted_count;
                             } else {
                                 ++failed_count;
-                                if (fail == StatusCode::Ok) {
-                                    fail = res.status().code();
-                                }
+                                remember(
+                                    res.status().code(), res.status().message().empty()
+                                                             ? "Reset target deletion failed"
+                                                             : res.status().message());
                             }
                         }
                     }
                 }
             } catch (const std::bad_alloc&) {
-                fail = StatusCode::ResourceExhausted;
+                remember(StatusCode::ResourceExhausted, "Reset resource exhausted");
                 ++failed_count;
             } catch (...) {
-                fail = StatusCode::Internal;
+                remember(StatusCode::Internal, "Reset internal failure");
                 ++failed_count;
             }
 
             std::lock_guard<std::mutex> lock(entry->control_mutex);
             entry->resetting = false;
-            entry->recording_base_ns = 0;
-            entry->last_data_impact = DataImpact::None;
             if (entry->current_operation &&
                 entry->current_operation->operation_id == operation_id &&
                 !task::is_terminal(entry->current_operation->state)) {
                 entry->current_operation->terminal_at = task::control_wall_now();
                 entry->current_operation->data_impact = DataImpact::None;
+                entry->current_operation->diagnostic = std::move(diagnostic);
                 if (fail == StatusCode::Ok && failed_count == 0) {
+                    entry->recording_base_ns = 0;
+                    entry->last_data_impact = DataImpact::None;
                     entry->current_operation->state = OperationState::Succeeded;
                     entry->current_operation->status_code = StatusCode::Ok;
                 } else if (deleted_count > 0 && failed_count > 0) {

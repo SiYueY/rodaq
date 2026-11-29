@@ -82,7 +82,7 @@ protected:
         manifest_limits.max_descriptors = 8;
         manifest_limits.max_streams = 1;
         auto segment = pipeline::RecordingSegment::prepare(
-            std::move(identity), {1}, limits, manifest_limits, *volume_, 10000, 100);
+            std::move(identity), {1}, limits, manifest_limits, *volume_, 108192, 100);
         ASSERT_TRUE(segment.ok());
         stream_.segment = std::move(segment.value());
 

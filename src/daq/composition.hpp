@@ -25,7 +25,7 @@ struct ResourceProfile {
     std::string name;
     pipeline::InstanceLimits instance;
     storage::PrepareConfig storage{};
-    std::uint64_t segment_reservation_bytes{640ull * 1024 * 1024};
+    std::uint64_t segment_reservation_bytes{513ull * 1024 * 1024};
     data::ManifestLimits manifest;
     std::uint32_t max_prepared_descriptors{1024};
 };

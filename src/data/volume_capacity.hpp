@@ -10,7 +10,7 @@ namespace rodaq::data {
 
 struct VolumeCapacityOptions {
     std::uint64_t max_managed_bytes{64ull * 1024 * 1024 * 1024};
-    std::uint64_t max_commit_bytes{64ull * 1024 * 1024};
+    std::uint64_t max_commit_bytes{2ull * 1024 * 1024 * 1024};
     std::uint64_t stop_free_bytes{64ull * 1024 * 1024};
     std::uint64_t space_sample_max_age_ns{2000000000};
     std::uint32_t max_segments{64};

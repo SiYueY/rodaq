@@ -424,10 +424,6 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
                 !read_opt_int(p, "max_prepared_descriptors", profile.max_prepared_descriptors)) {
                 return Status(StatusCode::InvalidArgument, "invalid daq profile setting");
             }
-            if (!has_explicit_res) {
-                profile.segment_reservation_bytes =
-                    profile.max_segment_physical_bytes + (profile.max_segment_physical_bytes / 4);
-            }
             if (profile.max_segment_input_bytes > profile.max_segment_physical_bytes) {
                 profile.max_segment_input_bytes = profile.max_segment_physical_bytes;
             }
@@ -440,9 +436,13 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
             if (profile.max_logical_bytes > profile.payload_pool_bytes) {
                 profile.max_logical_bytes = profile.payload_pool_bytes;
             }
-            if (profile.max_manifest_bytes > profile.max_segment_physical_bytes / 4) {
-                profile.max_manifest_bytes =
-                    std::max<std::uint64_t>(4096, profile.max_segment_physical_bytes / 16);
+            if (!has_explicit_res) {
+                if (profile.max_manifest_bytes > std::numeric_limits<std::uint64_t>::max() -
+                                                     profile.max_segment_physical_bytes) {
+                    return Status(StatusCode::InvalidArgument, "profile reservation overflow");
+                }
+                profile.segment_reservation_bytes =
+                    profile.max_segment_physical_bytes + profile.max_manifest_bytes;
             }
             opts.profiles.push_back(std::move(profile));
         }

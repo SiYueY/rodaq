@@ -42,7 +42,7 @@ struct DaqResourceProfile {
     // Hard bound on backend file bytes, including seal-time format overhead.
     std::uint64_t max_segment_physical_bytes{512ull * 1024 * 1024};
     // Must cover the hard backend bound plus the full Manifest byte budget.
-    std::uint64_t segment_reservation_bytes{640ull * 1024 * 1024};
+    std::uint64_t segment_reservation_bytes{513ull * 1024 * 1024};
     std::uint64_t max_segment_records{1000000};
     std::uint64_t max_segment_input_bytes{512ull * 1024 * 1024};
     std::uint32_t max_batch_records{256};
@@ -58,7 +58,7 @@ struct DaqResourceProfile {
 struct DaqVolumePolicy {
     std::string name{"local"};
     std::uint64_t max_managed_bytes{64ull * 1024 * 1024 * 1024};
-    std::uint64_t max_commit_bytes{64ull * 1024 * 1024};
+    std::uint64_t max_commit_bytes{2ull * 1024 * 1024 * 1024};
     std::uint64_t stop_free_bytes{64ull * 1024 * 1024};
     std::uint64_t low_free_bytes{128ull * 1024 * 1024};
     std::uint64_t recovery_free_bytes{256ull * 1024 * 1024};

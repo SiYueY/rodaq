@@ -1,6 +1,8 @@
 #include "runtime_fixture.hpp"
 
 #ifdef RODAQ_MCAP_PACKAGE
+#include <rodaq/daq/runtime.hpp>
+
 #include <map>
 #include <set>
 
@@ -85,6 +87,116 @@ TEST_F(Ros2Runtime, SeparatelyInstalledCustomMessageRecordsWithoutCompiledMessag
         ++count;
     }
     EXPECT_EQ(count, data.value().coverage[0].written);
+}
+
+TEST_F(Ros2Runtime, DefaultResourceProfileRecordsAndRotates) {
+    library.reset();
+    ASSERT_TRUE(manager->shutdown(soon()).ok());
+    manager.reset();
+    fs::copy(RODAQ_MCAP_PACKAGE, root / "packages/mcap", fs::copy_options::recursive);
+    fs::create_directory(root / "state");
+    fs::create_directory(root / "volume");
+    DaqOpenOptions options;
+    options.state_root = root / "state";
+    options.volume_root = root / "volume";
+    options.mode = DaqOpenMode::Initialize;
+    options.plugin_search_paths = {root / "packages"};
+    options.qualified_runtime_profile_id = "default-profile-test";
+    options.profiles.emplace_back();
+    options.profiles.front().name = "default";
+    options.allowed_backends = {
+        {"com.rodaq.acquisition.ros2", "1.0.0", BackendRole::Acquisition, "",
+         SupportStatus::Required, QualificationStatus::Qualified},
+        {"com.rodaq.storage.mcap", "1.0.0", BackendRole::Storage, "mcap", SupportStatus::Required,
+         QualificationStatus::Qualified}};
+    auto opened = DaqRuntime::open(std::move(options));
+    ASSERT_TRUE(opened.ok()) << opened.status().message();
+    struct RuntimeGuard {
+        std::unique_ptr<DaqRuntime> runtime;
+        ~RuntimeGuard() {
+            if (runtime) {
+                EXPECT_TRUE(runtime->shutdown(std::chrono::steady_clock::now() + 10s).ok());
+            }
+        }
+    } guard{std::move(opened.value())};
+    auto& runtime = *guard.runtime;
+
+    TaskConfig task;
+    task.name = "Default profile rotation";
+    task.segment_policy.max_duration = 200ms;
+    PipelineConfig pipeline;
+    pipeline.resource_profile = "default";
+    pipeline.output_root = "local";
+    pipeline.acquisition = {"com.rodaq.acquisition.ros2", "1.0.0", config().dump()};
+    pipeline.storage = {"com.rodaq.storage.mcap", "1.0.0", R"({"format_version":"1.0"})"};
+    pipeline.streams = {{0, "s0", {}, ReadinessPolicy::EntryReady}};
+    task.pipelines.push_back(std::move(pipeline));
+    auto created = runtime.tasks().create_task(task, {"create"});
+    ASSERT_TRUE(created.ok()) << created.status().message();
+    const auto id = created.value();
+    const auto wait = [&](OperationId operation) {
+        const auto end = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < end) {
+            auto result = runtime.tasks().get_operation(id, operation);
+            if (!result.ok()) {
+                return false;
+            }
+            if (result.value().state == OperationState::Succeeded) {
+                return true;
+            }
+            if (result.value().state == OperationState::Failed) {
+                ADD_FAILURE() << static_cast<int>(result.value().status_code) << " "
+                              << result.value().diagnostic;
+                return false;
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+        return false;
+    };
+    auto start = runtime.tasks().start(id, {"start"}, {true, 1});
+    ASSERT_TRUE(start.ok());
+    ASSERT_TRUE(wait(start.value()));
+    auto publisher = node->create_generic_publisher(
+        "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(100).reliable());
+    ASSERT_TRUE(connected(publisher));
+    DataQuery query;
+    query.task_id = id;
+    const auto end = std::chrono::steady_clock::now() + 4s;
+    while (runtime.data().query_data(query).value().items.size() < 2 &&
+           std::chrono::steady_clock::now() < end) {
+        publish(publisher);
+        ASSERT_TRUE(runtime.observe().ok());
+        std::this_thread::sleep_for(10ms);
+    }
+    ASSERT_GE(runtime.data().query_data(query).value().items.size(), 2U);
+    auto stop = runtime.tasks().stop(id, {"stop"}, {true, 2});
+    ASSERT_TRUE(stop.ok());
+    ASSERT_TRUE(wait(stop.value()));
+    auto page = runtime.data().query_data(query);
+    ASSERT_TRUE(page.ok());
+    ASSERT_GE(page.value().items.size(), 2U);
+    for (const auto& item : page.value().items) {
+        auto info = runtime.data().get_data(item.data_id);
+        ASSERT_TRUE(info.ok());
+        ASSERT_EQ(info.value().coverage.size(), 1U);
+        EXPECT_EQ(item.data_impact, DataImpact::None);
+        const auto& coverage = info.value().coverage.front();
+        EXPECT_GT(coverage.written, 0U);
+        EXPECT_EQ(coverage.accepted, coverage.written);
+        EXPECT_EQ(coverage.unknown, 0U);
+        EXPECT_EQ(coverage.known_failed, 0U);
+        ASSERT_EQ(info.value().files.size(), 1U);
+        const auto file = root / "volume/.rodaq/data" / std::to_string(item.segment_id) /
+                          info.value().files.front().display_name;
+        mcap::McapReader reader;
+        ASSERT_TRUE(reader.open(file.string()).ok());
+        std::uint64_t count = 0;
+        for (const auto& message : reader.readMessages()) {
+            EXPECT_EQ(message.schema->name, "std_msgs/msg/String");
+            ++count;
+        }
+        EXPECT_EQ(count, coverage.written);
+    }
 }
 
 TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead) {

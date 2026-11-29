@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <fstream>
 #include <future>
+#include <limits>
 #include <stdexcept>
 #include <mutex>
 #include <string>
@@ -91,6 +92,52 @@ TEST(ServerConfigTest, ParsesDefaultsAndRejectsNonLoopbackOrUnknownFields) {
         }
     })");
     EXPECT_FALSE(bad_timeout.ok());
+}
+
+TEST(ServerConfigTest, DerivesReservationFromFullManifestBudgetWithoutOverflow) {
+    TempDir dir("deployment-capacity");
+    const auto path = dir.path / "deployment.json";
+    auto doc = nlohmann::json::parse(R"({
+        "format_version": "1.0",
+        "server": {
+            "format_version": "1.0",
+            "security": {"bearer_token_file": "/tmp/rodaq_server.token"}
+        },
+        "daq": {
+            "state_root": "/tmp/rodaq-state",
+            "volume_root": "/tmp/rodaq-volume",
+            "allowed_backends": []
+        }
+    })");
+    const auto load = [&] {
+        write_file_mode(path, doc.dump(), 0600);
+        return load_deployment_config(path);
+    };
+    auto defaults = load();
+    ASSERT_TRUE(defaults.ok()) << defaults.status().message();
+    ASSERT_EQ(defaults.value().daq.profiles.size(), 1U);
+    EXPECT_EQ(defaults.value().daq.volume.max_commit_bytes, 2ULL * 1024 * 1024 * 1024);
+    EXPECT_EQ(defaults.value().daq.profiles[0].segment_reservation_bytes, 513ULL * 1024 * 1024);
+
+    auto& profiles = doc["daq"]["profiles"];
+    profiles = nlohmann::json::array(
+        {{{"name", "custom"},
+          {"max_segment_physical_bytes", 1048576},
+          {"max_manifest_bytes", 524288}}});
+    auto custom = load();
+    ASSERT_TRUE(custom.ok()) << custom.status().message();
+    EXPECT_EQ(custom.value().daq.profiles[0].max_manifest_bytes, 524288U);
+    EXPECT_EQ(custom.value().daq.profiles[0].segment_reservation_bytes, 1572864U);
+
+    profiles[0]["segment_reservation_bytes"] = 2097152;
+    auto explicit_reservation = load();
+    ASSERT_TRUE(explicit_reservation.ok());
+    EXPECT_EQ(explicit_reservation.value().daq.profiles[0].segment_reservation_bytes, 2097152U);
+
+    profiles[0].erase("segment_reservation_bytes");
+    profiles[0]["max_segment_physical_bytes"] = std::numeric_limits<std::uint64_t>::max();
+    auto overflow = load();
+    EXPECT_EQ(overflow.status().code(), rodaq::StatusCode::InvalidArgument);
 }
 
 TEST(BoundedJsonCodecTest, EnforcesSizeDepthUint64AndRfc3339) {

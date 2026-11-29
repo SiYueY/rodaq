@@ -61,7 +61,9 @@ Result<std::shared_ptr<RecordingSegment>> RecordingSegment::prepare(
     const storage::PrepareConfig& envelope, data::ManifestLimits manifest_limits,
     data::VolumeCapacity& volume, std::uint64_t reservation_bytes, std::uint64_t now_monotonic_ns) {
     if (!storage::abi::valid_prepare(&envelope) ||
-        envelope.max_record_bytes > envelope.max_batch_bytes || reservation_bytes == 0) {
+        envelope.max_record_bytes > envelope.max_batch_bytes ||
+        reservation_bytes < envelope.max_segment_physical_bytes ||
+        manifest_limits.max_bytes > reservation_bytes - envelope.max_segment_physical_bytes) {
         return Status(StatusCode::InvalidArgument, {});
     }
     auto instance = parse_instance_id(identity.instance_id);
@@ -80,8 +82,7 @@ Result<std::shared_ptr<RecordingSegment>> RecordingSegment::prepare(
     if (!reserved.ok()) {
         return reserved.status();
     }
-    const std::uint64_t manifest_reserve =
-        std::min<std::uint64_t>(manifest_limits.max_bytes, reservation_bytes / 4);
+    const auto manifest_reserve = manifest_limits.max_bytes;
     try {
         return std::shared_ptr<RecordingSegment>(new RecordingSegment(
             std::move(metadata.value()), envelope, manifest_reserve, std::move(reserved.value()),
@@ -134,7 +135,8 @@ Result<void> RecordingSegment::observe_usage(const storage::SegmentUsage& usage)
     if (!reservation_) {
         return Status(StatusCode::InvalidState, {});
     }
-    if (usage.physical_bytes > capacity_.reserved_bytes) {
+    if (usage.physical_bytes > envelope_.max_segment_physical_bytes ||
+        usage.physical_bytes > capacity_.reserved_bytes - manifest_reserve_) {
         reservation_->invalidate_usage();
         capacity_.admission_failure = StatusCode::DataLoss;
         return Status(StatusCode::DataLoss, {});
@@ -146,9 +148,6 @@ Result<void> RecordingSegment::observe_usage(const storage::SegmentUsage& usage)
         return updated.status();
     }
     capacity_.actual_bytes = usage.physical_bytes;
-    if (usage.physical_bytes + manifest_reserve_ > capacity_.reserved_bytes) {
-        capacity_.admission_failure = StatusCode::ResourceExhausted;
-    }
     return {};
 }
 
@@ -180,7 +179,8 @@ Result<data::CommitReservation> RecordingSegment::handoff_sealed(std::uint64_t s
     if (capacity_.writable || capacity_.candidates != 0 || !reservation_ || capacity_.sealed) {
         return Status(StatusCode::InvalidState, {});
     }
-    if (storage_bytes > capacity_.reserved_bytes) {
+    if (storage_bytes > envelope_.max_segment_physical_bytes ||
+        storage_bytes > capacity_.reserved_bytes - manifest_reserve_) {
         reservation_->invalidate_usage();
         return Status(StatusCode::DataLoss, {});
     }

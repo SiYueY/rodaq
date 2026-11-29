@@ -141,6 +141,32 @@ protected:
     std::unique_ptr<rodaq::DaqRuntime> runtime_;
 };
 
+TEST_F(ResetRetireTest, RejectsImpossibleRotationCapacityBeforeInitializing) {
+    for (unsigned mode = 0; mode < 5; ++mode) {
+        auto opts = make_options(rodaq::DaqOpenMode::Initialize);
+        const auto& p = opts.profiles.front();
+        const auto required = 2 * (p.max_segment_physical_bytes + p.max_manifest_bytes);
+        if (mode == 0) {
+            opts.volume.max_commit_bytes = required - 1;
+        } else if (mode == 1) {
+            opts.volume.max_managed_bytes = required - 1;
+        } else if (mode == 2) {
+            opts.volume.max_segments = 1;
+        } else if (mode == 3) {
+            opts.volume.max_commit_slots = 1;
+        } else {
+            opts.volume.max_data_per_volume = 1;
+        }
+        auto opened = rodaq::DaqRuntime::open(std::move(opts));
+        EXPECT_EQ(opened.status().code(), StatusCode::InvalidArgument) << mode;
+        EXPECT_FALSE(fs::exists(root_ / "volume/.rodaq"));
+        if (opened.ok()) {
+            ASSERT_TRUE(opened.value()->shutdown(std::chrono::steady_clock::now() + 5s).ok());
+            return;
+        }
+    }
+}
+
 TEST_F(ResetRetireTest, RejectsReservationThatCannotCoverBackendAndManifest) {
     auto opts = make_options(rodaq::DaqOpenMode::Initialize);
     auto& profile = opts.profiles.front();
@@ -255,6 +281,12 @@ TEST_F(ResetRetireTest, UnattributedCorruptDataBlocksResetAndRetireWithoutDeleti
     EXPECT_EQ(
         runtime_->tasks().get_operation(id, reset.value()).value().status_code,
         StatusCode::DataLoss);
+    EXPECT_NE(
+        runtime_->tasks()
+            .get_operation(id, reset.value())
+            .value()
+            .diagnostic.find("Unattributed corrupt Data"),
+        std::string::npos);
 
     const auto next = runtime_->tasks().get_task(id).value().control_generation;
     auto retire = runtime_->tasks().retire(id, {"retire"}, {true, next});
@@ -269,7 +301,9 @@ TEST_F(ResetRetireTest, UnattributedCorruptDataBlocksResetAndRetireWithoutDeleti
 }
 
 TEST_F(ResetRetireTest, RotationCommitFailureRemainsVisibleInFinalStop) {
-    auto opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Initialize));
+    auto opts = make_options(rodaq::DaqOpenMode::Initialize);
+    opts.native_timeout = 500ms;
+    auto opened = rodaq::DaqRuntime::open(std::move(opts));
     ASSERT_TRUE(opened.ok());
     runtime_ = std::move(opened.value());
     auto cfg = make_task_config();
@@ -312,6 +346,14 @@ TEST_F(ResetRetireTest, RotationCommitFailureRemainsVisibleInFinalStop) {
     }
     ASSERT_TRUE(failed_commit_observed);
     EXPECT_FALSE(fs::exists(data_root / rejected));
+    rodaq::DataQuery before_stop;
+    before_stop.task_id = id;
+    const auto remaining_deadline = std::chrono::steady_clock::now() + 3s;
+    while (runtime_->data().query_data(before_stop).value().items.size() < 2 &&
+           std::chrono::steady_clock::now() < remaining_deadline) {
+        (void)runtime_->observe();
+        std::this_thread::sleep_for(10ms);
+    }
 
     auto stop = runtime_->tasks().stop(
         id, {"stop"}, {true, runtime_->tasks().get_task(id).value().control_generation});
@@ -327,6 +369,46 @@ TEST_F(ResetRetireTest, RotationCommitFailureRemainsVisibleInFinalStop) {
         runtime_->tasks().get_runtime_snapshot(id).value().data_impact,
         rodaq::DataImpact::PersistenceUnknown);
     EXPECT_FALSE(fs::exists(data_root / rejected));
+
+    rodaq::DataQuery query;
+    query.task_id = id;
+    auto page = runtime_->data().query_data(query);
+    ASSERT_TRUE(page.ok());
+    ASSERT_GE(page.value().items.size(), 2U);
+    std::vector<rodaq::DataReadHandle> readers;
+    for (const auto& item : page.value().items) {
+        auto info = runtime_->data().get_data(item.data_id);
+        ASSERT_TRUE(info.ok());
+        ASSERT_FALSE(info.value().files.empty());
+        auto read = runtime_->data().acquire_read(item.data_id, info.value().files.front().file_id);
+        ASSERT_TRUE(read.ok());
+        readers.push_back(std::move(read.value()));
+    }
+    const auto reset_and_check = [&](const char* key, OperationState expected,
+                                     rodaq::DataImpact impact) {
+        const auto gen = runtime_->tasks().get_task(id).value().control_generation;
+        auto reset = runtime_->tasks().reset(id, {key}, {true, gen});
+        ASSERT_TRUE(reset.ok());
+        EXPECT_EQ(wait_operation(id, reset.value()), expected);
+        auto result = runtime_->tasks().get_operation(id, reset.value());
+        ASSERT_TRUE(result.ok());
+        EXPECT_EQ(result.value().data_impact, rodaq::DataImpact::None);
+        if (expected != OperationState::Succeeded) {
+            EXPECT_FALSE(result.value().diagnostic.empty());
+        }
+        EXPECT_EQ(runtime_->tasks().get_task(id).value().data_impact, impact);
+        EXPECT_EQ(runtime_->tasks().get_runtime_snapshot(id).value().data_impact, impact);
+    };
+    reset_and_check("reset-failed", OperationState::Failed, rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_EQ(runtime_->data().query_data(query).value().items.size(), page.value().items.size());
+    readers.pop_back();
+    reset_and_check(
+        "reset-partial", OperationState::PartiallySucceeded, rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_EQ(
+        runtime_->data().query_data(query).value().items.size(), page.value().items.size() - 1);
+    readers.clear();
+    reset_and_check("reset-ok", OperationState::Succeeded, rodaq::DataImpact::None);
+    EXPECT_TRUE(runtime_->data().query_data(query).value().items.empty());
     ASSERT_TRUE(runtime_->shutdown(std::chrono::steady_clock::now() + 5s).ok());
     runtime_.reset();
 }

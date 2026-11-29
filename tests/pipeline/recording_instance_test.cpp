@@ -156,7 +156,7 @@ protected:
         data::ManifestLimits manifest_limits;
         manifest_limits.max_bytes = 16384;
         auto segment = pipeline::RecordingSegment::prepare(
-            std::move(manifest), {1, 2}, envelope(), manifest_limits, *capacity_, 65536, 100);
+            std::move(manifest), {1, 2}, envelope(), manifest_limits, *capacity_, 116384, 100);
         ASSERT_TRUE(segment.ok());
         segment_ = std::move(segment.value());
         state_->streams.find(1)->segment = segment_;
@@ -203,6 +203,22 @@ protected:
     std::array<std::uint8_t, 4> payload_{1, 2, 3, 4};
     std::uint32_t native_prepares_{0};
 };
+
+TEST_F(RecordingInstanceTest, BackendUsageBeyondHardLimitFailsBeforeReservationExhausted) {
+    prepare();
+    rodaq::storage::SegmentUsage usage{};
+    usage.header.struct_size = sizeof(usage);
+    usage.file_count = 1;
+    usage.physical_bytes = envelope().max_segment_physical_bytes;
+    ASSERT_TRUE(segment_->observe_usage(usage).ok());
+    ++usage.physical_bytes;
+    ASSERT_LT(usage.physical_bytes, segment_->capacity_snapshot().reserved_bytes);
+    EXPECT_EQ(segment_->observe_usage(usage).status().code(), StatusCode::DataLoss);
+    EXPECT_EQ(segment_->capacity_snapshot().admission_failure, StatusCode::DataLoss);
+    EXPECT_EQ(capacity_->snapshot().protection, StatusCode::DataLoss);
+    segment_->close_admission();
+    EXPECT_TRUE(segment_->settle_aborted_after_cleanup().ok());
+}
 
 TEST_F(RecordingInstanceTest, BindOnceDescriptorRejectsSecondBindAndSupportsCleanSubmission) {
     prepare();

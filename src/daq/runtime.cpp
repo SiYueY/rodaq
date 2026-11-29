@@ -1,5 +1,6 @@
 #include <rodaq/daq/runtime.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <limits>
 #include <memory>
@@ -28,6 +29,28 @@ Result<std::unique_ptr<DaqRuntime>> DaqRuntime::open(DaqOpenOptions options) {
         return Status(StatusCode::InvalidArgument, {});
     }
     try {
+        // A deployment must be able to hold one active Segment and its successor.
+        // Runtime admission still governs current free space and concurrent Tasks.
+        const auto segment_budget =
+            std::min(options.volume.max_commit_bytes, options.volume.max_managed_bytes) / 2;
+        if (options.volume.max_segments < 2 || options.volume.max_commit_slots < 2 ||
+            options.volume.max_data_per_volume < 2) {
+            return Status(
+                StatusCode::InvalidArgument, "Volume requires two Segment/Commit/Data slots");
+        }
+        for (const auto& profile : options.profiles) {
+            if (profile.max_segment_physical_bytes == 0 ||
+                profile.max_segment_physical_bytes > segment_budget ||
+                profile.max_manifest_bytes > segment_budget - profile.max_segment_physical_bytes ||
+                profile.segment_reservation_bytes < profile.max_segment_physical_bytes ||
+                profile.max_manifest_bytes >
+                    profile.segment_reservation_bytes - profile.max_segment_physical_bytes) {
+                return Status(
+                    StatusCode::InvalidArgument,
+                    "Profile reservation or Volume budget cannot support Segment rotation");
+            }
+        }
+
         daq::StartupOptions startup;
         startup.state_root = std::move(options.state_root);
         startup.volume_root = std::move(options.volume_root);
