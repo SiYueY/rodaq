@@ -1306,7 +1306,13 @@ Result<void> ServerApp::start(ServerConfig config, ServerServices services) {
 
     auto latch = std::make_shared<ServerStartupLatch>();
     impl_->drogon_latch = latch;
-    app.registerBeginningAdvice([latch]() { latch->mark_running(); });
+    app.registerBeginningAdvice([latch]() {
+        // Drogon starts listeners after beginning advice. Cross the main loop and
+        // then the first listener loop so start() observes a listening endpoint.
+        drogon::app().getLoop()->queueInLoop([latch]() {
+            drogon::app().getIOLoop(0)->queueInLoop([latch]() { latch->mark_running(); });
+        });
+    });
 
     try {
         impl_->quiescent.store(false, std::memory_order_release);
