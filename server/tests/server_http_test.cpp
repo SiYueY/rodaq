@@ -271,7 +271,7 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
     daq_opts.volume.recovery_free_bytes = 4096;
     daq_opts.volume.max_segments = 8;
     daq_opts.volume.max_commit_slots = 4;
-    daq_opts.volume.max_artifacts_per_volume = 64;
+    daq_opts.volume.max_data_per_volume = 64;
     rodaq::DaqResourceProfile profile;
     profile.name = "default";
     profile.max_records = 64;
@@ -319,7 +319,7 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
     ServerServices services;
     services.tasks = &runtime.value()->tasks();
     services.system = &runtime.value()->system();
-    services.artifacts = &runtime.value()->artifacts();
+    services.data = &runtime.value()->data();
     ASSERT_TRUE(server.start(srv_cfg, std::move(services)).ok());
 
     struct RuntimeServerShutdownGuard {
@@ -474,17 +474,21 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
     ASSERT_EQ(
         wait_op_http(nlohmann::json::parse(stop_resp.body)["data"]["operation_id"]), "succeeded");
 
-    // 5. Artifact query, detail, HEAD, full GET, Range 206, 400 multiple, 416, If-Range,
+    // 5. Data query, detail, HEAD, full GET, Range 206, 400 multiple, 416, If-Range,
     // disconnect.
-    const auto arts = send_http_request(port, "GET", "/api/artifacts?task_id=" + task_id, hdrs);
-    ASSERT_EQ(arts.status, 200);
-    const auto art_items = nlohmann::json::parse(arts.body)["data"]["items"];
-    ASSERT_FALSE(art_items.empty());
-    const std::string art_id = art_items[0]["artifact_id"];
+    const auto data_response = send_http_request(port, "GET", "/api/data?task_id=" + task_id, hdrs);
+    ASSERT_EQ(data_response.status, 200);
+    const auto data_items = nlohmann::json::parse(data_response.body)["data"]["items"];
+    ASSERT_FALSE(data_items.empty());
+    const std::string data_id = data_items[0]["data_id"];
+    ASSERT_EQ(data_id.substr(0, 2), "d.");
+    EXPECT_FALSE(data_items[0].contains("artifact_id"));
+    EXPECT_EQ(send_http_request(port, "GET", "/api/artifacts", hdrs).status, 404);
+    EXPECT_EQ(send_http_request(port, "GET", "/api/data/a." + data_id.substr(2), hdrs).status, 400);
 
-    const auto art_detail = send_http_request(port, "GET", "/api/artifacts/" + art_id, hdrs);
-    ASSERT_EQ(art_detail.status, 200);
-    const auto detail_data = nlohmann::json::parse(art_detail.body)["data"];
+    const auto data_detail = send_http_request(port, "GET", "/api/data/" + data_id, hdrs);
+    ASSERT_EQ(data_detail.status, 200);
+    const auto detail_data = nlohmann::json::parse(data_detail.body)["data"];
     ASSERT_FALSE(detail_data["files"].empty());
     const std::string download_url = detail_data["files"][0]["download_url"];
     const std::string etag = detail_data["files"][0]["etag"];
@@ -527,7 +531,7 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
     EXPECT_EQ(unsat_get.status, 416);
     EXPECT_EQ(unsat_get.header("content-range"), "bytes */" + std::to_string(expected_size));
 
-    EXPECT_EQ(send_http_request(port, "GET", "/api/artifacts/..etc/files/f.1", hdrs).status, 400);
+    EXPECT_EQ(send_http_request(port, "GET", "/api/data/..etc/files/f.1", hdrs).status, 400);
 
     // Mid-transfer client disconnect cleans up ReadLease & DownloadSession.
     {
@@ -780,17 +784,18 @@ TEST(
     ASSERT_EQ(
         wait_op(nlohmann::json::parse(sp_resp.body)["data"]["operation_id"], op_body), "succeeded");
 
-    const auto arts1 = send_http_request(port, "GET", "/api/artifacts?task_id=" + task_id, hdrs);
-    ASSERT_EQ(arts1.status, 200);
-    const auto items1 = nlohmann::json::parse(arts1.body)["data"]["items"];
+    const auto data_response1 =
+        send_http_request(port, "GET", "/api/data?task_id=" + task_id, hdrs);
+    ASSERT_EQ(data_response1.status, 200);
+    const auto items1 = nlohmann::json::parse(data_response1.body)["data"]["items"];
     ASSERT_FALSE(items1.empty());
-    const std::string art_id = items1[0]["artifact_id"];
+    const std::string data_id = items1[0]["data_id"];
 
     const int rc1 = stop_daemon(child1.pid);
     child1.pid = -1;
     EXPECT_EQ(rc1, 0);
 
-    // Run #2: Existing mode -> Task=Stopped/Idle, old Operation=404, Artifact Catalog rebuilt!
+    // Run #2: Existing mode -> Task=Stopped/Idle, old Operation=404, Data Catalog rebuilt!
     write_deployment("existing");
     ChildGuard child2{spawn_daemon()};
     ASSERT_GT(child2.pid, 0);
@@ -810,10 +815,10 @@ TEST(
     EXPECT_EQ(
         nlohmann::json::parse(old_op.body)["error"]["code"], "operation_not_found_or_expired");
 
-    const auto persisted_art = send_http_request(port, "GET", "/api/artifacts/" + art_id, hdrs);
-    ASSERT_EQ(persisted_art.status, 200);
+    const auto persisted_data = send_http_request(port, "GET", "/api/data/" + data_id, hdrs);
+    ASSERT_EQ(persisted_data.status, 200);
     const std::string dl_url =
-        nlohmann::json::parse(persisted_art.body)["data"]["files"][0]["download_url"];
+        nlohmann::json::parse(persisted_data.body)["data"]["files"][0]["download_url"];
     const auto downloaded = send_http_request(port, "GET", dl_url, hdrs);
     ASSERT_EQ(downloaded.status, 200);
     EXPECT_GT(downloaded.body.size(), 16u);

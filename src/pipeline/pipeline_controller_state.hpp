@@ -218,9 +218,9 @@ Result<void> add_segment_records(
     SegmentMetadataSnapshot& aggregate, const SegmentMetadataSnapshot& segment,
     bool completed_only = false);
 
-Result<artifact::SealedSegment> build_sealed_segment(
+Result<data::SealedSegment> build_sealed_segment(
     const std::shared_ptr<RecordingSegment>& segment, storage::SegmentSealResult seal,
-    const storage::PrepareConfig& envelope, const artifact::ManifestLimits& manifest_limits,
+    const storage::PrepareConfig& envelope, const data::ManifestLimits& manifest_limits,
     std::uint64_t work_id);
 
 std::uint64_t effective_segment_reservation(const PipelineOptions& options) noexcept;
@@ -243,15 +243,15 @@ struct PipelineController::State {
     std::atomic<bool> source_quiesced{true};
     std::atomic<bool> storage_closed{true};
     std::atomic<bool> source_closed{true};
-    std::atomic<bool> artifact_settled{false};
-    std::atomic<std::uint64_t> artifact_work{0};
+    std::atomic<bool> data_settled{false};
+    std::atomic<std::uint64_t> data_work{0};
     std::atomic<std::uint64_t> prepared_at{0};
     std::mutex open_mutex;
     bool opened{false};
     std::uint64_t opened_at{0};
     std::uint64_t recording_base{0};
     bool prepare_attempted{false};
-    std::atomic<bool> artifact_handed_off{false};
+    std::atomic<bool> data_handed_off{false};
     std::atomic<bool> empty_settled{false};
     mutable std::mutex segments;
     std::shared_ptr<RecordingSegment> successor;
@@ -263,7 +263,7 @@ struct PipelineController::State {
     std::array<std::pair<std::uint64_t, std::uint64_t>, 2> acknowledged{};
     std::size_t acknowledged_next{0};
 
-    Result<std::optional<artifact::SealedSegment>> finish_rotation(plugin::Deadline deadline);
+    Result<std::optional<data::SealedSegment>> finish_rotation(plugin::Deadline deadline);
 };
 
 }  // namespace rodaq::pipeline

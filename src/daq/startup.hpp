@@ -16,7 +16,7 @@ struct StartupOptions {
     std::filesystem::path volume_root;
     DeploymentOpenMode mode{DeploymentOpenMode::Existing};
     plugin::PluginManagerOptions plugins;
-    artifact::VolumeCapacityOptions capacity;
+    data::VolumeCapacityOptions capacity;
     DeploymentSettings settings;
 };
 

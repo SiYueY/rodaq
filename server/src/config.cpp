@@ -328,7 +328,7 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
                 v, {"name", "max_managed_bytes", "max_commit_bytes", "stop_free_bytes",
                     "low_free_bytes", "recovery_free_bytes", "space_sample_max_age_ms",
                     "recovery_stable_window_ms", "max_segments", "max_commit_slots",
-                    "max_artifacts_per_volume", "durability_profile"})) {
+                    "max_data_per_volume", "durability_profile"})) {
             return Status(StatusCode::InvalidArgument, "unexpected key in daq.volume");
         }
         if (v.contains("name")) {
@@ -363,7 +363,7 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
                 v, "recovery_stable_window_ms", opts.volume.recovery_stable_window) ||
             !read_opt_int(v, "max_segments", opts.volume.max_segments) ||
             !read_opt_int(v, "max_commit_slots", opts.volume.max_commit_slots) ||
-            !read_opt_int(v, "max_artifacts_per_volume", opts.volume.max_artifacts_per_volume)) {
+            !read_opt_int(v, "max_data_per_volume", opts.volume.max_data_per_volume)) {
             return Status(StatusCode::InvalidArgument, "invalid daq.volume setting");
         }
     }

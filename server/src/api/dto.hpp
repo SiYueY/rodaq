@@ -12,7 +12,7 @@
 
 #include <nlohmann/json.hpp>
 
-#include <rodaq/artifact/artifact_service.hpp>
+#include <rodaq/data/data_service.hpp>
 #include <rodaq/system/system_service.hpp>
 #include <rodaq/task/task_service.hpp>
 
@@ -44,9 +44,9 @@ nlohmann::json serialize_mutation_accepted(TaskId task_id, OperationId operation
 nlohmann::json serialize_operation(TaskId task_id, const OperationSnapshot& op);
 nlohmann::json serialize_operation_page(TaskId task_id, const OperationPage& page);
 nlohmann::json serialize_task_runtime(const TaskRuntimeSnapshot& runtime);
-nlohmann::json serialize_artifact_summary(const ArtifactSummary& summary);
-nlohmann::json serialize_artifact_detail(const ArtifactInfo& info);
-nlohmann::json serialize_artifact_page(const ArtifactPage& page);
+nlohmann::json serialize_data_summary(const DataSummary& summary);
+nlohmann::json serialize_data_detail(const DataInfo& info);
+nlohmann::json serialize_data_page(const DataPage& page);
 
 Result<OperationRequestDto> parse_operation_request(
     std::string_view body, const JsonParseLimits& limits, ApiError& error_out);

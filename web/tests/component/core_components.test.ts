@@ -355,7 +355,7 @@ describe('StreamRuntimeTable 0 Hz semantics & 200-row windowing', () => {
         lag_ms: null,
         durable_bytes_per_second: 0,
         pending_segments: 0,
-        last_committed_artifact_id: null,
+        last_committed_data_id: null,
         last_progress_at: null,
       },
       streams,

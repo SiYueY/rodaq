@@ -16,10 +16,10 @@ namespace rodaq {
 namespace daq {
 class Composition;
 }
-namespace artifact {
-class ArtifactCatalog;
+namespace data {
+class DataCatalog;
 enum class VolumeSpaceCondition;
-}  // namespace artifact
+}  // namespace data
 namespace task {
 struct ServiceOptions;
 }
@@ -97,8 +97,8 @@ private:
         bool protect = false, std::optional<std::uint64_t> fence_monotonic_ns = {});
     Result<void> schedule_rotation(std::uint64_t now_monotonic);
     Result<void> reconcile_volume(
-        artifact::VolumeSpaceCondition condition, std::uint64_t now_monotonic);
-    Result<void> apply_retention(artifact::ArtifactCatalog& catalog);
+        data::VolumeSpaceCondition condition, std::uint64_t now_monotonic);
+    Result<void> apply_retention(data::DataCatalog& catalog);
     bool shutdown_settled() const;
     struct State;
     explicit TaskService(std::shared_ptr<State> state) noexcept;

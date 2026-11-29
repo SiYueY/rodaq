@@ -5,7 +5,7 @@
 
 #include <rodaq/acquisition/validation.hpp>
 
-#include "../artifact/manifest.hpp"
+#include "../data/manifest.hpp"
 #include "../persistence/digest.hpp"
 
 namespace rodaq::pipeline {
@@ -51,7 +51,7 @@ Result<DescriptorRef> Descriptor::create(
         owned.schema_digest = std::move(digest.value());
         if (proposal.metadata.format.size != 0) {
             owned.metadata_format = copy_text(proposal.metadata.format);
-            auto normalized = artifact::normalize_descriptor_metadata(
+            auto normalized = data::normalize_descriptor_metadata(
                 owned.metadata_format, {proposal.metadata.json.data, proposal.metadata.json.size},
                 max_metadata_bytes);
             if (!normalized.ok()) {

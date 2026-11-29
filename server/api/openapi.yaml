@@ -101,7 +101,7 @@ components:
       enum: [request, task_control, pipeline, collector, storage, volume, persistence_state, process]
     DataImpact:
       type: string
-      enum: [none, pre_admission_only, accepted_known_failed, persistence_unknown, artifact_unavailable_or_corrupt]
+      enum: [none, pre_admission_only, accepted_known_failed, persistence_unknown, data_unavailable_or_corrupt]
     ErrorDetail:
       type: object
       additionalProperties: false
@@ -573,7 +573,7 @@ components:
         commit:
           type: object
           additionalProperties: false
-          required: [lag_ms, durable_bytes_per_second, pending_segments, last_committed_artifact_id, last_progress_at]
+          required: [lag_ms, durable_bytes_per_second, pending_segments, last_committed_data_id, last_progress_at]
           properties:
             lag_ms:
               type: [integer, 'null']
@@ -583,7 +583,7 @@ components:
             pending_segments:
               type: integer
               minimum: 0
-            last_committed_artifact_id:
+            last_committed_data_id:
               type: [string, 'null']
             last_progress_at:
               oneOf:
@@ -621,12 +621,12 @@ components:
         end_ms:
           type: integer
           minimum: 0
-    ArtifactSummaryData:
+    DataSummary:
       type: object
       additionalProperties: false
-      required: [artifact_id, task_id, pipeline_id, segment_id, committed_at, recording_range, format, logical_bytes, physical_bytes, data_impact]
+      required: [data_id, task_id, pipeline_id, segment_id, committed_at, recording_range, format, logical_bytes, physical_bytes, data_impact]
       properties:
-        artifact_id:
+        data_id:
           type: string
         task_id:
           type: string
@@ -648,7 +648,7 @@ components:
           minimum: 0
         data_impact:
           $ref: '#/components/schemas/DataImpact'
-    ArtifactFileData:
+    DataFileInfo:
       type: object
       additionalProperties: false
       required: [file_id, display_name, size, media_type, etag, download_url]
@@ -694,9 +694,9 @@ components:
                 minimum: 0
               message:
                 type: [string, 'null']
-    ArtifactData:
+    DataInfo:
       allOf:
-        - $ref: '#/components/schemas/ArtifactSummaryData'
+        - $ref: '#/components/schemas/DataSummary'
         - type: object
           required: [coverage, files]
           properties:
@@ -706,7 +706,7 @@ components:
               type: array
               minItems: 1
               items:
-                $ref: '#/components/schemas/ArtifactFileData'
+                $ref: '#/components/schemas/DataFileInfo'
     PortableTaskConfig:
       type: object
       additionalProperties: false
@@ -978,9 +978,9 @@ paths:
       responses:
         '200':
           description: TaskRuntimeData envelope
-  /api/artifacts:
+  /api/data:
     get:
-      summary: Query committed artifacts with keyset pagination and filters
+      summary: Query committed data with keyset pagination and filters
       parameters:
         - $ref: '#/components/parameters/CursorQuery'
         - $ref: '#/components/parameters/LimitQuery'
@@ -1022,26 +1022,26 @@ paths:
             $ref: '#/components/schemas/Rfc3339Utc'
       responses:
         '200':
-          description: ArtifactPage envelope
-  /api/artifacts/{artifact_id}:
+          description: DataPage envelope
+  /api/data/{data_id}:
     get:
-      summary: Get committed artifact detail and file list
+      summary: Get committed data detail and file list
       parameters:
-        - name: artifact_id
+        - name: data_id
           in: path
           required: true
           schema:
             type: string
       responses:
         '200':
-          description: ArtifactData envelope
+          description: DataInfo envelope
         '404':
-          description: Artifact not found
-  /api/artifacts/{artifact_id}/files/{file_id}:
+          description: Data not found
+  /api/data/{data_id}/files/{file_id}:
     head:
-      summary: Preflight committed artifact file metadata (size, ETag, Accept-Ranges)
+      summary: Preflight committed data file metadata (size, ETag, Accept-Ranges)
       parameters:
-        - name: artifact_id
+        - name: data_id
           in: path
           required: true
           schema:
@@ -1055,11 +1055,11 @@ paths:
         '200':
           description: File metadata headers without body
         '404':
-          description: Artifact or file not found
+          description: Data or file not found
     get:
-      summary: Download committed artifact file with single-Range, If-Range, and ReadLease
+      summary: Download committed data file with single-Range, If-Range, and ReadLease
       parameters:
-        - name: artifact_id
+        - name: data_id
           in: path
           required: true
           schema:

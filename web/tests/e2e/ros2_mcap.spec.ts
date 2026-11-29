@@ -301,11 +301,11 @@ test('Installed rodaq + share/rodaq/web + ROS 2 Humble -> single-file MCAP real 
   await expect(page.locator('main')).toContainText('stopped', { timeout: 10_000 });
   await expect(page.locator('main')).toContainText('idle', { timeout: 10_000 });
 
-  await page.click('nav a[href="/artifacts"]');
+  await page.click('nav a[href="/data"]');
   await expect(page.locator('table tbody tr').first()).toContainText('mcap', { timeout: 10_000 });
   await page.locator('table tbody tr td button').first().click();
-  await expect(page.locator('main')).toContainText('Committed Files');
-  // Single-file MCAP artifact: no .rodaqmeta sidecar!
+  await expect(page.locator('main')).toContainText('Data Files');
+  // Single-file MCAP data: no .rodaqmeta sidecar!
   await expect(page.locator('main')).not.toContainText('.rodaqmeta');
 
   const downloadPromise = page.waitForEvent('download');

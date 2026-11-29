@@ -457,8 +457,8 @@ protected:
         return false;
     }
 
-    Result<std::vector<std::byte>> read_file(ArtifactId artifact, ArtifactFileId file) {
-        auto opened = core->artifacts().acquire_read(artifact, file);
+    Result<std::vector<std::byte>> read_file(DataId data, DataFileId file) {
+        auto opened = core->data().acquire_read(data, file);
         if (!opened.ok()) {
             return opened.status();
         }
@@ -474,7 +474,7 @@ protected:
                 return read.status();
             }
             if (read.value() == 0) {
-                return Status(StatusCode::DataLoss, "Unexpected Artifact EOF");
+                return Status(StatusCode::DataLoss, "Unexpected Data EOF");
             }
             offset += read.value();
         }

@@ -5,7 +5,7 @@
     _ZN5rodaq10DaqRuntime6systemEv; # rodaq::DaqRuntime::system()
     _ZN5rodaq10DaqRuntime7observeEv; # rodaq::DaqRuntime::observe()
     _ZN5rodaq10DaqRuntime8shutdownENSt6chrono10time_pointINS1_3_V212steady_clockENS1_8durationIlSt5ratioILl1ELl1000000000EEEEEE; # rodaq::DaqRuntime::shutdown(std::chrono::time_point<std::chrono::_V2::steady_clock, std::chrono::duration<long, std::ratio<1l, 1000000000l> > >)
-    _ZN5rodaq10DaqRuntime9artifactsEv; # rodaq::DaqRuntime::artifacts()
+    _ZN5rodaq10DaqRuntime4dataEv; # rodaq::DaqRuntime::data()
     _ZN5rodaq10DaqRuntimeD1Ev; # rodaq::DaqRuntime::~DaqRuntime()
     _ZN5rodaq10DaqRuntimeD2Ev; # rodaq::DaqRuntime::~DaqRuntime()
     _ZN5rodaq11TaskService11create_taskERKNS_10TaskConfigERKNS_15RequestIdentityE; # rodaq::TaskService::create_task(rodaq::TaskConfig const&, rodaq::RequestIdentity const&)
@@ -21,22 +21,22 @@
     _ZN5rodaq13SystemServiceD1Ev; # rodaq::SystemService::~SystemService()
     _ZN5rodaq13SystemServiceD2Ev; # rodaq::SystemService::~SystemService()
     _ZN5rodaq13parse_task_idESt17basic_string_viewIcSt11char_traitsIcEE; # rodaq::parse_task_id(std::basic_string_view<char, std::char_traits<char> >)
-    _ZN5rodaq15ArtifactService12acquire_readENS_10ArtifactIdENS_14ArtifactFileIdE; # rodaq::ArtifactService::acquire_read(rodaq::ArtifactId, rodaq::ArtifactFileId)
-    _ZN5rodaq17parse_artifact_idESt17basic_string_viewIcSt11char_traitsIcEE; # rodaq::parse_artifact_id(std::basic_string_view<char, std::char_traits<char> >)
+    _ZN5rodaq11DataService12acquire_readENS_6DataIdENS_10DataFileIdE; # rodaq::DataService::acquire_read(rodaq::DataId, rodaq::DataFileId)
+    _ZN5rodaq13parse_data_idESt17basic_string_viewIcSt11char_traitsIcEE; # rodaq::parse_data_id(std::basic_string_view<char, std::char_traits<char> >)
     _ZN5rodaq17parse_task_configESt17basic_string_viewIcSt11char_traitsIcEERKNS_16TaskConfigLimitsE; # rodaq::parse_task_config(std::basic_string_view<char, std::char_traits<char> >, rodaq::TaskConfigLimits const&)
-    _ZN5rodaq18ArtifactReadHandle14request_cancelEv; # rodaq::ArtifactReadHandle::request_cancel()
-    _ZN5rodaq18ArtifactReadHandle7read_atEmNS_12MutableBytesE; # rodaq::ArtifactReadHandle::read_at(unsigned long, rodaq::MutableBytes)
-    _ZN5rodaq18ArtifactReadHandleC1EOS0_; # rodaq::ArtifactReadHandle::ArtifactReadHandle(rodaq::ArtifactReadHandle&&)
-    _ZN5rodaq18ArtifactReadHandleC2EOS0_; # rodaq::ArtifactReadHandle::ArtifactReadHandle(rodaq::ArtifactReadHandle&&)
-    _ZN5rodaq18ArtifactReadHandleD1Ev; # rodaq::ArtifactReadHandle::~ArtifactReadHandle()
-    _ZN5rodaq18ArtifactReadHandleD2Ev; # rodaq::ArtifactReadHandle::~ArtifactReadHandle()
-    _ZN5rodaq18ArtifactReadHandleaSEOS0_; # rodaq::ArtifactReadHandle::operator=(rodaq::ArtifactReadHandle&&)
+    _ZN5rodaq14DataReadHandle14request_cancelEv; # rodaq::DataReadHandle::request_cancel()
+    _ZN5rodaq14DataReadHandle7read_atEmNS_12MutableBytesE; # rodaq::DataReadHandle::read_at(unsigned long, rodaq::MutableBytes)
+    _ZN5rodaq14DataReadHandleC1EOS0_; # rodaq::DataReadHandle::DataReadHandle(rodaq::DataReadHandle&&)
+    _ZN5rodaq14DataReadHandleC2EOS0_; # rodaq::DataReadHandle::DataReadHandle(rodaq::DataReadHandle&&)
+    _ZN5rodaq14DataReadHandleD1Ev; # rodaq::DataReadHandle::~DataReadHandle()
+    _ZN5rodaq14DataReadHandleD2Ev; # rodaq::DataReadHandle::~DataReadHandle()
+    _ZN5rodaq14DataReadHandleaSEOS0_; # rodaq::DataReadHandle::operator=(rodaq::DataReadHandle&&)
     _ZN5rodaq18export_task_configB5cxx11ERKNS_10TaskConfigERKNS_16TaskConfigLimitsE; # rodaq::export_task_config[abi:cxx11](rodaq::TaskConfig const&, rodaq::TaskConfigLimits const&)
     _ZN5rodaq18parse_operation_idESt17basic_string_viewIcSt11char_traitsIcEE; # rodaq::parse_operation_id(std::basic_string_view<char, std::char_traits<char> >)
-    _ZN5rodaq22parse_artifact_file_idESt17basic_string_viewIcSt11char_traitsIcEE; # rodaq::parse_artifact_file_id(std::basic_string_view<char, std::char_traits<char> >)
-    _ZN5rodaq9to_stringB5cxx11ENS_10ArtifactIdE; # rodaq::to_string[abi:cxx11](rodaq::ArtifactId)
+    _ZN5rodaq18parse_data_file_idESt17basic_string_viewIcSt11char_traitsIcEE; # rodaq::parse_data_file_id(std::basic_string_view<char, std::char_traits<char> >)
+    _ZN5rodaq9to_stringB5cxx11ENS_6DataIdE; # rodaq::to_string[abi:cxx11](rodaq::DataId)
     _ZN5rodaq9to_stringB5cxx11ENS_11OperationIdE; # rodaq::to_string[abi:cxx11](rodaq::OperationId)
-    _ZN5rodaq9to_stringB5cxx11ENS_14ArtifactFileIdE; # rodaq::to_string[abi:cxx11](rodaq::ArtifactFileId)
+    _ZN5rodaq9to_stringB5cxx11ENS_10DataFileIdE; # rodaq::to_string[abi:cxx11](rodaq::DataFileId)
     _ZN5rodaq9to_stringB5cxx11ENS_6TaskIdE; # rodaq::to_string[abi:cxx11](rodaq::TaskId)
     _ZNK5rodaq11TaskService10list_tasksERKNS_11PageRequestE; # rodaq::TaskService::list_tasks(rodaq::PageRequest const&) const
     _ZNK5rodaq11TaskService13get_operationENS_6TaskIdENS_11OperationIdE; # rodaq::TaskService::get_operation(rodaq::TaskId, rodaq::OperationId) const
@@ -46,8 +46,8 @@
     _ZNK5rodaq11TaskService8get_taskENS_6TaskIdE; # rodaq::TaskService::get_task(rodaq::TaskId) const
     _ZNK5rodaq13SystemService12capabilitiesEv; # rodaq::SystemService::capabilities() const
     _ZNK5rodaq13SystemService8snapshotEv; # rodaq::SystemService::snapshot() const
-    _ZNK5rodaq15ArtifactService12get_artifactENS_10ArtifactIdE; # rodaq::ArtifactService::get_artifact(rodaq::ArtifactId) const
-    _ZNK5rodaq15ArtifactService15query_artifactsERKNS_13ArtifactQueryE; # rodaq::ArtifactService::query_artifacts(rodaq::ArtifactQuery const&) const
-    _ZNK5rodaq18ArtifactReadHandle4sizeEv; # rodaq::ArtifactReadHandle::size() const
+    _ZNK5rodaq11DataService8get_dataENS_6DataIdE; # rodaq::DataService::get_data(rodaq::DataId) const
+    _ZNK5rodaq11DataService10query_dataERKNS_9DataQueryE; # rodaq::DataService::query_data(rodaq::DataQuery const&) const
+    _ZNK5rodaq14DataReadHandle4sizeEv; # rodaq::DataReadHandle::size() const
   local: *;
 };

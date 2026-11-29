@@ -48,17 +48,17 @@ TEST_F(Ros2Runtime, SeparatelyInstalledCustomMessageRecordsWithoutCompiledMessag
     ASSERT_TRUE(stop.ok());
     ASSERT_TRUE(completed(id, stop.value()));
     ASSERT_TRUE(core->observe().ok());
-    auto page = core->artifacts().query_artifacts({});
+    auto page = core->data().query_data({});
     ASSERT_TRUE(page.ok());
     ASSERT_EQ(page.value().items.size(), 1U);
-    auto artifact = core->artifacts().get_artifact(page.value().items[0].artifact_id);
-    ASSERT_TRUE(artifact.ok());
-    ASSERT_EQ(artifact.value().files.size(), 1U);
-    ASSERT_EQ(artifact.value().coverage.size(), 1U);
-    EXPECT_GT(artifact.value().coverage[0].written, 0ULL);
-    EXPECT_EQ(artifact.value().coverage[0].accepted, artifact.value().coverage[0].written);
+    auto data = core->data().get_data(page.value().items[0].data_id);
+    ASSERT_TRUE(data.ok());
+    ASSERT_EQ(data.value().files.size(), 1U);
+    ASSERT_EQ(data.value().coverage.size(), 1U);
+    EXPECT_GT(data.value().coverage[0].written, 0ULL);
+    EXPECT_EQ(data.value().coverage[0].accepted, data.value().coverage[0].written);
 
-    auto bytes = read_file(artifact.value().summary.artifact_id, artifact.value().files[0].file_id);
+    auto bytes = read_file(data.value().summary.data_id, data.value().files[0].file_id);
     ASSERT_TRUE(bytes.ok());
     const auto path = root / "custom-read.mcap";
     {
@@ -84,10 +84,10 @@ TEST_F(Ros2Runtime, SeparatelyInstalledCustomMessageRecordsWithoutCompiledMessag
         EXPECT_EQ(std::memcmp(message.message.data, expected.data(), expected.size()), 0);
         ++count;
     }
-    EXPECT_EQ(count, artifact.value().coverage[0].written);
+    EXPECT_EQ(count, data.value().coverage[0].written);
 }
 
-TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndArtifactRead) {
+TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead) {
     open_core();
     ASSERT_TRUE(core);
     rodaq::TaskConfig task;
@@ -131,25 +131,25 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndArtifactR
     ASSERT_TRUE(completed(id, stop.value()));
     ASSERT_TRUE(core->observe().ok());
 
-    auto artifacts = core->artifacts().query_artifacts({});
-    ASSERT_TRUE(artifacts.ok());
-    ASSERT_EQ(artifacts.value().items.size(), 1U);
-    auto artifact = core->artifacts().get_artifact(artifacts.value().items[0].artifact_id);
-    ASSERT_TRUE(artifact.ok());
-    ASSERT_EQ(artifact.value().files.size(), 1U);
-    EXPECT_NE(artifact.value().files[0].display_name.find(".mcap"), std::string::npos);
-    ASSERT_EQ(artifact.value().coverage.size(), 1U);
-    const auto& coverage = artifact.value().coverage[0];
+    auto page = core->data().query_data({});
+    ASSERT_TRUE(page.ok());
+    ASSERT_EQ(page.value().items.size(), 1U);
+    auto data = core->data().get_data(page.value().items[0].data_id);
+    ASSERT_TRUE(data.ok());
+    ASSERT_EQ(data.value().files.size(), 1U);
+    EXPECT_NE(data.value().files[0].display_name.find(".mcap"), std::string::npos);
+    ASSERT_EQ(data.value().coverage.size(), 1U);
+    const auto& coverage = data.value().coverage[0];
     EXPECT_GT(coverage.accepted, 0ULL);
     EXPECT_EQ(coverage.accepted, coverage.written);
     EXPECT_EQ(coverage.known_failed, 0ULL);
     EXPECT_EQ(coverage.unknown, 0ULL);
 
     const auto manifest_path =
-        root / "volume/.rodaq/artifacts" / std::to_string(artifact.value().summary.segment_id);
+        root / "volume/.rodaq/data" / std::to_string(data.value().summary.segment_id);
     const auto manifest_bytes = persistence::read_file(manifest_path, "manifest.json", 65536);
     ASSERT_TRUE(manifest_bytes.ok());
-    const auto manifest = rodaq::artifact::decode_manifest(manifest_bytes.value(), {});
+    const auto manifest = rodaq::data::decode_manifest(manifest_bytes.value(), {});
     ASSERT_TRUE(manifest.ok());
     ASSERT_FALSE(manifest.value().descriptors.empty());
     for (const auto& descriptor : manifest.value().descriptors) {
@@ -164,8 +164,7 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndArtifactR
             initial_request.reliability);
     }
 
-    auto bytes_res =
-        read_file(artifact.value().summary.artifact_id, artifact.value().files[0].file_id);
+    auto bytes_res = read_file(data.value().summary.data_id, data.value().files[0].file_id);
     ASSERT_TRUE(bytes_res.ok());
     const auto exported = root / "read-back.mcap";
     {
@@ -273,7 +272,7 @@ TEST_P(Ros2SegmentRuntime, LateStreamPauseResumeAndRotationPreserveAcceptedRecor
     ASSERT_TRUE(paused.ok());
     ASSERT_TRUE(completed(id, paused.value()));
     ASSERT_TRUE(core->observe().ok());
-    auto before = core->artifacts().query_artifacts({});
+    auto before = core->data().query_data({});
     ASSERT_TRUE(before.ok());
     ASSERT_GE(before.value().items.size(), 2U);
     for (unsigned i = 0; i < 5; ++i) {
@@ -292,23 +291,23 @@ TEST_P(Ros2SegmentRuntime, LateStreamPauseResumeAndRotationPreserveAcceptedRecor
     ASSERT_TRUE(core->observe().ok());
     EXPECT_EQ(core->tasks().get_task(id).value().control_generation, 5ULL);
 
-    auto page = core->artifacts().query_artifacts({});
+    auto page = core->data().query_data({});
     ASSERT_TRUE(page.ok());
     ASSERT_GT(page.value().items.size(), before.value().items.size());
     std::set<std::string> received;
     bool resumed_data = false;
     for (const auto& item : page.value().items) {
-        auto artifact = core->artifacts().get_artifact(item.artifact_id);
-        ASSERT_TRUE(artifact.ok());
-        ASSERT_EQ(artifact.value().files.size(), 1U);
+        auto data = core->data().get_data(item.data_id);
+        ASSERT_TRUE(data.ok());
+        ASSERT_EQ(data.value().files.size(), 1U);
         std::uint64_t accepted = 0;
-        for (const auto& coverage : artifact.value().coverage) {
+        for (const auto& coverage : data.value().coverage) {
             EXPECT_EQ(coverage.accepted, coverage.written);
             EXPECT_EQ(coverage.known_failed, 0ULL);
             EXPECT_EQ(coverage.unknown, 0ULL);
             accepted += coverage.accepted;
         }
-        auto bytes_res = read_file(item.artifact_id, artifact.value().files[0].file_id);
+        auto bytes_res = read_file(item.data_id, data.value().files[0].file_id);
         ASSERT_TRUE(bytes_res.ok());
         const auto path = root / "segment-read.mcap";
         {

@@ -1,9 +1,9 @@
 #include "pipeline/pipeline_writer.hpp"
-#include "artifact/segment_committer.hpp"
+#include "data/segment_committer.hpp"
 #include "pipeline/admission.hpp"
 #include "pipeline/descriptor.hpp"
 #include "pipeline/stream_table.hpp"
-#include "../artifact/manifest_fixture.hpp"
+#include "../data/manifest_fixture.hpp"
 
 #include <rodaq/plugin/instance.hpp>
 #include <rodaq/plugin/library.hpp>
@@ -23,7 +23,7 @@ namespace {
 
 namespace fs = std::filesystem;
 namespace pipeline = rodaq::pipeline;
-namespace artifact = rodaq::artifact;
+namespace data = rodaq::data;
 namespace plugin = rodaq::plugin;
 using rodaq::StatusCode;
 using namespace std::chrono_literals;
@@ -54,10 +54,10 @@ protected:
         library_.emplace(std::move(library.value()));
         fs::create_directory(root_ / "volume");
         auto managed =
-            artifact::ManagedVolume::open(root_ / "volume", artifact::VolumeOpenMode::Initialize);
+            data::ManagedVolume::open(root_ / "volume", data::VolumeOpenMode::Initialize);
         ASSERT_TRUE(managed.ok());
         volume_ = std::move(managed.value());
-        auto capacity = artifact::VolumeCapacity::create({32000000, 8000000, 100, 10000, 8, 8, 16});
+        auto capacity = data::VolumeCapacity::create({32000000, 8000000, 100, 10000, 8, 8, 16});
         ASSERT_TRUE(capacity.ok());
         capacity_.emplace(std::move(capacity.value()));
         auto probe = capacity_->begin_space_sample(100);
@@ -114,7 +114,7 @@ protected:
         identity.volume_id = volume_->identity();
         identity.storage = library_->info();
         identity.playback_anchor = {100, 1000};
-        artifact::ManifestLimits limits;
+        data::ManifestLimits limits;
         limits.max_bytes = 16384;
         limits.max_files = 1;
         limits.max_streams = 2;
@@ -179,8 +179,8 @@ protected:
     std::optional<plugin::PluginManager> manager_;
     std::optional<plugin::PluginLibrary> library_;
     std::optional<plugin::PluginInstance> instance_;
-    std::shared_ptr<artifact::ManagedVolume> volume_;
-    std::optional<artifact::VolumeCapacity> capacity_;
+    std::shared_ptr<data::ManagedVolume> volume_;
+    std::optional<data::VolumeCapacity> capacity_;
     pipeline::InstanceId id_;
     std::optional<pipeline::AdmissionGate> gate_;
     std::optional<pipeline::StreamTable> streams_;
@@ -212,7 +212,7 @@ TEST_F(PipelineWriterTest, WritesDrainsSealsAndCommitsCleanSegment) {
     ASSERT_TRUE(sealed.ok()) << sealed.status().message();
     ASSERT_EQ(sealed.value().files.size(), 1U);
 
-    auto files = artifact::SealedFiles::open(
+    auto files = data::SealedFiles::open(
         volume_, segment_->metadata.segment_id(), sealed.value(), envelope(), 16384);
     ASSERT_TRUE(files.ok());
     auto manifest = segment_->metadata.capture_manifest(
@@ -223,11 +223,11 @@ TEST_F(PipelineWriterTest, WritesDrainsSealsAndCommitsCleanSegment) {
     EXPECT_EQ(manifest.value().logical_bytes, 8ULL);
     auto reservation = segment_->handoff_sealed(files.value()->storage_bytes());
     ASSERT_TRUE(reservation.ok());
-    auto committer = artifact::SegmentCommitter::create(
-        files.value(), manifest.value(), {}, reservation.value());
+    auto committer =
+        data::SegmentCommitter::create(files.value(), manifest.value(), {}, reservation.value());
     ASSERT_TRUE(committer.ok());
     ASSERT_TRUE(committer.value()->commit().ok());
-    EXPECT_TRUE(fs::is_directory(volume_->artifacts_directory() / "7"));
+    EXPECT_TRUE(fs::is_directory(volume_->data_directory() / "7"));
 }
 
 TEST_F(PipelineWriterTest, PartialUnknownWriteClassifiesConfirmedPrefixAndBlocksNormalCommit) {

@@ -12,7 +12,7 @@
 #include <rodaq/plugin/library.hpp>
 #include <rodaq/plugin/manager.hpp>
 
-#include "../artifact/sealed_segment.hpp"
+#include "../data/sealed_segment.hpp"
 #include "../execution_lane.hpp"
 #include "pipeline_writer.hpp"
 #include "recording_instance.hpp"
@@ -26,13 +26,13 @@ struct PipelineOptions {
     InstanceLimits limits;
     storage::PrepareConfig envelope{};
     std::uint64_t segment_reservation_bytes{64ull * 1024 * 1024};
-    artifact::ManifestIdentity manifest;
-    artifact::ManifestLimits manifest_limits;
+    data::ManifestIdentity manifest;
+    data::ManifestLimits manifest_limits;
     std::uint32_t max_prepared_descriptors{1024};
     std::shared_ptr<plugin::PluginManager> plugins;
     std::shared_ptr<ExecutionLane> writer_lane;
-    std::shared_ptr<artifact::ManagedVolume> volume;
-    std::shared_ptr<artifact::VolumeCapacity> capacity;
+    std::shared_ptr<data::ManagedVolume> volume;
+    std::shared_ptr<data::VolumeCapacity> capacity;
     ReceiveClock receive_clock{&time::sample_clocks};
     std::chrono::nanoseconds native_timeout{std::chrono::seconds{5}};
 };
@@ -82,7 +82,7 @@ struct PipelineSnapshot {
     bool configuration_rejected{false};
     StatusCode failure{StatusCode::Ok};
     std::uint64_t segment_id{0};
-    std::uint64_t artifact_work_id{0};
+    std::uint64_t data_work_id{0};
     std::uint64_t successor_segment_id{0};
     std::uint64_t segment_started_monotonic{0};
     SegmentCapacitySnapshot capacity;
@@ -100,11 +100,11 @@ public:
     Result<void> establish_control_fence(std::optional<std::uint64_t> monotonic_ns = {}) noexcept;
     Result<std::optional<std::uint64_t>> recording_time_boundary() const;
     Result<GateSnapshot> close_admission(ControlGeneration generation);
-    Result<std::optional<artifact::SealedSegment>> drain(plugin::Deadline deadline);
-    Result<std::optional<artifact::SealedSegment>> rotate(
+    Result<std::optional<data::SealedSegment>> drain(plugin::Deadline deadline);
+    Result<std::optional<data::SealedSegment>> rotate(
         std::uint64_t successor_segment_id, plugin::Deadline deadline);
     Result<bool> rotation_due(const SegmentPolicy& policy, std::uint64_t now_monotonic) const;
-    Result<void> acknowledge_artifact(std::uint64_t work_id, std::uint64_t segment_id);
+    Result<void> acknowledge_data(std::uint64_t work_id, std::uint64_t segment_id);
     Result<void> quiesce(plugin::Deadline deadline);
     Result<void> cleanup(plugin::Deadline deadline);
     Result<void> acknowledge_deleted(std::uint64_t work_id, std::uint64_t segment_id);

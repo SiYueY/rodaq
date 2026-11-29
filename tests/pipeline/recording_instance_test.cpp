@@ -1,6 +1,6 @@
 #include "pipeline/recording_instance.hpp"
 #include "pipeline/pipeline_writer.hpp"
-#include "../artifact/manifest_fixture.hpp"
+#include "../data/manifest_fixture.hpp"
 
 #include <rodaq/acquisition/interface.hpp>
 #include <rodaq/plugin/instance.hpp>
@@ -22,7 +22,7 @@
 namespace {
 
 namespace pipeline = rodaq::pipeline;
-namespace artifact = rodaq::artifact;
+namespace data = rodaq::data;
 namespace plugin = rodaq::plugin;
 namespace acquisition = rodaq::acquisition;
 namespace fs = std::filesystem;
@@ -72,12 +72,11 @@ protected:
         storage_.emplace(std::move(storage.value()));
         acquisition_.emplace(std::move(acquisition.value()));
         fs::create_directory(root_ / "volume");
-        auto volume =
-            artifact::ManagedVolume::open(root_ / "volume", artifact::VolumeOpenMode::Initialize);
+        auto volume = data::ManagedVolume::open(root_ / "volume", data::VolumeOpenMode::Initialize);
         ASSERT_TRUE(volume.ok());
         volume_ = std::move(volume.value());
         capacity_.emplace(std::move(
-            artifact::VolumeCapacity::create({1000000, 1000000, 100, 10000, 8, 8, 16}).value()));
+            data::VolumeCapacity::create({1000000, 1000000, 100, 10000, 8, 8, 16}).value()));
         auto probe = capacity_->begin_space_sample(100);
         ASSERT_TRUE(probe.ok());
         ASSERT_TRUE(capacity_->finish_space_sample(probe.value(), 1000000, 100).ok());
@@ -154,7 +153,7 @@ protected:
         manifest.playback_anchor = state_->playback_anchor();
         manifest.acquisition = acquisition_->info();
         manifest.storage = storage_->info();
-        artifact::ManifestLimits manifest_limits;
+        data::ManifestLimits manifest_limits;
         manifest_limits.max_bytes = 16384;
         auto segment = pipeline::RecordingSegment::prepare(
             std::move(manifest), {1, 2}, envelope(), manifest_limits, *capacity_, 65536, 100);
@@ -196,8 +195,8 @@ protected:
     std::optional<plugin::PluginInstance> storage_instance_;
     std::optional<plugin::PluginInstance> source_instance_;
     std::optional<acquisition::Handle> source_;
-    std::shared_ptr<artifact::ManagedVolume> volume_;
-    std::optional<artifact::VolumeCapacity> capacity_;
+    std::shared_ptr<data::ManagedVolume> volume_;
+    std::optional<data::VolumeCapacity> capacity_;
     std::shared_ptr<pipeline::RecordingInstance> state_;
     std::unique_ptr<pipeline::PipelineWriter> writer_;
     std::shared_ptr<pipeline::RecordingSegment> segment_;

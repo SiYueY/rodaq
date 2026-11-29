@@ -9,7 +9,7 @@
 #include <memory>
 #include <mutex>
 
-#include <rodaq/artifact/artifact_service.hpp>
+#include <rodaq/data/data_service.hpp>
 #include <rodaq/result.hpp>
 #include <rodaq/system/system_service.hpp>
 #include <rodaq/task/task_service.hpp>
@@ -59,7 +59,7 @@ struct ServerStartupLatch {
 struct ServerServices {
     TaskService* tasks{nullptr};
     SystemService* system{nullptr};
-    ArtifactService* artifacts{nullptr};
+    DataService* data{nullptr};
     std::shared_ptr<void> lifetime_pin;
 };
 

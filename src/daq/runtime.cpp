@@ -50,14 +50,14 @@ Result<std::unique_ptr<DaqRuntime>> DaqRuntime::open(DaqOpenOptions options) {
             static_cast<std::uint64_t>(options.volume.recovery_stable_window.count());
         startup.capacity.max_segments = options.volume.max_segments;
         startup.capacity.max_commit_slots = options.volume.max_commit_slots;
-        startup.capacity.max_artifact_slots = options.volume.max_artifacts_per_volume;
+        startup.capacity.max_data_slots = options.volume.max_data_per_volume;
 
         auto& settings = startup.settings;
         settings.deployment_generation = options.deployment_generation;
         settings.qualified_runtime_profile_id = std::move(options.qualified_runtime_profile_id);
         settings.output_root = std::move(options.volume.name);
         settings.max_tasks = options.max_tasks;
-        settings.max_artifacts_per_volume = options.volume.max_artifacts_per_volume;
+        settings.max_data_per_volume = options.volume.max_data_per_volume;
         settings.durability = options.volume.durability;
         settings.native_timeout = options.native_timeout;
         settings.system_snapshot_max_age = options.system_snapshot_max_age;
@@ -126,7 +126,7 @@ Result<std::unique_ptr<DaqRuntime>> DaqRuntime::open(DaqOpenOptions options) {
 
 TaskService& DaqRuntime::tasks() noexcept { return state_->composition->tasks(); }
 
-ArtifactService& DaqRuntime::artifacts() noexcept { return state_->composition->artifacts(); }
+DataService& DaqRuntime::data() noexcept { return state_->composition->data(); }
 
 SystemService& DaqRuntime::system() noexcept { return state_->composition->system(); }
 

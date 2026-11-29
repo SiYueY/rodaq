@@ -1,7 +1,7 @@
 """Independent rosbag2 CLI playback oracle for exported Core MCAP evidence.
 
 Run in a sourced Humble/Jazzy environment. The recorder test exports only files
-read through ArtifactService; this probe uses rclpy and rosbag2, not RoDAQ code.
+read through DataService; this probe uses rclpy and rosbag2, not RoDAQ code.
 """
 
 import argparse

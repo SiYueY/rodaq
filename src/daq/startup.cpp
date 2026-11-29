@@ -87,7 +87,7 @@ Result<void> ensure_directory(const std::filesystem::path& path, DeploymentOpenM
     return {};
 }
 
-Result<artifact::VolumeId> existing_volume(const std::filesystem::path& root) {
+Result<data::VolumeId> existing_volume(const std::filesystem::path& root) {
     auto marker = persistence::read_file(root, kMarker, 1024);
     if (!marker.ok()) {
         return marker.status().code() == StatusCode::NotFound ? Status(StatusCode::DataLoss, {})
@@ -107,8 +107,8 @@ Result<artifact::VolumeId> existing_volume(const std::filesystem::path& root) {
     if (!verified.ok()) {
         return verified.status();
     }
-    auto volume = artifact::parse_volume_id(value["volume_id"].get_ref<const std::string&>());
-    return volume.ok() ? volume : Result<artifact::VolumeId>(Status(StatusCode::DataLoss, {}));
+    auto volume = data::parse_volume_id(value["volume_id"].get_ref<const std::string&>());
+    return volume.ok() ? volume : Result<data::VolumeId>(Status(StatusCode::DataLoss, {}));
 }
 
 }  // namespace
@@ -159,7 +159,7 @@ Result<std::unique_ptr<Composition>> Composition::open(StartupOptions startup) {
                 return Status(StatusCode::Conflict, {});
             }
         }
-        artifact::VolumeId volume_id;
+        data::VolumeId volume_id;
         if (!initialize) {
             auto recorded = existing_volume(startup.state_root);
             if (!recorded.ok()) {
@@ -181,20 +181,20 @@ Result<std::unique_ptr<Composition>> Composition::open(StartupOptions startup) {
         CompositionOptions options;
         options.task_root = startup.state_root / "service";
         options.settings = std::move(startup.settings);
-        auto volume = artifact::ManagedVolume::open(
+        auto volume = data::ManagedVolume::open(
             startup.volume_root,
-            initialize ? artifact::VolumeOpenMode::Initialize : artifact::VolumeOpenMode::Existing,
+            initialize ? data::VolumeOpenMode::Initialize : data::VolumeOpenMode::Existing,
             volume_id);
         if (!volume.ok()) {
             return volume.status();
         }
         options.volume = std::move(volume.value());
 
-        auto capacity = artifact::VolumeCapacity::create(startup.capacity, 0, 0);
+        auto capacity = data::VolumeCapacity::create(startup.capacity, 0, 0);
         if (!capacity.ok()) {
             return capacity.status();
         }
-        options.capacity = std::make_shared<artifact::VolumeCapacity>(std::move(capacity.value()));
+        options.capacity = std::make_shared<data::VolumeCapacity>(std::move(capacity.value()));
 
         const auto plugin_timeout = startup.plugins.shutdown_timeout;
         auto plugins = plugin::PluginManager::create(std::move(startup.plugins));
@@ -211,7 +211,7 @@ Result<std::unique_ptr<Composition>> Composition::open(StartupOptions startup) {
         if (initialize) {
             auto encoded = persistence::encode_integrity(
                 {{"format_version", "1.0"},
-                 {"volume_id", artifact::to_string(options.volume->identity())}},
+                 {"volume_id", data::to_string(options.volume->identity())}},
                 kDomain);
             if (!encoded.ok()) {
                 return encoded.status();

@@ -44,7 +44,7 @@ PipelineController::~PipelineController() noexcept {
     std::lock_guard<std::mutex> slots(state_->segments);
     if (state_->successor || state_->retained || state_->control.load() != 0 ||
         !state_->source_closed.load() || !state_->storage_closed.load() ||
-        state_->artifact_work.load() != 0) {
+        state_->data_work.load() != 0) {
         std::terminate();
     }
 }
@@ -343,15 +343,15 @@ Result<GateSnapshot> PipelineController::close_admission(ControlGeneration gener
     return closed;
 }
 
-Result<artifact::SealedSegment> build_sealed_segment(
+Result<data::SealedSegment> build_sealed_segment(
     const std::shared_ptr<RecordingSegment>& segment, storage::SegmentSealResult seal,
-    const storage::PrepareConfig& envelope, const artifact::ManifestLimits& manifest_limits,
+    const storage::PrepareConfig& envelope, const data::ManifestLimits& manifest_limits,
     std::uint64_t work_id) {
     if (!segment || work_id == 0) {
         return Status(StatusCode::InvalidArgument, {});
     }
     try {
-        std::vector<artifact::FileEvidence> evidence;
+        std::vector<data::FileEvidence> evidence;
         evidence.reserve(seal.files.size());
         for (const auto& file : seal.files) {
             evidence.push_back({file.relative_path, file.physical_size});
@@ -364,17 +364,16 @@ Result<artifact::SealedSegment> build_sealed_segment(
         if (!reservation.ok()) {
             return reservation.status();
         }
-        return artifact::SealedSegment{work_id,          segment->metadata.segment_id(),
-                                       segment->task_id, std::move(manifest.value()),
-                                       std::move(seal),  envelope,
-                                       manifest_limits,  std::move(reservation.value())};
+        return data::SealedSegment{work_id,          segment->metadata.segment_id(),
+                                   segment->task_id, std::move(manifest.value()),
+                                   std::move(seal),  envelope,
+                                   manifest_limits,  std::move(reservation.value())};
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
     }
 }
 
-Result<std::optional<artifact::SealedSegment>> PipelineController::drain(
-    plugin::Deadline deadline) {
+Result<std::optional<data::SealedSegment>> PipelineController::drain(plugin::Deadline deadline) {
     PipelineControlCall call(state_->control);
     if (!call) {
         return Status(StatusCode::Conflict, {});
@@ -402,10 +401,10 @@ Result<std::optional<artifact::SealedSegment>> PipelineController::drain(
             return Status(StatusCode::Conflict, {});
         }
     }
-    if (state_->artifact_settled) {
-        return std::optional<artifact::SealedSegment>{};
+    if (state_->data_settled) {
+        return std::optional<data::SealedSegment>{};
     }
-    if (state_->artifact_work.load() != 0) {
+    if (state_->data_work.load() != 0) {
         return Status(StatusCode::Conflict, {});
     }
     auto idle = output->wait_idle(deadline);
@@ -414,10 +413,10 @@ Result<std::optional<artifact::SealedSegment>> PipelineController::drain(
     }
     auto segment = std::atomic_load(&output->segment);
     if (!segment) {
-        return std::optional<artifact::SealedSegment>{};
+        return std::optional<data::SealedSegment>{};
     }
     segment->close_admission();
-    if (state_->artifact_handed_off) {
+    if (state_->data_handed_off) {
         return Status(StatusCode::Conflict, {});
     }
     auto drained = output->execute(output, [output, segment, deadline] {
@@ -438,13 +437,13 @@ Result<std::optional<artifact::SealedSegment>> PipelineController::drain(
         return Status(StatusCode::InvalidState, {});
     }
     if (facts.accepted == 0) {
-        return std::optional<artifact::SealedSegment>{};
+        return std::optional<data::SealedSegment>{};
     }
     auto id = next_work_id();
     if (!id.ok()) {
         return id.status();
     }
-    state_->artifact_work = id.value();
+    state_->data_work = id.value();
     if (facts.unknown != 0 || facts.written == 0) {
         return Status(StatusCode::DataLoss, {});
     }
@@ -466,12 +465,11 @@ Result<std::optional<artifact::SealedSegment>> PipelineController::drain(
     if (!handoff.ok()) {
         return handoff.status();
     }
-    state_->artifact_handed_off = true;
-    return std::optional<artifact::SealedSegment>(std::move(handoff.value()));
+    state_->data_handed_off = true;
+    return std::optional<data::SealedSegment>(std::move(handoff.value()));
 }
 
-Result<void> PipelineController::acknowledge_artifact(
-    std::uint64_t work_id, std::uint64_t segment_id) {
+Result<void> PipelineController::acknowledge_data(std::uint64_t work_id, std::uint64_t segment_id) {
     std::shared_ptr<RotatedSegment> retired;
     std::unique_lock<std::mutex> slots(state_->segments);
     for (const auto& done : state_->acknowledged) {
@@ -497,17 +495,17 @@ Result<void> PipelineController::acknowledge_artifact(
     }
     auto segment = std::atomic_load(&state_->output->segment);
     if (!segment || segment_id != segment->metadata.segment_id() || work_id == 0 ||
-        !state_->artifact_handed_off) {
+        !state_->data_handed_off) {
         return Status(StatusCode::Conflict, {});
     }
     if (!segment->capacity_snapshot().sealed) {
         return Status(StatusCode::InvalidState, {});
     }
     auto expected = work_id;
-    if (!state_->artifact_work.compare_exchange_strong(expected, 0)) {
+    if (!state_->data_work.compare_exchange_strong(expected, 0)) {
         return Status(StatusCode::Conflict, {});
     }
-    state_->artifact_settled = true;
+    state_->data_settled = true;
     state_->acknowledged[state_->acknowledged_next++ % state_->acknowledged.size()] = {
         work_id, segment_id};
     return {};
@@ -573,7 +571,7 @@ Result<void> PipelineController::cleanup(plugin::Deadline deadline) {
         if (!verified.ok()) {
             return verified.status();
         }
-        const auto path = state_->options.volume->artifacts_directory() /
+        const auto path = state_->options.volume->data_directory() /
                           (std::to_string(state_->options.manifest.segment_id) + ".tmp");
         std::error_code error;
         const auto actual = std::filesystem::symlink_status(path, error);
@@ -589,7 +587,7 @@ Result<void> PipelineController::cleanup(plugin::Deadline deadline) {
         state_->empty_settled = true;
     }
     std::lock_guard<std::mutex> slots(state_->segments);
-    if (state_->successor || state_->retained || state_->artifact_work.load() != 0) {
+    if (state_->successor || state_->retained || state_->data_work.load() != 0) {
         return Status(StatusCode::InvalidState, {});
     }
     return {};
@@ -599,8 +597,7 @@ Result<void> PipelineController::acknowledge_deleted(
     std::uint64_t work_id, std::uint64_t segment_id) {
     PipelineControlCall call(state_->control);
     if (!call || work_id == 0 || segment_id != state_->options.manifest.segment_id ||
-        state_->artifact_work.load() != work_id || !state_->storage_closed ||
-        !state_->source_closed) {
+        state_->data_work.load() != work_id || !state_->storage_closed || !state_->source_closed) {
         return Status(StatusCode::Conflict, {});
     }
     auto segment = std::atomic_load(&state_->output->segment);
@@ -616,8 +613,8 @@ Result<void> PipelineController::acknowledge_deleted(
     if (!settled.ok()) {
         return settled.status();
     }
-    state_->artifact_work = 0;
-    state_->artifact_settled = true;
+    state_->data_work = 0;
+    state_->data_settled = true;
     return {};
 }
 
@@ -633,14 +630,14 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
         current = std::atomic_load(&state_->output->segment);
         result.records = state_->completed;
         result.records.closed = true;
-        result.artifact_work_id = state_->artifact_work.load();
-        result.quiescence.commit_inflight = result.artifact_work_id != 0 ? 1 : 0;
+        result.data_work_id = state_->data_work.load();
+        result.quiescence.commit_inflight = result.data_work_id != 0 ? 1 : 0;
         if (state_->successor) {
             additional = state_->successor;
             result.successor_segment_id = additional->metadata.segment_id();
         } else if (state_->retained) {
             additional = state_->retained->segment;
-            result.artifact_work_id = state_->retained->work_id;
+            result.data_work_id = state_->retained->work_id;
             ++result.quiescence.commit_inflight;
         }
     }
@@ -677,7 +674,7 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
     quiet.source_quiesced = state_->source_quiesced.load() && state_->source_closed.load();
     quiet.storage_closed = state_->storage_closed.load();
     quiet.segment_resources_settled =
-        !current || state_->artifact_settled.load() || state_->empty_settled.load();
+        !current || state_->data_settled.load() || state_->empty_settled.load();
     quiet.callbacks = callbacks.value().callbacks;
     quiet.queued_records = result.queue.queued_records;
     auto outstanding = unsettled_record_count(result.records);

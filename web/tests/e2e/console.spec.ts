@@ -306,12 +306,12 @@ test('RoDAQ Web Console end-to-end operator workflow with memory-only Bearer (WE
   await page.click('button:has-text("Lookup")');
   await expect(page.locator('main')).toContainText('Not found or expired');
 
-  // 9. Artifacts page -> Detail -> Bearer authenticated download
-  await page.click('nav a[href="/artifacts"]');
-  await expect(page).toHaveURL(`${baseUrl}/artifacts`);
+  // 9. Data page -> Detail -> Bearer authenticated download
+  await page.click('nav a[href="/data"]');
+  await expect(page).toHaveURL(`${baseUrl}/data`);
   await expect(page.locator('table tbody tr').first()).toContainText('fake', { timeout: 10_000 });
   await page.locator('table tbody tr td button').first().click();
-  await expect(page.locator('main')).toContainText('Committed Files');
+  await expect(page.locator('main')).toContainText('Data Files');
 
   const downloadPromise = page.waitForEvent('download');
   await page.click('button:has-text("Download")');

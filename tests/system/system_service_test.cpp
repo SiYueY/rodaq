@@ -60,7 +60,7 @@ rodaq::DaqOpenOptions make_options(
     opts.volume.recovery_free_bytes = 4096;
     opts.volume.max_segments = 8;
     opts.volume.max_commit_slots = 4;
-    opts.volume.max_artifacts_per_volume = 64;
+    opts.volume.max_data_per_volume = 64;
 
     rodaq::DaqResourceProfile profile;
     profile.name = "default";
@@ -198,7 +198,7 @@ TEST(SystemServiceTest, PublicDaqRuntimeSnapshotCapabilitiesAndFreshness) {
     EXPECT_FALSE(after_shutdown.value().core_ready);
 }
 
-TEST(SystemServiceTest, PublicRuntimeExecutesEndToEndTaskRecordingAndArtifactRead) {
+TEST(SystemServiceTest, PublicRuntimeExecutesEndToEndTaskRecordingAndDataRead) {
     TestWorkspace dir("e2e");
     auto runtime = rodaq::DaqRuntime::open(make_options(dir.path, rodaq::DaqOpenMode::Initialize));
     ASSERT_TRUE(runtime.ok()) << static_cast<int>(runtime.status().code());
@@ -259,19 +259,18 @@ TEST(SystemServiceTest, PublicRuntimeExecutesEndToEndTaskRecordingAndArtifactRea
     ASSERT_TRUE(stopped.ok());
     ASSERT_EQ(wait_terminal(stopped.value()), rodaq::OperationState::Succeeded);
 
-    rodaq::ArtifactQuery query;
+    rodaq::DataQuery query;
     query.task_id = task_id;
-    const auto artifacts = runtime.value()->artifacts().query_artifacts(query);
-    ASSERT_TRUE(artifacts.ok());
-    ASSERT_FALSE(artifacts.value().items.empty());
-    EXPECT_GT(artifacts.value().items[0].physical_bytes, 0u);
+    const auto data = runtime.value()->data().query_data(query);
+    ASSERT_TRUE(data.ok());
+    ASSERT_FALSE(data.value().items.empty());
+    EXPECT_GT(data.value().items[0].physical_bytes, 0u);
 
-    const auto info =
-        runtime.value()->artifacts().get_artifact(artifacts.value().items[0].artifact_id);
+    const auto info = runtime.value()->data().get_data(data.value().items[0].data_id);
     ASSERT_TRUE(info.ok());
     ASSERT_FALSE(info.value().files.empty());
-    auto reader = runtime.value()->artifacts().acquire_read(
-        info.value().summary.artifact_id, info.value().files[0].file_id);
+    auto reader = runtime.value()->data().acquire_read(
+        info.value().summary.data_id, info.value().files[0].file_id);
     ASSERT_TRUE(reader.ok()) << static_cast<int>(reader.status().code());
     std::vector<std::byte> buf(4096);
     const auto read_res = reader.value().read_at(0, rodaq::MutableBytes{buf.data(), buf.size()});

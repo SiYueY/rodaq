@@ -1,6 +1,6 @@
 # RoDAQ
 
-RoDAQ（Robot Data Acquisition）是面向工业机器人的采集、录制和管理系统。Core 提供本地 Task、System 和 Artifact 服务，官方插件提供 ROS 2 采集和 MCAP 存储。启用 Server 后，`rodaq` daemon 可通过 loopback HTTP API 和同源 Web 控制台操作这些服务。
+RoDAQ（Robot Data Acquisition）是面向工业机器人的采集、录制和管理系统。Core 提供本地 Task、System 和 Data 服务，官方插件提供 ROS 2 采集和 MCAP 存储。启用 Server 后，`rodaq` daemon 可通过 loopback HTTP API 和同源 Web 控制台操作这些服务。
 
 [Notion RoDAQ](https://app.notion.com/p/417da2b2a80f81c68d97cffe766805b3) 是权威设计入口。[00 · 开发实施计划与项目状态](https://app.notion.com/p/418da2b2a80f8141a08ae0cc08a73962) 记录已验证的工程基线和生产资格门禁。
 
@@ -30,3 +30,7 @@ ctest --preset dev
 - [Web 开发与测试](web/README.md)
 - [C++17 编码规范入口](docs/coding_guidelines/cpp_coding_guidelines.md) · [仓库协作约定](AGENTS.md)
 - [Apache License 2.0](LICENSE)
+
+### Pre-release data layout
+
+RoDAQ uses the Data domain across the SDK, HTTP API and Web console. The data volume layout is version 2.0 (`.rodaq/data/`); Manifest schema 2.0 and MCAP content are unchanged. Older volume layout 1.0 is rejected without migrating or deleting existing recording files. Use a fresh state/volume for this pre-release revision and retain old volumes with their original executable. Rebuild SDK consumers against the current headers and libraries.

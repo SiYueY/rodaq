@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#include <rodaq/artifact/artifact_service.hpp>
+#include <rodaq/data/data_service.hpp>
 #include <rodaq/result.hpp>
 #include <rodaq/system/system_service.hpp>
 #include <rodaq/task/task_service.hpp>
@@ -65,7 +65,7 @@ struct DaqVolumePolicy {
     std::chrono::nanoseconds recovery_stable_window{std::chrono::seconds{1}};
     std::uint32_t max_segments{64};
     std::uint32_t max_commit_slots{16};
-    std::uint32_t max_artifacts_per_volume{10000};
+    std::uint32_t max_data_per_volume{10000};
     DurabilityProfile durability{DurabilityProfile::Normal};
 };
 
@@ -90,7 +90,7 @@ struct DaqOpenOptions {
 };
 
 // Public process-level DAQ service boundary for Server and C++ consumers.
-// Exposes only formal TaskService, ArtifactService and SystemService facades.
+// Exposes only formal TaskService, DataService and SystemService facades.
 // Caller must invoke shutdown() before destroying a live runtime.
 class DaqRuntime {
 public:
@@ -101,7 +101,7 @@ public:
     RODAQ_API ~DaqRuntime() noexcept;
 
     RODAQ_API TaskService& tasks() noexcept;
-    RODAQ_API ArtifactService& artifacts() noexcept;
+    RODAQ_API DataService& data() noexcept;
     RODAQ_API SystemService& system() noexcept;
 
     // Periodic maintenance tick (volume sampling, retention, system projection

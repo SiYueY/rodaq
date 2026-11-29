@@ -12,8 +12,7 @@ namespace rodaq::pipeline {
 
 PipelineWriter::PipelineWriter(
     storage::Handle storage, storage::PrepareConfig envelope,
-    std::shared_ptr<artifact::ManagedVolume> volume, AdmissionGate& gate,
-    InstanceId instance) noexcept
+    std::shared_ptr<data::ManagedVolume> volume, AdmissionGate& gate, InstanceId instance) noexcept
 : storage_(std::move(storage)),
   envelope_(envelope),
   volume_(std::move(volume)),
@@ -22,7 +21,7 @@ PipelineWriter::PipelineWriter(
 
 Result<std::unique_ptr<PipelineWriter>> PipelineWriter::prepare(
     storage::Handle storage, const storage::PrepareConfig& envelope,
-    std::shared_ptr<artifact::ManagedVolume> volume, AdmissionGate& gate, InstanceId instance,
+    std::shared_ptr<data::ManagedVolume> volume, AdmissionGate& gate, InstanceId instance,
     std::uint32_t max_prepared_descriptors, plugin::Deadline deadline) {
     if (!volume || !valid_instance_id(instance) || !(gate.instance_id() == instance) ||
         gate.admission_fenced() || gate.snapshot().open ||
@@ -99,7 +98,7 @@ Result<void> PipelineWriter::prepare_descriptor(
             return Status(StatusCode::InvalidState, {});
         }
     }
-    auto captured = artifact::capture_manifest_descriptor(
+    auto captured = data::capture_manifest_descriptor(
         descriptor->view(), 0, 1024 * 1024,
         segment->metadata.limits().max_descriptor_metadata_bytes);
     if (!captured.ok()) {

@@ -22,9 +22,9 @@ import TaskControlPanel from './TaskControlPanel.vue';
 import PipelineRuntimePanel from './runtime/PipelineRuntimePanel.vue';
 import StreamRuntimeTable from './runtime/StreamRuntimeTable.vue';
 import OperationTable from './operations/OperationTable.vue';
-import ArtifactsPage from '../artifacts/ArtifactsPage.vue';
+import DataPage from '../data/DataPage.vue';
 
-type TabKey = 'overview' | 'streams' | 'operations' | 'configuration' | 'artifacts';
+type TabKey = 'overview' | 'streams' | 'operations' | 'configuration' | 'data';
 
 const route = useRoute();
 const router = useRouter();
@@ -34,7 +34,7 @@ const mutation = useTaskMutation();
 const taskId = computed(() => String(route.params.taskId ?? ''));
 const activeTab = computed<TabKey>(() => {
   const q = String(route.query.tab ?? 'overview');
-  if (q === 'streams' || q === 'operations' || q === 'configuration' || q === 'artifacts') {
+  if (q === 'streams' || q === 'operations' || q === 'configuration' || q === 'data') {
     return q;
   }
   return 'overview';
@@ -401,12 +401,12 @@ onBeforeUnmount(() => {
       <button
         type="button"
         role="tab"
-        :aria-selected="activeTab === 'artifacts'"
+        :aria-selected="activeTab === 'data'"
         class="tab-btn"
-        :class="{ active: activeTab === 'artifacts' }"
-        @click="setTab('artifacts')"
+        :class="{ active: activeTab === 'data' }"
+        @click="setTab('data')"
       >
-        Artifacts
+        Data
       </button>
     </nav>
 
@@ -473,8 +473,8 @@ onBeforeUnmount(() => {
       </article>
     </template>
 
-    <template v-else-if="activeTab === 'artifacts'">
-      <ArtifactsPage :fixed-task-id="taskId" />
+    <template v-else-if="activeTab === 'data'">
+      <DataPage :fixed-task-id="taskId" />
     </template>
   </section>
 </template>

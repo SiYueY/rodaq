@@ -85,7 +85,7 @@ enum class DataImpact {
     PreAdmissionOnly,
     AcceptedKnownFailed,
     PersistenceUnknown,
-    ArtifactUnavailableOrCorrupt
+    DataUnavailableOrCorrupt
 };
 
 using WallTime = std::chrono::time_point<std::chrono::system_clock, std::chrono::nanoseconds>;

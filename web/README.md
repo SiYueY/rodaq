@@ -8,7 +8,7 @@ RoDAQ V1 local operator console built with **Vue 3**, **TypeScript**, and **Vite
 - Explicit desktop browser target matrix: `chrome111`, `edge111`, `firefox114`, `safari16.4`.
 - Browser session uses `HttpOnly; SameSite=Strict` cookie + in-memory `RoDAQ-CSRF-Token` recovered via `GET /api/session`; raw credentials and CSRF tokens are never written to `localStorage` or `sessionStorage`.
 - Principal-scoped bounded `PendingMutation` records in `sessionStorage` support idempotent recovery across reloads/timeouts without cross-principal leakage or replay.
-- Artifact downloads use authenticated `HEAD` preflight followed by same-origin browser navigation (never buffering large artifacts into JS memory).
+- Data downloads use authenticated `HEAD` preflight followed by same-origin browser navigation (never buffering large data into JS memory).
 
 ## Build & Verification
 

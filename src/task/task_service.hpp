@@ -9,11 +9,11 @@
 #include <string>
 #include <vector>
 
-#include <rodaq/artifact/artifact_service.hpp>
+#include <rodaq/data/data_service.hpp>
 #include <rodaq/plugin/manager.hpp>
 #include <rodaq/task/task_service.hpp>
 
-#include "../artifact/managed_volume.hpp"
+#include "../data/managed_volume.hpp"
 #include "../execution_lane.hpp"
 #include "../pipeline/pipeline_controller.hpp"
 #include "../pipeline/recording_instance.hpp"
@@ -45,10 +45,10 @@ struct RunInputs {
     std::vector<RunPipeline> pipelines;
 };
 
-struct ArtifactOperations {
-    artifact::VolumeId volume_id;
-    std::function<Result<std::vector<ArtifactId>>(TaskId)> reset_targets;
-    std::function<Result<void>(ArtifactId, std::chrono::steady_clock::time_point)> delete_for_reset;
+struct DataOperations {
+    data::VolumeId volume_id;
+    std::function<Result<std::vector<DataId>>(TaskId)> reset_targets;
+    std::function<Result<void>(DataId, std::chrono::steady_clock::time_point)> delete_for_reset;
     std::function<Result<bool>(TaskId)> retire_eligible;
 };
 
@@ -64,13 +64,13 @@ struct RunExecutionOptions {
         TaskId, std::string_view config_version, ControlGeneration, const TaskConfig&)>
         resolve;
     // Decoupled bounded Commit handoff with post-commit acknowledgement hook.
-    std::function<Result<void>(std::optional<artifact::SealedSegment>&, std::function<void()>)>
+    std::function<Result<void>(std::optional<data::SealedSegment>&, std::function<void()>)>
         commit_with_ack;
-    std::function<Result<void>(artifact::SealedSegment&)> abort_sealed;
+    std::function<Result<void>(data::SealedSegment&)> abort_sealed;
     std::function<Result<std::uint64_t>()> allocate_segment_id;
     // Releases per-Task Writer lane slices on Retire after settlement.
     std::function<void(TaskId)> release_task_resources;
-    ArtifactOperations artifacts;
+    DataOperations data;
 };
 
 struct ServiceOptions {

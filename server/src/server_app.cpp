@@ -836,9 +836,9 @@ struct ServerApp::Impl {
             },
             {drogon::Get});
 
-        // GET /api/artifacts
+        // GET /api/data
         app.registerHandler(
-            "/api/artifacts",
+            "/api/data",
             [this](
                 const drogon::HttpRequestPtr& req,
                 std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
@@ -847,7 +847,7 @@ struct ServerApp::Impl {
                     cb(g.rejection);
                     return;
                 }
-                ArtifactQuery query;
+                DataQuery query;
                 drogon::HttpResponsePtr err_resp;
                 if (!parse_page_request(
                         req, g.request_id, g.api_version, query.limit, query.cursor, err_resp)) {
@@ -917,7 +917,7 @@ struct ServerApp::Impl {
                         invalid_filter("invalid receive_wall_begin/receive_wall_end");
                         return;
                     }
-                    query.receive_wall_time_range = ArtifactWallRange{*b, *e};
+                    query.receive_wall_time_range = DataWallRange{*b, *e};
                 }
                 const auto cm_begin = req->getParameter("committed_begin");
                 const auto cm_end = req->getParameter("committed_end");
@@ -930,9 +930,9 @@ struct ServerApp::Impl {
                         invalid_filter("invalid committed_begin/committed_end");
                         return;
                     }
-                    query.committed_at = ArtifactWallRange{*b, *e};
+                    query.committed_at = DataWallRange{*b, *e};
                 }
-                auto page = services.artifacts->query_artifacts(query);
+                auto page = services.data->query_data(query);
                 if (!page.ok()) {
                     cb(make_error_http(
                         map_core_status(page.status(), FailureDomain::Storage), g.request_id,
@@ -942,14 +942,14 @@ struct ServerApp::Impl {
                 cb(make_json_response(
                     200,
                     make_success_envelope(
-                        g.request_id, serialize_artifact_page(page.value()), g.api_version),
+                        g.request_id, serialize_data_page(page.value()), g.api_version),
                     g.request_id, config.http.max_json_response_bytes, g.api_version));
             },
             {drogon::Get});
 
-        // GET /api/artifacts/{artifact_id}
+        // GET /api/data/{data_id}
         app.registerHandler(
-            "/api/artifacts/{1}",
+            "/api/data/{1}",
             [this](
                 const drogon::HttpRequestPtr& req,
                 std::function<void(const drogon::HttpResponsePtr&)>&& cb,
@@ -959,14 +959,14 @@ struct ServerApp::Impl {
                     cb(g.rejection);
                     return;
                 }
-                auto aid = parse_artifact_id(raw_art_id);
+                auto aid = parse_data_id(raw_art_id);
                 if (!aid.ok()) {
                     cb(make_error_http(
-                        make_request_error(400, "invalid_artifact_id", "malformed artifact_id"),
+                        make_request_error(400, "invalid_data_id", "malformed data_id"),
                         g.request_id, config.http.max_json_response_bytes, g.api_version));
                     return;
                 }
-                auto info = services.artifacts->get_artifact(aid.value());
+                auto info = services.data->get_data(aid.value());
                 if (!info.ok()) {
                     cb(make_error_http(
                         map_core_status(info.status(), FailureDomain::Storage), g.request_id,
@@ -976,14 +976,14 @@ struct ServerApp::Impl {
                 cb(make_json_response(
                     200,
                     make_success_envelope(
-                        g.request_id, serialize_artifact_detail(info.value()), g.api_version),
+                        g.request_id, serialize_data_detail(info.value()), g.api_version),
                     g.request_id, config.http.max_json_response_bytes, g.api_version));
             },
             {drogon::Get});
 
-        // HEAD / GET /api/artifacts/{artifact_id}/files/{file_id}
+        // HEAD / GET /api/data/{data_id}/files/{file_id}
         app.registerHandler(
-            "/api/artifacts/{1}/files/{2}",
+            "/api/data/{1}/files/{2}",
             [this](
                 const drogon::HttpRequestPtr& req,
                 std::function<void(const drogon::HttpResponsePtr&)>&& cb,
@@ -993,24 +993,24 @@ struct ServerApp::Impl {
                     cb(g.rejection);
                     return;
                 }
-                auto aid = parse_artifact_id(raw_art_id);
-                auto fid = parse_artifact_file_id(raw_file_id);
+                auto aid = parse_data_id(raw_art_id);
+                auto fid = parse_data_file_id(raw_file_id);
                 if (!aid.ok() || !fid.ok()) {
                     cb(make_error_http(
                         make_request_error(
-                            400, "invalid_artifact_file_id", "malformed artifact_id or file_id"),
+                            400, "invalid_data_file_id", "malformed data_id or file_id"),
                         g.request_id, config.http.max_json_response_bytes, g.api_version));
                     return;
                 }
                 if (req->isHead()) {
-                    auto info = services.artifacts->get_artifact(aid.value());
+                    auto info = services.data->get_data(aid.value());
                     if (!info.ok()) {
                         cb(make_error_http(
                             map_core_status(info.status(), FailureDomain::Storage), g.request_id,
                             config.http.max_json_response_bytes, g.api_version));
                         return;
                     }
-                    const ArtifactFileInfo* matched = nullptr;
+                    const DataFileInfo* matched = nullptr;
                     for (const auto& f : info.value().files) {
                         if (f.file_id == fid.value()) {
                             matched = &f;
@@ -1019,7 +1019,7 @@ struct ServerApp::Impl {
                     }
                     if (!matched) {
                         cb(make_error_http(
-                            make_request_error(404, "not_found", "artifact file not found"),
+                            make_request_error(404, "not_found", "data file not found"),
                             g.request_id, config.http.max_json_response_bytes, g.api_version));
                         return;
                     }
@@ -1049,23 +1049,23 @@ struct ServerApp::Impl {
                     std::make_shared<std::function<void(const drogon::HttpResponsePtr&)>>(
                         std::move(cb));
 
-                // Acquire ArtifactReadHandle on bounded download disk worker (off event loop).
+                // Acquire DataReadHandle on bounded download disk worker (off event loop).
                 // Capture shared ServerExecutionContext (never raw Impl*) so detached late return
                 // after shutdown timeout remains memory-safe.
-                const bool queued = downloads->submit_open([ctx = this->ctx, art_id = aid.value(),
+                const bool queued = downloads->submit_open([ctx = this->ctx, data_id = aid.value(),
                                                             file_id = fid.value(), range_hdr,
                                                             if_range_hdr, conn_weak, shared_cb,
                                                             req_id = g.request_id,
                                                             ver = g.api_version]() {
                     const auto max_resp = ctx->config.http.max_json_response_bytes;
-                    auto info = ctx->services.artifacts->get_artifact(art_id);
+                    auto info = ctx->services.data->get_data(data_id);
                     if (!info.ok()) {
                         (*shared_cb)(make_error_http(
                             map_core_status(info.status(), FailureDomain::Storage), req_id,
                             max_resp, ver));
                         return;
                     }
-                    const ArtifactFileInfo* matched = nullptr;
+                    const DataFileInfo* matched = nullptr;
                     for (const auto& f : info.value().files) {
                         if (f.file_id == file_id) {
                             matched = &f;
@@ -1074,18 +1074,18 @@ struct ServerApp::Impl {
                     }
                     if (!matched) {
                         (*shared_cb)(make_error_http(
-                            make_request_error(404, "not_found", "artifact file not found"), req_id,
+                            make_request_error(404, "not_found", "data file not found"), req_id,
                             max_resp, ver));
                         return;
                     }
-                    auto acquired = ctx->services.artifacts->acquire_read(art_id, file_id);
+                    auto acquired = ctx->services.data->acquire_read(data_id, file_id);
                     if (!acquired.ok()) {
                         (*shared_cb)(make_error_http(
                             map_core_status(acquired.status(), FailureDomain::Storage), req_id,
                             max_resp, ver));
                         return;
                     }
-                    auto handle = std::make_shared<ArtifactReadHandle>(std::move(acquired.value()));
+                    auto handle = std::make_shared<DataReadHandle>(std::move(acquired.value()));
                     const std::uint64_t full_length = handle->size();
 
                     std::string effective_range = range_hdr;
@@ -1133,8 +1133,8 @@ struct ServerApp::Impl {
                     }
 
                     RODAQ_LOG_INFO(
-                        "server download_started request_id={} artifact={}/{}", req_id,
-                        to_string(art_id), to_string(file_id));
+                        "server download_started request_id={} data={}/{}", req_id,
+                        to_string(data_id), to_string(file_id));
 
                     std::string header_block;
                     header_block.reserve(512);
@@ -1260,7 +1260,7 @@ Result<void> ServerApp::start(ServerConfig config, ServerServices services) {
     if (impl_->started.load(std::memory_order_acquire)) {
         return Status(StatusCode::InvalidState, "ServerApp already started");
     }
-    if (!services.tasks || !services.system || !services.artifacts) {
+    if (!services.tasks || !services.system || !services.data) {
         return Status(StatusCode::InvalidArgument, "ServerServices pointers must be non-null");
     }
     auto valid = validate_server_config(config);

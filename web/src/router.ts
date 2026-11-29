@@ -5,7 +5,7 @@ import OverviewPage from './features/overview/OverviewPage.vue';
 import TaskListPage from './features/tasks/TaskListPage.vue';
 import TaskEditorPage from './features/tasks/TaskEditorPage.vue';
 import TaskDetailPage from './features/tasks/TaskDetailPage.vue';
-import ArtifactsPage from './features/artifacts/ArtifactsPage.vue';
+import DataPage from './features/data/DataPage.vue';
 import SystemPage from './features/system/SystemPage.vue';
 
 declare module 'vue-router' {
@@ -53,10 +53,10 @@ export const routes: RouteRecordRaw[] = [
     meta: { requiresAuth: true, title: 'Configure Task' },
   },
   {
-    path: '/artifacts',
-    name: 'artifacts',
-    component: ArtifactsPage,
-    meta: { requiresAuth: true, title: 'Artifacts' },
+    path: '/data',
+    name: 'data',
+    component: DataPage,
+    meta: { requiresAuth: true, title: 'Data' },
   },
   {
     path: '/system',

@@ -32,7 +32,7 @@ bool add(T& target, T value) noexcept {
 
 Result<void> abort_unopened(
     const std::shared_ptr<RecordingSegment>& segment,
-    const std::shared_ptr<artifact::ManagedVolume>& volume) {
+    const std::shared_ptr<data::ManagedVolume>& volume) {
     segment->close_admission();
     auto verified = volume->verify();
     if (!verified.ok()) {
@@ -40,7 +40,7 @@ Result<void> abort_unopened(
     }
     std::error_code error;
     const auto actual = std::filesystem::symlink_status(
-        volume->artifacts_directory() / (std::to_string(segment->metadata.segment_id()) + ".tmp"),
+        volume->data_directory() / (std::to_string(segment->metadata.segment_id()) + ".tmp"),
         error);
     if ((error && error != std::errc::no_such_file_or_directory) ||
         actual.type() != std::filesystem::file_type::not_found) {
@@ -66,7 +66,7 @@ Result<bool> PipelineController::rotation_due(
         if (state_->successor) {
             return true;
         }
-        if (state_->retained || state_->artifact_work.load() != 0) {
+        if (state_->retained || state_->data_work.load() != 0) {
             return false;
         }
         current = std::atomic_load(&state_->output->segment);
@@ -125,7 +125,7 @@ Result<void> add_segment_records(
     return {};
 }
 
-Result<std::optional<artifact::SealedSegment>> PipelineController::rotate(
+Result<std::optional<data::SealedSegment>> PipelineController::rotate(
     std::uint64_t successor_segment_id, plugin::Deadline deadline) {
     PipelineControlCall call(state_->control);
     if (!call) {
@@ -264,7 +264,7 @@ Result<std::optional<artifact::SealedSegment>> PipelineController::rotate(
     }
 }
 
-Result<std::optional<artifact::SealedSegment>> PipelineController::State::finish_rotation(
+Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rotation(
     plugin::Deadline deadline) {
     auto old = std::atomic_load(&output->segment);
     auto next = successor;
@@ -322,17 +322,17 @@ Result<std::optional<artifact::SealedSegment>> PipelineController::State::finish
         return Status(StatusCode::Unavailable, {});
     }
     std::shared_ptr<RotatedSegment> retired;
-    std::optional<artifact::SealedSegment> handoff;
+    std::optional<data::SealedSegment> handoff;
     if (facts.accepted != 0) {
         retired = std::make_shared<RotatedSegment>();
-        if (artifact_work.load() == 0) {
+        if (data_work.load() == 0) {
             auto work = next_work_id();
             if (!work.ok()) {
                 return work.status();
             }
-            artifact_work = work.value();
+            data_work = work.value();
         }
-        const auto work = artifact_work.load();
+        const auto work = data_work.load();
         if (facts.unknown != 0 || facts.written == 0) {
             return Status(StatusCode::DataLoss, {});
         }
@@ -371,9 +371,9 @@ Result<std::optional<artifact::SealedSegment>> PipelineController::State::finish
         options.manifest.segment_id = next->metadata.segment_id();
         ++options.manifest.segment_sequence;
         segment_started_at = successor_started_at;
-        artifact_work = 0;
-        artifact_settled = false;
-        artifact_handed_off = false;
+        data_work = 0;
+        data_settled = false;
+        data_handed_off = false;
         empty_settled = false;
         rotation_seal_attempted = false;
     }

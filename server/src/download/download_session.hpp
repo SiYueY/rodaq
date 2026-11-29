@@ -17,7 +17,7 @@
 #include <trantor/net/AsyncStream.h>
 #include <trantor/net/TcpConnection.h>
 
-#include <rodaq/artifact/artifact_service.hpp>
+#include <rodaq/data/data_service.hpp>
 #include <rodaq/result.hpp>
 
 namespace rodaq::server {
@@ -48,9 +48,9 @@ std::string build_content_disposition(std::string_view raw_display_name);
 
 class DownloadRegistry;
 
-// Unique cross-thread ownership bridge between ArtifactReadHandle (blocking
+// Unique cross-thread ownership bridge between DataReadHandle (blocking
 // disk worker) and Drogon/Trantor AsyncStream transport (event loop). Releases
-// ArtifactReadHandle/ReadLease and download capacity strictly once, only after
+// DataReadHandle/ReadLease and download capacity strictly once, only after
 // any in-flight read_at() has actually returned and transport has closed.
 class DownloadSession : public std::enable_shared_from_this<DownloadSession> {
 public:
@@ -59,7 +59,7 @@ public:
         std::uint64_t chunk_bytes{1048576};
         std::uint64_t max_bytes_in_flight{8388608};
         ByteRange range;
-        std::shared_ptr<ArtifactReadHandle> handle;
+        std::shared_ptr<DataReadHandle> handle;
         std::weak_ptr<trantor::TcpConnection> connection;
         std::function<bool(std::shared_ptr<DownloadSession>, std::uint64_t, std::size_t)>
             submit_disk_read;
@@ -111,7 +111,7 @@ private:
     std::function<void(std::uint64_t, std::uint64_t, bool)> on_terminal_;
 
     mutable std::mutex mutex_;
-    std::shared_ptr<ArtifactReadHandle> handle_;
+    std::shared_ptr<DataReadHandle> handle_;
     trantor::AsyncStreamPtr stream_;
     std::vector<std::byte> chunk_buffer_;
     std::uint64_t next_offset_{0};

@@ -722,15 +722,15 @@ finally:
             res_op = wait_op(op_b["data"]["operation_id"])
             assert res_op["state"] == "succeeded", f"{kind} failed: {res_op}"
 
-        # Query committed MCAP artifacts & verify >=2 segments committed.
-        c, arts_body, _ = http_json(base_url, "GET", f"/api/artifacts?task_id={task_id}&limit=50")
+        # Query committed MCAP data & verify >=2 segments committed.
+        c, data_body, _ = http_json(base_url, "GET", f"/api/data?task_id={task_id}&limit=50")
         assert c == 200
-        arts = arts_body["data"]["items"]
-        assert len(arts) >= 2, f"Expected >=2 rotated MCAP artifacts, got {len(arts)}"
-        total_committed_bytes = sum(int(a["physical_bytes"]) for a in arts)
+        data_items = data_body["data"]["items"]
+        assert len(data_items) >= 2, f"Expected >=2 rotated MCAP data, got {len(data_items)}"
+        total_committed_bytes = sum(int(a["physical_bytes"]) for a in data_items)
 
-        first_art_id = arts[0]["artifact_id"]
-        c, detail_body, _ = http_json(base_url, "GET", f"/api/artifacts/{first_art_id}")
+        first_data_id = data_items[0]["data_id"]
+        c, detail_body, _ = http_json(base_url, "GET", f"/api/data/{first_data_id}")
         assert c == 200
         mcap_file = next(f for f in detail_body["data"]["files"] if f["display_name"].endswith(".mcap"))
 
@@ -749,7 +749,7 @@ finally:
         assert "/rel_chatter" in bag_info and "/rel_telemetry" in bag_info, f"Missing topics in ros2 bag info:\n{bag_info}"
 
         # SIGKILL during active recording -> restart rebuilds Catalog synchronously,
-        # cleans staging .tmp, preserves committed artifacts byte-for-byte, and starts Task in Stopped.
+        # cleans staging .tmp, preserves committed data byte-for-byte, and starts Task in Stopped.
         c, op_s1, _ = http_json(
             base_url,
             "POST",
@@ -769,8 +769,8 @@ finally:
         daemon = start_daemon("existing")
         restart_ready_ms = round((time.perf_counter() - t_restart0) * 1000.0, 1)
 
-        c, arts_after, _ = http_json(base_url, "GET", f"/api/artifacts?task_id={task_id}&limit=50")
-        assert c == 200 and len(arts_after["data"]["items"]) >= len(arts)
+        c, data_after, _ = http_json(base_url, "GET", f"/api/data?task_id={task_id}&limit=50")
+        assert c == 200 and len(data_after["data"]["items"]) >= len(data_items)
         sc_after, after_bytes, _ = http_bytes(base_url, mcap_file["download_url"])
         assert sc_after == 200 and after_bytes == full_bytes
 
@@ -848,7 +848,7 @@ finally:
         result = {
             "status": "passed",
             "ros_distro": ROS_DISTRO,
-            "committed_mcap_artifacts_before_restart": len(arts),
+            "committed_mcap_data_before_restart": len(data_items),
             "total_committed_physical_bytes": total_committed_bytes,
             "sustained_committed_mb_per_s": round(throughput_mb_s, 2),
             "max_accepted_records_observed": max_accepted_records,
@@ -858,7 +858,7 @@ finally:
             "ros2_bag_info_verified": True,
             "sigkill_restart_ready_ms": restart_ready_ms,
             "sigkill_restart_task_stopped": True,
-            "committed_artifact_loss_count": 0,
+            "committed_data_loss_count": 0,
             "mid_download_disconnect_lease_release_and_reset": True,
             "api_latency_ms": {
                 "samples": len(api_latencies_ms),

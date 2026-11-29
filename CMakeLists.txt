@@ -105,16 +105,16 @@ target_sources(rodaq_daq_obj PRIVATE
     src/pipeline/record_budget.cpp src/pipeline/record.cpp src/pipeline/record_queue.cpp
     src/pipeline/pipeline_controller.cpp src/pipeline/pipeline_rotation.cpp)
 target_sources(rodaq_daq_obj PRIVATE
-    src/artifact/volume_capacity.cpp
-    src/artifact/managed_volume.cpp
-    src/artifact/sealed_files.cpp
-    src/artifact/segment_committer.cpp
-    src/artifact/artifact_catalog.cpp src/artifact/artifact_service.cpp
-    src/artifact/artifact_query.cpp src/artifact/artifact_reader.cpp
-    src/artifact/startup_scan.cpp
-    src/artifact/artifact_delete.cpp
-    src/artifact/artifact_retention.cpp
-    src/artifact/manifest.cpp
+    src/data/volume_capacity.cpp
+    src/data/managed_volume.cpp
+    src/data/sealed_files.cpp
+    src/data/segment_committer.cpp
+    src/data/data_catalog.cpp src/data/data_service.cpp
+    src/data/data_query.cpp src/data/data_reader.cpp
+    src/data/startup_scan.cpp
+    src/data/data_delete.cpp
+    src/data/data_retention.cpp
+    src/data/manifest.cpp
     src/pipeline/segment_metadata.cpp
     src/pipeline/recording_segment.cpp
     src/pipeline/admission.cpp

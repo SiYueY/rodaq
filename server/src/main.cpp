@@ -78,7 +78,7 @@ int main(int argc, char** argv) {
     std::signal(SIGINT, handle_signal);
     std::signal(SIGTERM, handle_signal);
 
-    // Synchronous fail-fast startup: open Core + complete Artifact Catalog scan before HTTP Ready.
+    // Synchronous fail-fast startup: open Core + complete Data Catalog scan before HTTP Ready.
     auto runtime_res = rodaq::DaqRuntime::open(std::move(dep.value().daq));
     if (!runtime_res.ok()) {
         RODAQ_LOG_ERROR("DaqRuntime::open failed: {}", runtime_res.status().message());
@@ -92,7 +92,7 @@ int main(int argc, char** argv) {
     rodaq::server::ServerServices services;
     services.tasks = &runtime->tasks();
     services.system = &runtime->system();
-    services.artifacts = &runtime->artifacts();
+    services.data = &runtime->data();
     services.lifetime_pin = runtime;
 
     const auto shutdown_budget = dep.value().server.timeouts.shutdown;

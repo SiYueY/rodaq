@@ -230,18 +230,17 @@ TEST_F(TaskServiceTest, RejectedResetAndRetireDispatchCompleteAndReleaseControl)
     EXPECT_TRUE(service_->reset(id.value(), {"retry"}, {true, 3}).ok());
 }
 
-TEST_F(TaskServiceTest, ThrowingArtifactCallbacksCompleteResetAndRetire) {
+TEST_F(TaskServiceTest, ThrowingDataCallbacksCompleteResetAndRetire) {
     auto execution = std::make_shared<task::RunExecutionOptions>();
     execution->cleanup_lane = control_lane_;
-    execution->artifacts.reset_targets =
-        [](rodaq::TaskId) -> rodaq::Result<std::vector<rodaq::ArtifactId>> {
+    execution->data.reset_targets = [](rodaq::TaskId) -> rodaq::Result<std::vector<rodaq::DataId>> {
         throw std::bad_alloc();
     };
-    execution->artifacts.delete_for_reset = [](rodaq::ArtifactId, auto) -> rodaq::Result<void> {
+    execution->data.delete_for_reset = [](rodaq::DataId, auto) -> rodaq::Result<void> {
         return {};
     };
-    execution->artifacts.retire_eligible = [](rodaq::TaskId) -> rodaq::Result<bool> {
-        throw std::runtime_error("artifact eligibility");
+    execution->data.retire_eligible = [](rodaq::TaskId) -> rodaq::Result<bool> {
+        throw std::runtime_error("data eligibility");
     };
     options_.execution = execution;
     open_service();

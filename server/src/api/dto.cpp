@@ -431,7 +431,7 @@ nlohmann::json serialize_task_runtime(const TaskRuntimeSnapshot& runtime) {
               {{"lag_ms", nullptr},
                {"durable_bytes_per_second", 0.0},
                {"pending_segments", commit_items},
-               {"last_committed_artifact_id", nullptr},
+               {"last_committed_data_id", nullptr},
                {"last_progress_at", nullptr}}},
              {"streams", std::move(streams)}});
     }
@@ -443,9 +443,9 @@ nlohmann::json serialize_task_runtime(const TaskRuntimeSnapshot& runtime) {
         {"pipelines", std::move(pipelines)}};
 }
 
-nlohmann::json serialize_artifact_summary(const ArtifactSummary& summary) {
+nlohmann::json serialize_data_summary(const DataSummary& summary) {
     return nlohmann::json{
-        {"artifact_id", to_string(summary.artifact_id)},
+        {"data_id", to_string(summary.data_id)},
         {"task_id", to_string(summary.task_id)},
         {"pipeline_id", std::to_string(summary.pipeline_id)},
         {"segment_id", std::to_string(summary.segment_id)},
@@ -459,9 +459,9 @@ nlohmann::json serialize_artifact_summary(const ArtifactSummary& summary) {
         {"data_impact", to_wire_string(summary.data_impact)}};
 }
 
-nlohmann::json serialize_artifact_detail(const ArtifactInfo& info) {
-    auto doc = serialize_artifact_summary(info.summary);
-    const std::string art_id = to_string(info.summary.artifact_id);
+nlohmann::json serialize_data_detail(const DataInfo& info) {
+    auto doc = serialize_data_summary(info.summary);
+    const std::string data_id = to_string(info.summary.data_id);
     nlohmann::json files = nlohmann::json::array();
     for (const auto& f : info.files) {
         const std::string fid = to_string(f.file_id);
@@ -471,7 +471,7 @@ nlohmann::json serialize_artifact_detail(const ArtifactInfo& info) {
              {"size", f.size},
              {"media_type", f.media_type},
              {"etag", f.etag},
-             {"download_url", "/api/artifacts/" + art_id + "/files/" + fid}});
+             {"download_url", "/api/data/" + data_id + "/files/" + fid}});
     }
     std::uint64_t gap_count = 0;
     nlohmann::json gaps = nlohmann::json::array();
@@ -505,10 +505,10 @@ nlohmann::json serialize_artifact_detail(const ArtifactInfo& info) {
     return doc;
 }
 
-nlohmann::json serialize_artifact_page(const ArtifactPage& page) {
+nlohmann::json serialize_data_page(const DataPage& page) {
     nlohmann::json items = nlohmann::json::array();
     for (const auto& item : page.items) {
-        items.push_back(serialize_artifact_summary(item));
+        items.push_back(serialize_data_summary(item));
     }
     return nlohmann::json{
         {"items", std::move(items)},

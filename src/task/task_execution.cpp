@@ -14,8 +14,8 @@
 #include <utility>
 #include <vector>
 
-#include "../artifact/artifact_catalog.hpp"
-#include "../artifact/volume_capacity.hpp"
+#include "../data/data_catalog.hpp"
+#include "../data/volume_capacity.hpp"
 
 namespace rodaq {
 namespace {
@@ -28,11 +28,11 @@ DataImpact combine_impact(DataImpact left, DataImpact right) noexcept {
 void commit_sealed_segment(
     const task::RunExecutionOptions& exec_opts,
     const std::shared_ptr<pipeline::PipelineController>& controller,
-    std::optional<artifact::SealedSegment>& sealed, StatusCode& failure, DataImpact& impact) {
+    std::optional<data::SealedSegment>& sealed, StatusCode& failure, DataImpact& impact) {
     const auto work_id = sealed->work_id;
     const auto seg_id = sealed->segment_id;
     auto ack = [controller, work_id, seg_id]() noexcept {
-        (void)controller->acknowledge_artifact(work_id, seg_id);
+        (void)controller->acknowledge_data(work_id, seg_id);
     };
     Result<void> committed = Status(StatusCode::ResourceExhausted, {});
     try {
@@ -804,23 +804,23 @@ void TaskService::State::start_reset(
                 ~ActiveGuard() noexcept { counter.fetch_sub(1, std::memory_order_release); }
             } active{owner->active_jobs};
 
-            const auto& artifacts = owner->options->execution->artifacts;
+            const auto& data = owner->options->execution->data;
             StatusCode fail = StatusCode::Ok;
             std::size_t deleted_count = 0;
             std::size_t failed_count = 0;
 
             try {
-                if (!artifacts.reset_targets || !artifacts.delete_for_reset) {
+                if (!data.reset_targets || !data.delete_for_reset) {
                     fail = StatusCode::Unavailable;
                 } else {
-                    auto targets = artifacts.reset_targets(entry->id);
+                    auto targets = data.reset_targets(entry->id);
                     if (!targets.ok()) {
                         fail = targets.status().code();
                     } else {
                         const auto deadline = std::chrono::steady_clock::now() +
                                               owner->options->execution->native_timeout;
                         for (const auto id : targets.value()) {
-                            auto res = artifacts.delete_for_reset(id, deadline);
+                            auto res = data.delete_for_reset(id, deadline);
                             if (res.ok() || res.status().code() == StatusCode::NotFound) {
                                 ++deleted_count;
                             } else {
@@ -910,10 +910,10 @@ void TaskService::State::start_retire(
             const auto& exec_opts = *owner->options->execution;
             StatusCode fail = StatusCode::Ok;
             try {
-                if (!exec_opts.artifacts.retire_eligible) {
+                if (!exec_opts.data.retire_eligible) {
                     fail = StatusCode::Unavailable;
                 } else {
-                    auto eligible = exec_opts.artifacts.retire_eligible(entry->id);
+                    auto eligible = exec_opts.data.retire_eligible(entry->id);
                     if (!eligible.ok()) {
                         fail = eligible.status().code();
                     } else if (!eligible.value()) {
@@ -1255,9 +1255,9 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
 }
 
 Result<void> TaskService::reconcile_volume(
-    artifact::VolumeSpaceCondition condition, std::uint64_t now_monotonic) {
-    const bool stopped = condition == artifact::VolumeSpaceCondition::Stopped ||
-                         condition == artifact::VolumeSpaceCondition::Unknown;
+    data::VolumeSpaceCondition condition, std::uint64_t now_monotonic) {
+    const bool stopped = condition == data::VolumeSpaceCondition::Stopped ||
+                         condition == data::VolumeSpaceCondition::Unknown;
     if (!stopped) {
         return {};
     }
@@ -1265,7 +1265,7 @@ Result<void> TaskService::reconcile_volume(
     return drain_shutdown(true);
 }
 
-Result<void> TaskService::apply_retention(artifact::ArtifactCatalog& catalog) {
+Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
     std::vector<std::shared_ptr<task::TaskEntry>> snapshot;
     {
         std::lock_guard<std::mutex> lock(state_->catalog_mutex);
@@ -1291,7 +1291,7 @@ Result<void> TaskService::apply_retention(artifact::ArtifactCatalog& catalog) {
                 break;
             }
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-            auto deleted = catalog.delete_artifact(*selection.value().candidate, deadline);
+            auto deleted = catalog.delete_data(*selection.value().candidate, deadline);
             if (!deleted.ok()) {
                 break;
             }

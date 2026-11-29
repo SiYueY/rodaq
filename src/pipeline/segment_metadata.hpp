@@ -5,7 +5,7 @@
 #include <memory>
 #include <vector>
 
-#include "../artifact/manifest.hpp"
+#include "../data/manifest.hpp"
 
 namespace rodaq::pipeline {
 
@@ -104,24 +104,24 @@ Result<std::uint64_t> unsettled_record_count(const SegmentMetadataSnapshot& snap
 class SegmentMetadata {
 public:
     static Result<SegmentMetadata> create(
-        artifact::ManifestIdentity identity, std::vector<StreamId> streams,
-        const storage::PrepareConfig& envelope, artifact::ManifestLimits limits);
+        data::ManifestIdentity identity, std::vector<StreamId> streams,
+        const storage::PrepareConfig& envelope, data::ManifestLimits limits);
     SegmentMetadata(const SegmentMetadata&) = delete;
     SegmentMetadata& operator=(const SegmentMetadata&) = delete;
     SegmentMetadata(SegmentMetadata&&) noexcept = default;
     SegmentMetadata& operator=(SegmentMetadata&&) noexcept = default;
 
-    Result<DescriptorMetadataReservation> reserve_descriptor(artifact::ManifestDescriptor facts);
+    Result<DescriptorMetadataReservation> reserve_descriptor(data::ManifestDescriptor facts);
     Result<RecordMetadataReservation> reserve_record(
         StreamId stream_id, rodaq_descriptor_id_t descriptor_id, const time::ClockSample& received,
         std::uint64_t recording_ns);
     void close_admission();
     SegmentMetadataSnapshot snapshot() const;
-    Result<artifact::SegmentManifest> capture_manifest(
-        std::vector<artifact::FileEvidence> files, WallTime committed_at) const;
+    Result<data::SegmentManifest> capture_manifest(
+        std::vector<data::FileEvidence> files, WallTime committed_at) const;
     std::uint64_t segment_id() const noexcept;
     TaskId task_id() const noexcept;
-    const artifact::ManifestLimits& limits() const noexcept;
+    const data::ManifestLimits& limits() const noexcept;
 
 private:
     explicit SegmentMetadata(std::shared_ptr<SegmentMetadataState> state) noexcept;

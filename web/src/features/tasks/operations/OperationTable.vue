@@ -90,7 +90,7 @@ async function runLookup(): Promise<void> {
     <div v-if="lookupNotFound" class="banner banner-info" role="status">
       <span>
         <strong>Not found or expired:</strong> Operation ID is not in retained history. Inspect
-        current Task generation, Desired/Execution state, and committed Artifacts above.
+        current Task generation, Desired/Execution state, and committed Data above.
       </span>
     </div>
     <ErrorPanel v-if="lookupError" :error="lookupError" title="Operation Lookup Error" />

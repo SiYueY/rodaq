@@ -95,7 +95,7 @@
     },
     {
       "requirement": "FUNC-05",
-      "modules": "Task/Pipeline/Artifact",
+      "modules": "Task/Pipeline/Data",
       "gates": [
         "S4B",
         "S7"
@@ -134,7 +134,7 @@
     },
     {
       "requirement": "FUNC-07",
-      "modules": "Pipeline/Storage/Artifact",
+      "modules": "Pipeline/Storage/Data",
       "gates": [
         "S2",
         "S3",
@@ -157,13 +157,13 @@
     },
     {
       "requirement": "FUNC-08",
-      "modules": "Artifact/Server",
+      "modules": "Data/Server",
       "gates": [
         "S4B",
         "S5"
       ],
       "planned_tests": [
-        "artifact_query_read_download"
+        "data_query_read_download"
       ],
       "implemented_tests": [
         "LedgerStoreTest.*",
@@ -180,7 +180,7 @@
     },
     {
       "requirement": "FUNC-09",
-      "modules": "ROS2/MCAP/Artifact",
+      "modules": "ROS2/MCAP/Data",
       "gates": [
         "S3",
         "S7"
@@ -191,7 +191,7 @@
       "implemented_tests": [
         "RodaqMeta.*",
         "Ros2Runtime.SeparatelyInstalledCustomMessageRecordsWithoutCompiledMessageHeaders",
-        "Ros2Runtime.FormalTaskRecordsRos2ThroughMcapCommitAndArtifactRead",
+        "Ros2Runtime.FormalTaskRecordsRos2ThroughMcapCommitAndDataRead",
         "Ros2Runtime.RepresentativeCameraAndLateJointsSurviveRotationPauseResumeAndCommit",
         "web/tests/e2e/ros2_mcap.spec.ts",
         "tools/verify_release_package.py"
@@ -222,7 +222,7 @@
     },
     {
       "requirement": "FUNC-11",
-      "modules": "Task/Artifact",
+      "modules": "Task/Data",
       "gates": [
         "S4C",
         "S7"
@@ -247,7 +247,7 @@
     },
     {
       "requirement": "FUNC-12",
-      "modules": "Task/Artifact",
+      "modules": "Task/Data",
       "gates": [
         "S4C",
         "S5"
@@ -258,7 +258,7 @@
       "implemented_tests": [
         "RetirementStoreTest.*",
         "ResetRetireTest.*",
-        "DeletePublicationBoundaries/ArtifactDeletePublicationTest.*",
+        "DeletePublicationBoundaries/DataDeletePublicationTest.*",
         "PartialDeletionWindows/DeleteRecoveryWindowTest.*",
         "TaskControllerTest.ResetSetsIntentBlocksOtherOperationsAndClearsOnTerminal",
         "TaskControllerTest.RetireAcceptedFromStoppedIdleBlocksConcurrentOps",

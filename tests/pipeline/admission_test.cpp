@@ -1,8 +1,8 @@
 #include "pipeline/admission.hpp"
-#include "artifact/segment_committer.hpp"
+#include "data/segment_committer.hpp"
 #include "persistence/atomic_file.hpp"
 #include "pipeline/descriptor.hpp"
-#include "../artifact/manifest_fixture.hpp"
+#include "../data/manifest_fixture.hpp"
 
 #include <gtest/gtest.h>
 
@@ -31,7 +31,7 @@ extern thread_local bool reject;
 namespace {
 
 namespace pipeline = rodaq::pipeline;
-namespace artifact = rodaq::artifact;
+namespace data = rodaq::data;
 
 class AdmissionTest : public testing::Test {
 protected:
@@ -44,11 +44,11 @@ protected:
         root_ = prepared;
         std::filesystem::create_directory(root_ / "volume");
         auto managed =
-            artifact::ManagedVolume::open(root_ / "volume", artifact::VolumeOpenMode::Initialize);
+            data::ManagedVolume::open(root_ / "volume", data::VolumeOpenMode::Initialize);
         ASSERT_TRUE(managed.ok());
         managed_volume_ = std::move(managed.value());
 
-        auto volume = artifact::VolumeCapacity::create({1000000, 1000000, 100, 1000, 8, 8, 16});
+        auto volume = data::VolumeCapacity::create({1000000, 1000000, 100, 1000, 8, 8, 16});
         ASSERT_TRUE(volume.ok());
         volume_.emplace(std::move(volume.value()));
         auto probe = volume_->begin_space_sample(100);
@@ -76,7 +76,7 @@ protected:
         limits.max_relative_path_bytes = 64;
         storage_limits_ = limits;
 
-        artifact::ManifestLimits manifest_limits;
+        data::ManifestLimits manifest_limits;
         manifest_limits.max_bytes = 8192;
         manifest_limits.max_files = 2;
         manifest_limits.max_descriptors = 8;
@@ -88,7 +88,7 @@ protected:
 
         stream_.active_descriptor = make_descriptor(1);
         ASSERT_TRUE(stream_.active_descriptor);
-        auto facts = artifact::capture_manifest_descriptor(stream_.active_descriptor->view(), 0);
+        auto facts = data::capture_manifest_descriptor(stream_.active_descriptor->view(), 0);
         ASSERT_TRUE(facts.ok());
         auto descriptor_metadata =
             stream_.segment->metadata.reserve_descriptor(std::move(facts.value()));
@@ -154,7 +154,7 @@ protected:
         return budget_->snapshot().records != 0;
     }
 
-    std::optional<artifact::VolumeCapacity> volume_;
+    std::optional<data::VolumeCapacity> volume_;
     pipeline::StreamAdmission stream_{1, 8};
     std::optional<pipeline::RecordBudget> budget_;
     std::optional<pipeline::PayloadPool> pool_;
@@ -165,7 +165,7 @@ protected:
     rodaq::time::ClockSample received_;
     std::array<std::uint8_t, 4> bytes_{1, 2, 3, 4};
     std::filesystem::path root_;
-    std::shared_ptr<artifact::ManagedVolume> managed_volume_;
+    std::shared_ptr<data::ManagedVolume> managed_volume_;
     rodaq::storage::PrepareConfig storage_limits_{};
 };
 
@@ -372,7 +372,7 @@ TEST_F(AdmissionTest, AcceptedCopyAndActualFileTransferAllOwnershipIntoAtomicCom
     rodaq::storage::SegmentSealResult seal;
     seal.files = {{"data.mcap", 4}};
     seal.total_physical_bytes = 4;
-    auto files = artifact::SealedFiles::open(managed_volume_, 7, seal, storage_limits_, 8192);
+    auto files = data::SealedFiles::open(managed_volume_, 7, seal, storage_limits_, 8192);
     ASSERT_TRUE(files.ok());
     auto manifest = stream_.segment->metadata.capture_manifest(
         files.value()->evidence(),
@@ -382,21 +382,21 @@ TEST_F(AdmissionTest, AcceptedCopyAndActualFileTransferAllOwnershipIntoAtomicCom
     EXPECT_EQ(manifest.value().coverage[0].written, 1ULL);
     auto reservation = stream_.segment->handoff_sealed(files.value()->storage_bytes());
     ASSERT_TRUE(reservation.ok());
-    auto commit = artifact::SegmentCommitter::create(
-        files.value(), manifest.value(), {}, reservation.value());
+    auto commit =
+        data::SegmentCommitter::create(files.value(), manifest.value(), {}, reservation.value());
     ASSERT_TRUE(commit.ok());
     stream_.segment.reset();
     EXPECT_EQ(volume_->snapshot().orphaned_reservations, 0U);
     EXPECT_EQ(volume_->snapshot().commit_slots, 1U);
     ASSERT_TRUE(commit.value()->commit().ok());
     auto stored =
-        rodaq::persistence::read_file(managed_volume_->artifacts_directory() / "7", "data.mcap", 8);
+        rodaq::persistence::read_file(managed_volume_->data_directory() / "7", "data.mcap", 8);
     ASSERT_TRUE(stored.ok());
     EXPECT_EQ(stored.value(), std::string("\x01\x02\x03\x04", 4));
     auto charge = commit.value()->take_committed_charge();
     ASSERT_TRUE(charge.ok());
     EXPECT_EQ(volume_->snapshot().commit_slots, 0U);
-    EXPECT_EQ(volume_->snapshot().artifact_slots, 1U);
+    EXPECT_EQ(volume_->snapshot().data_slots, 1U);
     EXPECT_EQ(volume_->snapshot().actual_bytes, 4 + commit.value()->manifest_bytes());
 }
 

@@ -7,7 +7,7 @@ cmake --install build/dev --prefix "$PWD/build/sdk"
 cmake -S /path/to/consumer -B /path/to/consumer-build -DCMAKE_PREFIX_PATH="$PWD/build/sdk"
 ```
 
-应用使用 `find_package(RoDAQ REQUIRED CONFIG)`。用 `rodaq::daq` 消费 Task、Artifact 和 System 服务，用 `rodaq::plugin` 加载和消费 Plugin 接口。ROS 2 专用消费工程可请求 `COMPONENTS ros2_support` 并链接 `rodaq::ros2_support`，前提是 SDK 安装启用了该组件。
+应用使用 `find_package(RoDAQ REQUIRED CONFIG)`。用 `rodaq::daq` 消费 Task、Data 和 System 服务，用 `rodaq::plugin` 加载和消费 Plugin 接口。ROS 2 专用消费工程可请求 `COMPONENTS ros2_support` 并链接 `rodaq::ros2_support`，前提是 SDK 安装启用了该组件。
 
 独立 C++ 插件可以从 [Counter C++ provider](../tests/plugin/abi/cpp_provider/provider.cpp) 和它的 [CMake 工程](../tests/plugin/abi/cpp_provider/CMakeLists.txt) 开始。插件实现 `PluginBase`，用 `PluginSetup::provide` 注册相应 typed Provider，并以 `RODAQ_DEFINE_PLUGIN` 声明入口。C11 实现参考 [Counter C provider](../tests/plugin/abi/provider/provider.c) 和 `<rodaq/c/plugin.h>`。插件使用安装的公开头文件和对应接口 SDK。
 

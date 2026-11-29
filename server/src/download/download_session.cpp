@@ -150,7 +150,7 @@ std::string sanitize_download_filename(std::string_view raw_display_name) {
         out.replace(out.find(".."), 2, "_");
     }
     if (out.empty()) {
-        return "artifact.bin";
+        return "data.bin";
     }
     return out;
 }
@@ -237,7 +237,7 @@ void DownloadSession::attach_and_start(
 }
 
 void DownloadSession::request_cancel() noexcept {
-    std::shared_ptr<ArtifactReadHandle> handle_to_cancel;
+    std::shared_ptr<DataReadHandle> handle_to_cancel;
     std::optional<TerminalInvocation> terminal;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -341,7 +341,7 @@ DownloadSession::schedule_read_locked() noexcept {
 
 void DownloadSession::execute_disk_read(std::uint64_t offset, std::size_t to_read) {
     // Runs strictly on bounded download worker thread, never on Drogon event loop.
-    std::shared_ptr<ArtifactReadHandle> handle;
+    std::shared_ptr<DataReadHandle> handle;
     std::byte* buf_ptr = nullptr;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -435,7 +435,7 @@ std::optional<DownloadSession::TerminalInvocation> DownloadSession::try_settle_l
         return std::nullopt;
     }
     settled_ = true;
-    // Release ArtifactReadHandle / ReadLease strictly once after in-flight read
+    // Release DataReadHandle / ReadLease strictly once after in-flight read
     // has returned and transport stream has closed. Swap releases memory noexcept.
     handle_.reset();
     std::vector<std::byte>{}.swap(chunk_buffer_);

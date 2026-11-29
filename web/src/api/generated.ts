@@ -36,7 +36,7 @@ export type DataImpact =
   | 'pre_admission_only'
   | 'accepted_known_failed'
   | 'persistence_unknown'
-  | 'artifact_unavailable_or_corrupt';
+  | 'data_unavailable_or_corrupt';
 
 export type DesiredState = 'stopped' | 'running' | 'paused';
 
@@ -305,7 +305,7 @@ export interface PipelineRuntimeData {
     lag_ms: number | null;
     durable_bytes_per_second: number;
     pending_segments: number;
-    last_committed_artifact_id: EntityId | null;
+    last_committed_data_id: EntityId | null;
     last_progress_at: Rfc3339Timestamp | null;
   };
   streams: StreamRuntimeData[];
@@ -324,8 +324,8 @@ export interface RecordingRangeData {
   end_ms: number;
 }
 
-export interface ArtifactSummaryData {
-  artifact_id: EntityId;
+export interface DataSummary {
+  data_id: EntityId;
   task_id: EntityId;
   pipeline_id: DecimalString;
   segment_id: DecimalString;
@@ -337,7 +337,7 @@ export interface ArtifactSummaryData {
   data_impact: DataImpact;
 }
 
-export interface ArtifactFileData {
+export interface DataFileInfo {
   file_id: EntityId;
   display_name: string;
   size: number;
@@ -365,9 +365,9 @@ export interface CoverageData {
   }[];
 }
 
-export interface ArtifactData extends ArtifactSummaryData {
+export interface DataInfo extends DataSummary {
   coverage: CoverageData;
-  files: ArtifactFileData[];
+  files: DataFileInfo[];
 }
 
 export interface PortablePluginConfig {
@@ -431,7 +431,7 @@ export const CLOSED_ENUM_VALUES = {
     'pre_admission_only',
     'accepted_known_failed',
     'persistence_unknown',
-    'artifact_unavailable_or_corrupt',
+    'data_unavailable_or_corrupt',
   ] as const,
   DesiredState: ['stopped', 'running', 'paused'] as const,
   ExecutionCondition: [

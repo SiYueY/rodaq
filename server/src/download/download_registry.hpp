@@ -50,12 +50,12 @@ public:
     DownloadRegistry& operator=(const DownloadRegistry&) = delete;
     ~DownloadRegistry() noexcept;
 
-    // Runs bounded artifact file open / ReadLease acquisition on the download
+    // Runs bounded data file open / ReadLease acquisition on the download
     // worker pool so filesystem open never runs on the Drogon event loop.
     bool submit_open(std::function<void()> work);
 
     DownloadAdmitResult create_session(
-        ByteRange range, std::shared_ptr<ArtifactReadHandle> handle,
+        ByteRange range, std::shared_ptr<DataReadHandle> handle,
         std::weak_ptr<trantor::TcpConnection> connection);
 
     void notify_connection_closed(const trantor::TcpConnection* raw_conn) noexcept;

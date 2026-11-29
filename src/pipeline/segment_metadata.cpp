@@ -15,7 +15,7 @@ namespace rodaq::pipeline {
 namespace {
 
 struct DescriptorEntry {
-    std::optional<artifact::ManifestDescriptor> facts;
+    std::optional<data::ManifestDescriptor> facts;
     std::size_t reserved_bytes{0};
     bool ready{false};
 };
@@ -32,12 +32,12 @@ Result<std::uint64_t> unsettled_record_count(const SegmentMetadataSnapshot& snap
 }
 
 struct SegmentMetadataState {
-    artifact::ManifestIdentity identity;
-    artifact::ManifestLimits limits;
+    data::ManifestIdentity identity;
+    data::ManifestLimits limits;
     std::uint64_t max_records{0};
     std::uint32_t max_files{0};
     std::uint32_t max_path_bytes{0};
-    std::vector<artifact::StreamCoverage> streams;
+    std::vector<data::StreamCoverage> streams;
     std::vector<DescriptorEntry> descriptors;
     mutable std::mutex mutex;
     SegmentMetadataSnapshot facts;
@@ -225,19 +225,19 @@ SegmentMetadata::SegmentMetadata(std::shared_ptr<SegmentMetadataState> state) no
 : state_(std::move(state)) {}
 
 Result<SegmentMetadata> SegmentMetadata::create(
-    artifact::ManifestIdentity identity, std::vector<StreamId> streams,
-    const storage::PrepareConfig& envelope, artifact::ManifestLimits limits) {
+    data::ManifestIdentity identity, std::vector<StreamId> streams,
+    const storage::PrepareConfig& envelope, data::ManifestLimits limits) {
     if (streams.empty() || streams.size() > limits.max_streams ||
         envelope.max_segment_records == 0 || envelope.max_segment_file_count == 0 ||
         envelope.max_segment_file_count > limits.max_files ||
         envelope.max_relative_path_bytes == 0 || envelope.max_relative_path_bytes > 4096) {
         return Status(StatusCode::InvalidArgument, {});
     }
-    auto valid_limits = artifact::validate_manifest_limits(limits);
+    auto valid_limits = data::validate_manifest_limits(limits);
     if (!valid_limits.ok()) {
         return valid_limits.status();
     }
-    auto valid_id = artifact::validate_manifest_identity(identity);
+    auto valid_id = data::validate_manifest_identity(identity);
     if (!valid_id.ok()) {
         return valid_id.status();
     }
@@ -247,7 +247,7 @@ Result<SegmentMetadata> SegmentMetadata::create(
             std::adjacent_find(streams.begin(), streams.end()) != streams.end()) {
             return Status(StatusCode::InvalidArgument, {});
         }
-        auto base_bytes = artifact::manifest_base_upper_bound(
+        auto base_bytes = data::manifest_base_upper_bound(
             identity, streams.size(), envelope.max_segment_file_count,
             envelope.max_relative_path_bytes);
         if (!base_bytes.ok()) {
@@ -267,7 +267,7 @@ Result<SegmentMetadata> SegmentMetadata::create(
         state->facts.base_manifest_bytes = base_bytes.value();
         state->streams.reserve(streams.size());
         for (const auto id : streams) {
-            artifact::StreamCoverage entry;
+            data::StreamCoverage entry;
             entry.stream_id = id;
             state->streams.push_back(entry);
         }
@@ -279,11 +279,11 @@ Result<SegmentMetadata> SegmentMetadata::create(
 }
 
 Result<DescriptorMetadataReservation> SegmentMetadata::reserve_descriptor(
-    artifact::ManifestDescriptor facts) {
+    data::ManifestDescriptor facts) {
     if (facts.accepted_records != 0) {
         return Status(StatusCode::InvalidArgument, {});
     }
-    auto descriptor_bytes = artifact::manifest_descriptor_upper_bound(facts, state_->limits);
+    auto descriptor_bytes = data::manifest_descriptor_upper_bound(facts, state_->limits);
     if (!descriptor_bytes.ok()) {
         return descriptor_bytes.status();
     }
@@ -366,8 +366,8 @@ SegmentMetadataSnapshot SegmentMetadata::snapshot() const {
     return state_->facts;
 }
 
-Result<artifact::SegmentManifest> SegmentMetadata::capture_manifest(
-    std::vector<artifact::FileEvidence> files, WallTime committed_at) const {
+Result<data::SegmentManifest> SegmentMetadata::capture_manifest(
+    std::vector<data::FileEvidence> files, WallTime committed_at) const {
     try {
         if (files.size() > state_->max_files ||
             std::any_of(files.begin(), files.end(), [&](const auto& file) {
@@ -375,7 +375,7 @@ Result<artifact::SegmentManifest> SegmentMetadata::capture_manifest(
             })) {
             return Status(StatusCode::DataLoss, {});
         }
-        artifact::SegmentManifest manifest;
+        data::SegmentManifest manifest;
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
             const auto& facts = state_->facts;
@@ -407,7 +407,7 @@ Result<artifact::SegmentManifest> SegmentMetadata::capture_manifest(
             manifest.recording_begin_ns = state_->first_recording;
             manifest.recording_end_ns = state_->last_recording;
         }
-        auto valid = artifact::validate_manifest(manifest, state_->limits);
+        auto valid = data::validate_manifest(manifest, state_->limits);
         if (!valid.ok()) {
             return valid.status().code() == StatusCode::InvalidArgument
                        ? Status(StatusCode::DataLoss, {})
@@ -423,6 +423,6 @@ std::uint64_t SegmentMetadata::segment_id() const noexcept { return state_->iden
 
 TaskId SegmentMetadata::task_id() const noexcept { return state_->identity.task_id; }
 
-const artifact::ManifestLimits& SegmentMetadata::limits() const noexcept { return state_->limits; }
+const data::ManifestLimits& SegmentMetadata::limits() const noexcept { return state_->limits; }
 
 }  // namespace rodaq::pipeline

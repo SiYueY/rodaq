@@ -101,7 +101,7 @@ onMounted(() => {
       <nav class="app-nav">
         <RouterLink to="/">Overview</RouterLink>
         <RouterLink to="/tasks">Tasks</RouterLink>
-        <RouterLink to="/artifacts">Artifacts</RouterLink>
+        <RouterLink to="/data">Data</RouterLink>
         <RouterLink to="/system">System</RouterLink>
       </nav>
       <div class="app-sidebar-footer">

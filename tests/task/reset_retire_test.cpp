@@ -66,7 +66,7 @@ protected:
         opts.volume.recovery_free_bytes = 4096;
         opts.volume.max_segments = 8;
         opts.volume.max_commit_slots = 4;
-        opts.volume.max_artifacts_per_volume = 64;
+        opts.volume.max_data_per_volume = 64;
 
         rodaq::DaqResourceProfile profile;
         profile.name = "basic";
@@ -140,7 +140,7 @@ protected:
     std::unique_ptr<rodaq::DaqRuntime> runtime_;
 };
 
-TEST_F(ResetRetireTest, ResetDeletesArtifactsRetireFreesTaskSlotAndRestartRebuildsCatalog) {
+TEST_F(ResetRetireTest, ResetDeletesDataRetireFreesTaskSlotAndRestartRebuildsCatalog) {
     auto opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Initialize));
     ASSERT_TRUE(opened.ok()) << opened.status().message();
     runtime_ = std::move(opened.value());
@@ -149,7 +149,7 @@ TEST_F(ResetRetireTest, ResetDeletesArtifactsRetireFreesTaskSlotAndRestartRebuil
     ASSERT_TRUE(created.ok()) << created.status().message();
     const auto task_id = created.value();
 
-    // Start, record, stop -> produces at least 1 committed artifact.
+    // Start, record, stop -> produces at least 1 committed data.
     auto gen = runtime_->tasks().get_task(task_id).value().control_generation;
     auto start_op = runtime_->tasks().start(
         task_id, RequestIdentity{"start-1"}, ControlPrecondition{true, gen});
@@ -173,13 +173,13 @@ TEST_F(ResetRetireTest, ResetDeletesArtifactsRetireFreesTaskSlotAndRestartRebuil
     ASSERT_TRUE(stop_op.ok());
     ASSERT_EQ(wait_operation(task_id, stop_op.value()), OperationState::Succeeded);
 
-    rodaq::ArtifactQuery query;
+    rodaq::DataQuery query;
     query.task_id = task_id;
-    auto artifacts = runtime_->artifacts().query_artifacts(query);
-    ASSERT_TRUE(artifacts.ok());
-    ASSERT_FALSE(artifacts.value().items.empty());
+    auto data = runtime_->data().query_data(query);
+    ASSERT_TRUE(data.ok());
+    ASSERT_FALSE(data.value().items.empty());
 
-    // Retire must fail while committed artifacts still exist.
+    // Retire must fail while committed data still exist.
     gen = runtime_->tasks().get_task(task_id).value().control_generation;
     auto retire_blocked = runtime_->tasks().retire(
         task_id, RequestIdentity{"retire-blocked"}, ControlPrecondition{true, gen});
@@ -189,22 +189,22 @@ TEST_F(ResetRetireTest, ResetDeletesArtifactsRetireFreesTaskSlotAndRestartRebuil
         EXPECT_NE(retire_blocked.status().code(), StatusCode::Ok);
     }
 
-    // Restart: Task returns as Stopped, Artifacts are synchronously rebuilt and visible.
+    // Restart: Task returns as Stopped, Data are synchronously rebuilt and visible.
     ASSERT_TRUE(runtime_->shutdown(std::chrono::steady_clock::now() + 5s).ok());
     runtime_.reset();
     auto reopened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Existing));
     ASSERT_TRUE(reopened.ok()) << reopened.status().message();
     runtime_ = std::move(reopened.value());
     EXPECT_EQ(runtime_->tasks().get_task(task_id).value().desired_state, DesiredState::Stopped);
-    EXPECT_FALSE(runtime_->artifacts().query_artifacts(query).value().items.empty());
+    EXPECT_FALSE(runtime_->data().query_data(query).value().items.empty());
 
-    // Reset removes all artifacts belonging to the Task.
+    // Reset removes all data belonging to the Task.
     gen = runtime_->tasks().get_task(task_id).value().control_generation;
     auto reset_op = runtime_->tasks().reset(
         task_id, RequestIdentity{"reset-1"}, ControlPrecondition{true, gen});
     ASSERT_TRUE(reset_op.ok()) << reset_op.status().message();
     ASSERT_EQ(wait_operation(task_id, reset_op.value()), OperationState::Succeeded);
-    EXPECT_TRUE(runtime_->artifacts().query_artifacts(query).value().items.empty());
+    EXPECT_TRUE(runtime_->data().query_data(query).value().items.empty());
 
     // Retire succeeds after Reset and frees the max_tasks=1 slot.
     gen = runtime_->tasks().get_task(task_id).value().control_generation;

@@ -20,7 +20,7 @@ struct RunResources {
 
 void release_writer_slot(const RunResources& resources, TaskId task_id) noexcept;
 
-artifact::ManifestLimits catalog_manifest_limits(const DeploymentSettings& settings);
+data::ManifestLimits catalog_manifest_limits(const DeploymentSettings& settings);
 
 Result<task::RunInputs> resolve_run(
     const RunResources& resources, TaskId task_id, std::string_view config_version,

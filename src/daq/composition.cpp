@@ -13,8 +13,8 @@
 #include <utility>
 #include <vector>
 
-#include "../artifact/artifact_catalog.hpp"
-#include "../artifact/startup_scan.hpp"
+#include "../data/data_catalog.hpp"
+#include "../data/startup_scan.hpp"
 #include "../system/system_service.hpp"
 #include "run_configuration.hpp"
 #include "startup.hpp"
@@ -32,18 +32,18 @@ BackendRole to_backend_role(task::AdmissionRole role) noexcept {
 }
 
 VolumePressure to_volume_pressure(
-    const artifact::VolumeSpaceSnapshot& space, const artifact::VolumeCapacitySnapshot& cap,
-    const artifact::CatalogSnapshot& cat, bool force_protected) noexcept {
+    const data::VolumeSpaceSnapshot& space, const data::VolumeCapacitySnapshot& cap,
+    const data::CatalogSnapshot& cat, bool force_protected) noexcept {
     if (force_protected || space.protection != StatusCode::Ok || cap.protection != StatusCode::Ok ||
         cat.protection != StatusCode::Ok ||
-        space.condition == artifact::VolumeSpaceCondition::Unknown) {
+        space.condition == data::VolumeSpaceCondition::Unknown) {
         return VolumePressure::Protected;
     }
-    if (space.condition == artifact::VolumeSpaceCondition::Stopped ||
-        space.condition == artifact::VolumeSpaceCondition::Recovering) {
+    if (space.condition == data::VolumeSpaceCondition::Stopped ||
+        space.condition == data::VolumeSpaceCondition::Recovering) {
         return VolumePressure::Critical;
     }
-    if (space.condition == artifact::VolumeSpaceCondition::Low) {
+    if (space.condition == data::VolumeSpaceCondition::Low) {
         return VolumePressure::Low;
     }
     return VolumePressure::Normal;
@@ -141,7 +141,7 @@ bool valid(const CompositionOptions& o) {
         o.settings.storage.empty() || o.settings.storage.size() > 64 ||
         o.settings.tasks.config.max_pipelines == 0 || o.settings.tasks.config.max_pipelines > 64 ||
         o.settings.max_tasks == 0 || o.settings.max_tasks > 16 ||
-        o.settings.max_artifacts_per_volume == 0 || o.settings.max_artifacts_per_volume > 65536 ||
+        o.settings.max_data_per_volume == 0 || o.settings.max_data_per_volume > 65536 ||
         o.settings.max_tasks * o.settings.tasks.config.max_pipelines > 256 ||
         o.settings.native_timeout <= std::chrono::nanoseconds::zero() ||
         o.settings.system_snapshot_max_age <= std::chrono::nanoseconds::zero() ||
@@ -160,7 +160,7 @@ bool valid(const CompositionOptions& o) {
     for (auto i = o.settings.profiles.begin(); i != o.settings.profiles.end(); ++i) {
         if (i->name.empty() || i->name.size() > 128 || i->segment_reservation_bytes == 0 ||
             i->instance.callback_concurrency == 0 || i->instance.callback_concurrency > 4094 ||
-            !artifact::validate_manifest_limits(i->manifest).ok() ||
+            !data::validate_manifest_limits(i->manifest).ok() ||
             std::any_of(
                 o.settings.profiles.begin(), i, [&](const auto& p) { return p.name == i->name; })) {
             return false;
@@ -210,8 +210,8 @@ struct CommitReply {
 };
 
 struct CommitJob final : Work {
-    std::shared_ptr<artifact::ArtifactCatalog> catalog;
-    std::optional<artifact::SealedSegment> sealed;
+    std::shared_ptr<data::DataCatalog> catalog;
+    std::optional<data::SealedSegment> sealed;
     std::function<void()> on_settled;
     std::shared_ptr<CommitReply> reply;
 
@@ -239,9 +239,9 @@ struct CommitJob final : Work {
 }  // namespace
 
 Result<void> submit_commit(
-    const std::shared_ptr<artifact::ArtifactCatalog>& catalog,
+    const std::shared_ptr<data::DataCatalog>& catalog,
     const std::shared_ptr<ExecutionLane>& commit_lane, std::chrono::nanoseconds timeout,
-    std::optional<artifact::SealedSegment>& sealed, std::function<void()> on_settled) {
+    std::optional<data::SealedSegment>& sealed, std::function<void()> on_settled) {
     if (!sealed) {
         return Status(StatusCode::InvalidArgument, {});
     }
@@ -274,8 +274,8 @@ struct Composition::State {
     // Declared first: releases the namespace lease after composed authorities.
     std::shared_ptr<DeploymentLease> deployment_lease;
     std::shared_ptr<RunResources> resources;
-    std::shared_ptr<artifact::ArtifactCatalog> catalog;
-    std::unique_ptr<ArtifactService> artifacts;
+    std::shared_ptr<data::DataCatalog> catalog;
+    std::unique_ptr<DataService> data;
     std::unique_ptr<TaskService> tasks;
     std::unique_ptr<SystemService> system;
     std::vector<std::shared_ptr<ExecutionLane>> lanes;
@@ -300,7 +300,7 @@ struct Composition::State {
 };
 
 void Composition::publish_system_observation(
-    const artifact::VolumeSpaceSnapshot& space, std::uint64_t total_bytes,
+    const data::VolumeSpaceSnapshot& space, std::uint64_t total_bytes,
     bool force_protected) noexcept {
     if (!state_->system) {
         return;
@@ -405,13 +405,13 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
         }
 
         // Synchronous bounded startup scan before Server becomes Ready.
-        artifact::CatalogOptions catalog;
+        data::CatalogOptions catalog;
         catalog.volume = o.volume;
         catalog.capacity = o.capacity;
-        catalog.max_artifacts = o.settings.max_artifacts_per_volume;
+        catalog.max_data = o.settings.max_data_per_volume;
         catalog.durability = o.settings.durability;
         catalog.manifest = catalog_manifest_limits(o.settings);
-        auto index = artifact::ArtifactCatalog::create(std::move(catalog));
+        auto index = data::DataCatalog::create(std::move(catalog));
         if (!index.ok()) {
             return index.status();
         }
@@ -420,11 +420,11 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
         if (!scanned.ok()) {
             return scanned.status();
         }
-        auto artifacts = ArtifactService::create(state->catalog);
-        if (!artifacts.ok()) {
-            return artifacts.status();
+        auto data = DataService::create(state->catalog);
+        if (!data.ok()) {
+            return data.status();
         }
-        state->artifacts = std::move(artifacts.value());
+        state->data = std::move(data.value());
 
         task::ServiceOptions service;
         service.root = o.task_root;
@@ -456,26 +456,26 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
                 TaskId task_id) noexcept { release_writer_slot(*resources, task_id); };
         execution->commit_with_ack = [catalog = state->catalog, commit_lane = state->lanes[5],
                                       timeout = o.settings.native_timeout](
-                                         std::optional<artifact::SealedSegment>& sealed,
+                                         std::optional<data::SealedSegment>& sealed,
                                          std::function<void()> on_settled) -> Result<void> {
             return submit_commit(catalog, commit_lane, timeout, sealed, std::move(on_settled));
         };
-        execution->abort_sealed = [catalog = state->catalog](artifact::SealedSegment& sealed) {
+        execution->abort_sealed = [catalog = state->catalog](data::SealedSegment& sealed) {
             return catalog->abort(sealed);
         };
         execution->allocate_segment_id = [volume = o.volume]() {
             return volume->allocate_segment_id();
         };
-        execution->artifacts.volume_id = o.volume->identity();
-        execution->artifacts.reset_targets = [catalog = state->catalog](TaskId task_id) {
+        execution->data.volume_id = o.volume->identity();
+        execution->data.reset_targets = [catalog = state->catalog](TaskId task_id) {
             return catalog->reset_targets(task_id);
         };
-        execution->artifacts.delete_for_reset =
-            [catalog = state->catalog](
-                ArtifactId artifact_id, std::chrono::steady_clock::time_point deadline) {
-                return catalog->delete_artifact(artifact_id, deadline);
-            };
-        execution->artifacts.retire_eligible = [catalog = state->catalog](TaskId task_id) {
+        execution->data.delete_for_reset = [catalog = state->catalog](
+                                               DataId data_id,
+                                               std::chrono::steady_clock::time_point deadline) {
+            return catalog->delete_data(data_id, deadline);
+        };
+        execution->data.retire_eligible = [catalog = state->catalog](TaskId task_id) {
             return catalog->retire_eligible(task_id);
         };
         service.execution = std::move(execution);
@@ -522,7 +522,7 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
 
 TaskService& Composition::tasks() noexcept { return *state_->tasks; }
 
-ArtifactService& Composition::artifacts() noexcept { return *state_->artifacts; }
+DataService& Composition::data() noexcept { return *state_->data; }
 
 SystemService& Composition::system() noexcept { return *state_->system; }
 
@@ -548,7 +548,7 @@ Result<void> Composition::observe() {
     if (!sample.ok()) {
         o.capacity->invalidate_space_sample();
         (void)state_->tasks->refresh_execution_facts(true);
-        (void)state_->tasks->reconcile_volume(artifact::VolumeSpaceCondition::Unknown, 0);
+        (void)state_->tasks->reconcile_volume(data::VolumeSpaceCondition::Unknown, 0);
         publish_system_observation(
             {}, state_->last_total_bytes.load(std::memory_order_acquire), true);
         return sample.status();
@@ -567,7 +567,7 @@ Result<void> Composition::observe() {
         o.capacity->invalidate_space_sample();
         (void)state_->tasks->refresh_execution_facts(true);
         (void)state_->tasks->reconcile_volume(
-            artifact::VolumeSpaceCondition::Unknown, sample.value().monotonic_ns);
+            data::VolumeSpaceCondition::Unknown, sample.value().monotonic_ns);
         publish_system_observation(
             {}, state_->last_total_bytes.load(std::memory_order_acquire), true);
         return !stats.ok() ? stats.status() : completed.status();
@@ -579,13 +579,13 @@ Result<void> Composition::observe() {
         o.capacity->invalidate_space_sample();
         (void)state_->tasks->refresh_execution_facts(true, completed.value().monotonic_ns);
         (void)state_->tasks->reconcile_volume(
-            artifact::VolumeSpaceCondition::Unknown, completed.value().monotonic_ns);
+            data::VolumeSpaceCondition::Unknown, completed.value().monotonic_ns);
         publish_system_observation({}, stats.value().total_bytes, true);
         return updated.status();
     }
     const auto space = o.capacity->space_snapshot(completed.value().monotonic_ns);
-    const bool protect = space.condition != artifact::VolumeSpaceCondition::Normal &&
-                         space.condition != artifact::VolumeSpaceCondition::Low;
+    const bool protect = space.condition != data::VolumeSpaceCondition::Normal &&
+                         space.condition != data::VolumeSpaceCondition::Low;
     auto refreshed =
         state_->tasks->refresh_execution_facts(protect, completed.value().monotonic_ns);
     if (!refreshed.ok()) {

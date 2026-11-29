@@ -41,8 +41,8 @@ Result<void> RecordCandidate::transfer() {
 
 RecordingSegment::RecordingSegment(
     SegmentMetadata facts, storage::PrepareConfig envelope, std::uint64_t manifest_reserve,
-    artifact::VolumeReservation reservation, std::uint64_t reserved_bytes, InstanceId instance,
-    artifact::VolumeId volume, TaskId task, PipelineId pipeline) noexcept
+    data::VolumeReservation reservation, std::uint64_t reserved_bytes, InstanceId instance,
+    data::VolumeId volume, TaskId task, PipelineId pipeline) noexcept
 : metadata(std::move(facts)),
   task_id(task),
   pipeline_id(pipeline),
@@ -57,10 +57,9 @@ RecordingSegment::RecordingSegment(
 }
 
 Result<std::shared_ptr<RecordingSegment>> RecordingSegment::prepare(
-    artifact::ManifestIdentity identity, std::vector<StreamId> streams,
-    const storage::PrepareConfig& envelope, artifact::ManifestLimits manifest_limits,
-    artifact::VolumeCapacity& volume, std::uint64_t reservation_bytes,
-    std::uint64_t now_monotonic_ns) {
+    data::ManifestIdentity identity, std::vector<StreamId> streams,
+    const storage::PrepareConfig& envelope, data::ManifestLimits manifest_limits,
+    data::VolumeCapacity& volume, std::uint64_t reservation_bytes, std::uint64_t now_monotonic_ns) {
     if (!storage::abi::valid_prepare(&envelope) ||
         envelope.max_record_bytes > envelope.max_batch_bytes || reservation_bytes == 0) {
         return Status(StatusCode::InvalidArgument, {});
@@ -112,12 +111,12 @@ Result<RecordCandidate> RecordingSegment::reserve_record(
         capacity_.admission_failure = space.protection;
         return Status(space.protection, {});
     }
-    if (space.condition == artifact::VolumeSpaceCondition::Stopped) {
+    if (space.condition == data::VolumeSpaceCondition::Stopped) {
         capacity_.admission_failure = StatusCode::ResourceExhausted;
         return Status(StatusCode::ResourceExhausted, {});
     }
-    if (space.condition == artifact::VolumeSpaceCondition::Unknown ||
-        space.condition == artifact::VolumeSpaceCondition::Recovering) {
+    if (space.condition == data::VolumeSpaceCondition::Unknown ||
+        space.condition == data::VolumeSpaceCondition::Recovering) {
         capacity_.admission_failure = StatusCode::Unavailable;
         return Status(StatusCode::Unavailable, {});
     }
@@ -176,7 +175,7 @@ void RecordingSegment::close_admission() {
     metadata.close_admission();
 }
 
-Result<artifact::CommitReservation> RecordingSegment::handoff_sealed(std::uint64_t storage_bytes) {
+Result<data::CommitReservation> RecordingSegment::handoff_sealed(std::uint64_t storage_bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (capacity_.writable || capacity_.candidates != 0 || !reservation_ || capacity_.sealed) {
         return Status(StatusCode::InvalidState, {});
@@ -188,7 +187,7 @@ Result<artifact::CommitReservation> RecordingSegment::handoff_sealed(std::uint64
     // The reported Seal size is not a verified disk fact. Move the full
     // reservation without modifying its accounting; Commit verifies files.
     capacity_.sealed = true;
-    artifact::CommitReservation result{std::move(*reservation_), storage_bytes};
+    data::CommitReservation result{std::move(*reservation_), storage_bytes};
     reservation_.reset();
     return result;
 }

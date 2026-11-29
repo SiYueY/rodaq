@@ -51,7 +51,7 @@ bool DownloadRegistry::submit_open(std::function<void()> work) {
 }
 
 DownloadAdmitResult DownloadRegistry::create_session(
-    ByteRange range, std::shared_ptr<ArtifactReadHandle> handle,
+    ByteRange range, std::shared_ptr<DataReadHandle> handle,
     std::weak_ptr<trantor::TcpConnection> connection) {
     std::uint64_t sid = 0;
     const trantor::TcpConnection* raw_conn = nullptr;
@@ -204,7 +204,7 @@ Result<void> DownloadRegistry::shutdown(std::chrono::steady_clock::time_point de
         return {};
     }
     // Retain SharedState ownership on late-returning disk read rather than
-    // destroying live ArtifactReadHandle backing or worker queue prematurely.
+    // destroying live DataReadHandle backing or worker queue prematurely.
     for (auto& w : workers_) {
         if (w.joinable()) {
             w.detach();

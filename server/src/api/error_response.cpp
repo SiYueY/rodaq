@@ -52,8 +52,8 @@ std::string_view to_wire_string(DataImpact value) noexcept {
             return "accepted_known_failed";
         case DataImpact::PersistenceUnknown:
             return "persistence_unknown";
-        case DataImpact::ArtifactUnavailableOrCorrupt:
-            return "artifact_unavailable_or_corrupt";
+        case DataImpact::DataUnavailableOrCorrupt:
+            return "data_unavailable_or_corrupt";
     }
     return "none";
 }
@@ -251,10 +251,10 @@ ApiError map_core_status(const Status& status, FailureDomain domain, bool is_ope
         case StatusCode::DataLoss:
             err.http_status = 500;
             err.code = "data_loss";
-            err.message = "artifact or state integrity violation detected";
+            err.message = "data or state integrity violation detected";
             err.retryability = Retryability::ManualRecoveryRequired;
             err.failure_domain = FailureDomain::PersistenceState;
-            err.data_impact = DataImpact::ArtifactUnavailableOrCorrupt;
+            err.data_impact = DataImpact::DataUnavailableOrCorrupt;
             break;
         case StatusCode::Internal:
         case StatusCode::Ok:

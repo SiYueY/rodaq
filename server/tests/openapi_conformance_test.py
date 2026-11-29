@@ -17,9 +17,9 @@ REQUIRED_PATHS = {
     "/api/tasks/{task_id}/operations": {"get", "post"},
     "/api/tasks/{task_id}/operations/{operation_id}": {"get"},
     "/api/tasks/{task_id}/runtime": {"get"},
-    "/api/artifacts": {"get"},
-    "/api/artifacts/{artifact_id}": {"get"},
-    "/api/artifacts/{artifact_id}/files/{file_id}": {"head", "get"},
+    "/api/data": {"get"},
+    "/api/data/{data_id}": {"get"},
+    "/api/data/{data_id}/files/{file_id}": {"head", "get"},
 }
 
 CLOSED_ENUMS = {
@@ -45,7 +45,7 @@ CLOSED_ENUMS = {
         "pre_admission_only",
         "accepted_known_failed",
         "persistence_unknown",
-        "artifact_unavailable_or_corrupt",
+        "data_unavailable_or_corrupt",
     ],
     "DesiredState": ["stopped", "running", "paused"],
     "ExecutionCondition": [
@@ -180,7 +180,7 @@ def main() -> int:
     )
 
     private_include_re = re.compile(
-        r'#\s*include\s*[<"].*(?:^|/)src/(?:daq|task|pipeline|artifact|plugin|storage|system)/'
+        r'#\s*include\s*[<"].*(?:^|/)src/(?:daq|task|pipeline|data|plugin|storage|system)/'
     )
     for src_file in list(server_src_dir.rglob("*.hpp")) + list(server_src_dir.rglob("*.cpp")):
         text = src_file.read_text(encoding="utf-8")

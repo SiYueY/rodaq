@@ -11,7 +11,7 @@
 
 namespace rodaq::daq {
 
-artifact::ManifestLimits catalog_manifest_limits(const DeploymentSettings& settings) {
+data::ManifestLimits catalog_manifest_limits(const DeploymentSettings& settings) {
     if (settings.profiles.empty()) {
         return {};
     }

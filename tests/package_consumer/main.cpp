@@ -21,8 +21,8 @@ template <typename T>
 struct HasPublicCreate<T, std::void_t<decltype(&T::create)>> : std::true_type {};
 
 static_assert(!HasPublicOpen<rodaq::TaskService>::value);
-static_assert(!HasPublicCreate<rodaq::ArtifactService>::value);
-static_assert(!std::is_copy_constructible_v<rodaq::ArtifactService>);
+static_assert(!HasPublicCreate<rodaq::DataService>::value);
+static_assert(!std::is_copy_constructible_v<rodaq::DataService>);
 static_assert(!HasPublicCreate<rodaq::SystemService>::value);
 static_assert(HasPublicOpen<rodaq::DaqRuntime>::value);
 

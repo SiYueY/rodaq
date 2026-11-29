@@ -7,7 +7,7 @@
 
 #include <rodaq/storage/interface.hpp>
 
-#include "../artifact/managed_volume.hpp"
+#include "../data/managed_volume.hpp"
 #include "admission_gate.hpp"
 #include "record_queue.hpp"
 #include "recording_segment.hpp"
@@ -28,7 +28,7 @@ class PipelineWriter {
 public:
     static Result<std::unique_ptr<PipelineWriter>> prepare(
         storage::Handle storage, const storage::PrepareConfig& envelope,
-        std::shared_ptr<artifact::ManagedVolume> volume, AdmissionGate& gate, InstanceId instance,
+        std::shared_ptr<data::ManagedVolume> volume, AdmissionGate& gate, InstanceId instance,
         std::uint32_t max_prepared_descriptors, plugin::Deadline deadline);
     PipelineWriter(const PipelineWriter&) = delete;
     PipelineWriter& operator=(const PipelineWriter&) = delete;
@@ -45,7 +45,7 @@ public:
 private:
     PipelineWriter(
         storage::Handle storage, storage::PrepareConfig envelope,
-        std::shared_ptr<artifact::ManagedVolume> volume, AdmissionGate& gate,
+        std::shared_ptr<data::ManagedVolume> volume, AdmissionGate& gate,
         InstanceId instance) noexcept;
     Result<void> open(std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
     Result<void> observe_usage(RecordingSegment& segment);
@@ -54,7 +54,7 @@ private:
 
     storage::Handle storage_;
     const storage::PrepareConfig envelope_;
-    std::shared_ptr<artifact::ManagedVolume> volume_;
+    std::shared_ptr<data::ManagedVolume> volume_;
     AdmissionGate& gate_;
     const InstanceId instance_;
     std::vector<Record> batch_;

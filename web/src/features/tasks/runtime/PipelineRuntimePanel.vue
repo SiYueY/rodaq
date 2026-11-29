@@ -31,7 +31,7 @@ defineProps<{
             <th scope="col" class="num">Writer Logical</th>
             <th scope="col" class="num">Storage Physical</th>
             <th scope="col" class="num">Commit Lag / Pending</th>
-            <th scope="col">Last Committed Artifact</th>
+            <th scope="col">Last Committed Data</th>
           </tr>
         </thead>
         <tbody>
@@ -80,7 +80,7 @@ defineProps<{
               </div>
             </td>
             <td class="mono">
-              {{ p.commit.last_committed_artifact_id ?? '—' }}
+              {{ p.commit.last_committed_data_id ?? '—' }}
             </td>
           </tr>
         </tbody>

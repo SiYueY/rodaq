@@ -1,6 +1,6 @@
 #include "pipeline/segment_metadata.hpp"
 #include "pipeline/descriptor.hpp"
-#include "../artifact/manifest_fixture.hpp"
+#include "../data/manifest_fixture.hpp"
 
 #include <gtest/gtest.h>
 
@@ -13,7 +13,7 @@
 namespace {
 
 namespace pipeline = rodaq::pipeline;
-namespace artifact = rodaq::artifact;
+namespace data = rodaq::data;
 using pipeline::RecordSettlementKind;
 using rodaq::StatusCode;
 
@@ -25,8 +25,8 @@ rodaq::storage::PrepareConfig envelope() {
     return result;
 }
 
-artifact::ManifestLimits limits() {
-    artifact::ManifestLimits result;
+data::ManifestLimits limits() {
+    data::ManifestLimits result;
     result.max_bytes = 8192;
     result.max_descriptors = 4;
     result.max_streams = 2;
@@ -37,7 +37,7 @@ rodaq::time::ClockSample received(std::uint64_t mono = 100) {
     return {mono, static_cast<std::int64_t>(mono + 1000), 1};
 }
 
-std::vector<artifact::FileEvidence> files() { return {{"data.mcap", 3}}; }
+std::vector<data::FileEvidence> files() { return {{"data.mcap", 3}}; }
 
 rodaq::WallTime committed_at() {
     return rodaq::WallTime{std::chrono::nanoseconds{1700000000000000000LL}};
@@ -140,7 +140,7 @@ TEST(SegmentMetadata, ExactOnceSettlementBuildsTheAcceptedDescriptorAndRecording
     EXPECT_EQ(captured.value().last_receive_monotonic, 200ULL);
     EXPECT_EQ(captured.value().recording_begin_ns, 1000ULL);
     EXPECT_EQ(captured.value().recording_end_ns, 1100ULL);
-    auto encoded = artifact::encode_manifest(captured.value(), limits());
+    auto encoded = data::encode_manifest(captured.value(), limits());
     ASSERT_TRUE(encoded.ok());
 }
 
@@ -301,7 +301,7 @@ TEST(SegmentMetadata, ClosingAndObserverExpirationCannotFinishTheActualInflightC
 
 TEST(SegmentMetadata, CumulativeManifestBudgetRejectsOverflowAndRollsBackOnAbandon) {
     auto bound_limits = limits();
-    const auto base = artifact::manifest_base_upper_bound(
+    const auto base = data::manifest_base_upper_bound(
         rodaq::test::manifest_identity(), 2, envelope().max_segment_file_count,
         envelope().max_relative_path_bytes);
     ASSERT_TRUE(base.ok()) << base.status().message();
@@ -311,8 +311,8 @@ TEST(SegmentMetadata, CumulativeManifestBudgetRejectsOverflowAndRollsBackOnAband
     auto d2 = rodaq::test::manifest_descriptor(2, 2);
     d2.metadata_format = "ros2/1.0";
     d2.metadata_json = R"({"payload":")" + std::string(1200, 'y') + R"("})";
-    const auto d1_bound = artifact::manifest_descriptor_upper_bound(d1, bound_limits);
-    const auto d2_bound = artifact::manifest_descriptor_upper_bound(d2, bound_limits);
+    const auto d1_bound = data::manifest_descriptor_upper_bound(d1, bound_limits);
+    const auto d2_bound = data::manifest_descriptor_upper_bound(d2, bound_limits);
     ASSERT_TRUE(d1_bound.ok()) << d1_bound.status().message();
     ASSERT_TRUE(d2_bound.ok()) << d2_bound.status().message();
 

@@ -194,25 +194,25 @@ TEST_F(Ros2Runtime, RepresentativeCameraAndLateJointsSurviveRotationPauseResumeA
     producer.stop();
     producer.rethrow_error();
     ASSERT_TRUE(core->observe().ok());
-    auto artifacts = core->artifacts().query_artifacts({});
-    ASSERT_TRUE(artifacts.ok());
-    ASSERT_GE(artifacts.value().items.size(), 3);
+    auto page = core->data().query_data({});
+    ASSERT_TRUE(page.ok());
+    ASSERT_GE(page.value().items.size(), 3);
     std::set<std::pair<bool, std::int32_t>> received;
     std::uint64_t camera_count = 0;
     std::uint64_t joint_count = 0;
-    for (const auto& summary : artifacts.value().items) {
-        auto artifact = core->artifacts().get_artifact(summary.artifact_id);
-        ASSERT_TRUE(artifact.ok());
+    for (const auto& summary : page.value().items) {
+        auto data = core->data().get_data(summary.data_id);
+        ASSERT_TRUE(data.ok());
         std::uint64_t accepted = 0;
-        for (const auto& coverage : artifact.value().coverage) {
+        for (const auto& coverage : data.value().coverage) {
             EXPECT_EQ(coverage.accepted, coverage.written);
             EXPECT_EQ(coverage.known_failed, 0);
             EXPECT_EQ(coverage.unknown, 0);
             accepted += coverage.accepted;
         }
         std::uint64_t messages = 0;
-        for (const auto& file : artifact.value().files) {
-            auto bytes = read_file(summary.artifact_id, file.file_id);
+        for (const auto& file : data.value().files) {
+            auto bytes = read_file(summary.data_id, file.file_id);
             ASSERT_TRUE(bytes.ok());
             if (const auto* destination = std::getenv("RODAQ_ROS2_EVIDENCE_DIR")) {
                 const fs::path directory(destination);
@@ -297,7 +297,7 @@ TEST_F(Ros2Runtime, RepresentativeCameraAndLateJointsSurviveRotationPauseResumeA
             {"format_version", "1.0"},
             {"camera_recorded", camera_count},
             {"joints_recorded", joint_count},
-            {"artifact_count", artifacts.value().items.size()},
+            {"data_count", page.value().items.size()},
             {"rclcpp_major", RCLCPP_VERSION_MAJOR},
             {"rmw", rmw_get_implementation_identifier()},
             {"source_receipts", std::move(receipts)}};

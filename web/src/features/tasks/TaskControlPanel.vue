@@ -131,7 +131,7 @@ function confirmDanger(): void {
         <code class="mono">{{ task.control_generation }}</code>) will be reset.
       </p>
       <p>
-        <strong>Consequence:</strong> All committed artifacts belonging to this Task will be
+        <strong>Consequence:</strong> All committed data belonging to this Task will be
         permanently deleted. Active ReadLeases may block completion.
       </p>
     </ConfirmDialog>
@@ -149,7 +149,7 @@ function confirmDanger(): void {
         Task <code class="mono">{{ task.task_id }}</code> will be permanently retired (irreversible).
       </p>
       <p>
-        <strong>Preconditions:</strong> Task must be Stopped + Idle and eligible for artifact cleanup
+        <strong>Preconditions:</strong> Task must be Stopped + Idle and eligible for data cleanup
         under Core authority. Once retired, this Task ID cannot be restarted.
       </p>
     </ConfirmDialog>

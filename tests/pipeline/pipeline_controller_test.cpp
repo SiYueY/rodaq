@@ -1,9 +1,9 @@
 #include "pipeline/pipeline_controller.hpp"
 #include "daq/composition.hpp"
-#include "artifact/artifact_catalog.hpp"
-#include "artifact/startup_scan.hpp"
+#include "data/data_catalog.hpp"
+#include "data/startup_scan.hpp"
 #include "persistence/atomic_file.hpp"
-#include "../artifact/manifest_fixture.hpp"
+#include "../data/manifest_fixture.hpp"
 
 #include <gtest/gtest.h>
 
@@ -21,7 +21,7 @@
 namespace {
 
 namespace pipeline = rodaq::pipeline;
-namespace artifact = rodaq::artifact;
+namespace data = rodaq::data;
 namespace plugin = rodaq::plugin;
 namespace fs = std::filesystem;
 using rodaq::StatusCode;
@@ -67,23 +67,22 @@ protected:
         manager_ = std::make_shared<plugin::PluginManager>(std::move(manager.value()));
 
         fs::create_directory(root_ / "volume");
-        auto volume =
-            artifact::ManagedVolume::open(root_ / "volume", artifact::VolumeOpenMode::Initialize);
+        auto volume = data::ManagedVolume::open(root_ / "volume", data::VolumeOpenMode::Initialize);
         ASSERT_TRUE(volume.ok());
         volume_ = std::move(volume.value());
 
-        capacity_ = std::make_shared<artifact::VolumeCapacity>(
-            artifact::VolumeCapacity::create(
+        capacity_ = std::make_shared<data::VolumeCapacity>(
+            data::VolumeCapacity::create(
                 {10000000, 4000000, 100, 100000000000ULL, 16, 16, 32, 200, 400, 1000})
                 .value());
         auto probe = capacity_->begin_space_sample(100).value();
         ASSERT_TRUE(capacity_->finish_space_sample(probe, 10000000, 100).ok());
 
-        artifact::CatalogOptions cat_opts;
+        data::CatalogOptions cat_opts;
         cat_opts.volume = volume_;
         cat_opts.capacity = capacity_;
-        cat_opts.max_artifacts = 32;
-        auto catalog = artifact::ArtifactCatalog::create(cat_opts);
+        cat_opts.max_data = 32;
+        auto catalog = data::DataCatalog::create(cat_opts);
         ASSERT_TRUE(catalog.ok());
         catalog_ = std::move(catalog.value());
         ASSERT_TRUE(catalog_->startup_scan().ok());
@@ -150,9 +149,9 @@ protected:
 
     fs::path root_;
     std::shared_ptr<plugin::PluginManager> manager_;
-    std::shared_ptr<artifact::ManagedVolume> volume_;
-    std::shared_ptr<artifact::VolumeCapacity> capacity_;
-    std::shared_ptr<artifact::ArtifactCatalog> catalog_;
+    std::shared_ptr<data::ManagedVolume> volume_;
+    std::shared_ptr<data::VolumeCapacity> capacity_;
+    std::shared_ptr<data::DataCatalog> catalog_;
     std::shared_ptr<rodaq::ExecutionLane> lane_;
 };
 
@@ -189,7 +188,7 @@ TEST_F(PipelineControllerTest, FullPrepareOpenRotateDrainCommitAndCleanupLifecyc
     const auto rotated_work = rotated.value()->work_id;
     EXPECT_EQ(rotated.value()->segment_id, 7ULL);
     ASSERT_TRUE(catalog_->commit(std::move(*rotated.value())).ok());
-    ASSERT_TRUE(controller->acknowledge_artifact(rotated_work, 7).ok());
+    ASSERT_TRUE(controller->acknowledge_data(rotated_work, 7).ok());
 
     // Wait for new admissions after rotation, not the cumulative count.
     const auto accepted_before_successor = controller->snapshot().value().gate.accepted_records;
@@ -206,18 +205,18 @@ TEST_F(PipelineControllerTest, FullPrepareOpenRotateDrainCommitAndCleanupLifecyc
     const auto drained_work = drained.value()->work_id;
     EXPECT_EQ(drained.value()->segment_id, 8ULL);
     ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
-    ASSERT_TRUE(controller->acknowledge_artifact(drained_work, 8).ok());
+    ASSERT_TRUE(controller->acknowledge_data(drained_work, 8).ok());
 
     ASSERT_TRUE(controller->quiesce(soon()).ok());
     ASSERT_TRUE(controller->cleanup(soon()).ok());
     EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
     EXPECT_EQ(catalog_->snapshot().visible, 2U);
-    EXPECT_TRUE(catalog_->get(rodaq::ArtifactId{7}).ok());
-    EXPECT_TRUE(catalog_->get(rodaq::ArtifactId{8}).ok());
+    EXPECT_TRUE(catalog_->get(rodaq::DataId{7}).ok());
+    EXPECT_TRUE(catalog_->get(rodaq::DataId{8}).ok());
 }
 
 #ifdef RODAQ_PIPELINE_MCAP_PACKAGE
-TEST_F(PipelineControllerTest, GenericAcquisitionThroughMcapAndArtifactCommit) {
+TEST_F(PipelineControllerTest, GenericAcquisitionThroughMcapAndDataCommit) {
     auto options = make_options(15, 1);
     options.definition.storage = {
         "com.rodaq.storage.mcap", "1.0.0", R"({"format_version":"1.0","profile":"generic"})"};
@@ -248,21 +247,21 @@ TEST_F(PipelineControllerTest, GenericAcquisitionThroughMcapAndArtifactCommit) {
     ASSERT_TRUE(drained.value());
     const auto work = drained.value()->work_id;
     ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
-    ASSERT_TRUE(controller->acknowledge_artifact(work, 15).ok());
+    ASSERT_TRUE(controller->acknowledge_data(work, 15).ok());
     ASSERT_TRUE(controller->cleanup(soon()).ok());
     EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
-    auto info = catalog_->get(rodaq::ArtifactId{15});
+    auto info = catalog_->get(rodaq::DataId{15});
     ASSERT_TRUE(info.ok());
     ASSERT_EQ(info.value().files.size(), 1U);
     EXPECT_EQ(info.value().files[0].display_name, "15.mcap");
-    const auto dir = volume_->artifacts_directory() / "15";
+    const auto dir = volume_->data_directory() / "15";
     const auto bytes = rodaq::persistence::read_file(dir, "15.mcap", 65536);
     ASSERT_TRUE(bytes.ok());
     ASSERT_GE(bytes.value().size(), 16U);
     EXPECT_EQ(bytes.value().substr(0, 8), std::string("\x89MCAP0\r\n", 8));
     const auto manifest = rodaq::persistence::read_file(dir, "manifest.json", 65536);
     ASSERT_TRUE(manifest.ok());
-    auto decoded = artifact::decode_manifest(manifest.value(), {});
+    auto decoded = data::decode_manifest(manifest.value(), {});
     ASSERT_TRUE(decoded.ok());
     ASSERT_FALSE(decoded.value().descriptors.empty());
     EXPECT_EQ(decoded.value().descriptors[0].message_encoding, "raw");
@@ -270,7 +269,7 @@ TEST_F(PipelineControllerTest, GenericAcquisitionThroughMcapAndArtifactCommit) {
 }
 #endif
 
-TEST_F(PipelineControllerTest, StorageUnknownFailurePreventsNormalArtifactCommit) {
+TEST_F(PipelineControllerTest, StorageUnknownFailurePreventsNormalDataCommit) {
     auto created = pipeline::PipelineController::create(
         make_options(11, 1, R"({"mode":"prefix_unknown","prefix":0})"));
     ASSERT_TRUE(created.ok());
@@ -298,13 +297,13 @@ TEST_F(PipelineControllerTest, StorageUnknownFailurePreventsNormalArtifactCommit
     // Storage Unknown failure refuses normal commit and returns DataLoss.
     EXPECT_EQ(drained.status().code(), StatusCode::DataLoss);
     EXPECT_EQ(catalog_->snapshot().visible, 0U);
-    const auto work_id = controller->snapshot().value().artifact_work_id;
+    const auto work_id = controller->snapshot().value().data_work_id;
     ASSERT_NE(work_id, 0ULL);
-    // First cleanup closes acquisition + storage; artifact_work keeps it unsettled until staging
+    // First cleanup closes acquisition + storage; data_work keeps it unsettled until staging
     // is removed and acknowledged.
     EXPECT_EQ(controller->cleanup(soon()).status().code(), StatusCode::InvalidState);
     std::error_code ec;
-    fs::remove_all(volume_->artifacts_directory() / "11.tmp", ec);
+    fs::remove_all(volume_->data_directory() / "11.tmp", ec);
     ASSERT_TRUE(controller->acknowledge_deleted(work_id, 11).ok());
     ASSERT_TRUE(controller->cleanup(soon()).ok());
     EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
