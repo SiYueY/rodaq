@@ -98,13 +98,14 @@ const currentOpPoll = usePolling<OperationData>({
     session.lifecycle === 'AuthenticatedReady' && task.value !== null && trackedOpId.value !== null,
   fetcher: async (signal) => {
     const targetTaskId = taskId.value;
+    const isCurrent = mutation.captureScope();
     const op = await session.api.request<OperationData>({
       method: 'GET',
       path: `/api/tasks/${encodeURIComponent(targetTaskId)}/operations/${encodeURIComponent(trackedOpId.value!)}`,
       timeoutMs: CLIENT_TIMEOUTS.query,
       signal,
     });
-    if (isTerminalOperationState(op.state)) {
+    if (!signal.aborted && isCurrent() && isTerminalOperationState(op.state)) {
       if (activePendingOpId.value === op.operation_id) {
         activePendingOpId.value = null;
       }
@@ -153,12 +154,16 @@ async function handleOperate(kind: OperationKind): Promise<void> {
   if (!task.value || task.value.task_id !== taskId.value) {
     return;
   }
+  const isCurrent = mutation.captureScope();
   try {
     const accepted = await mutation.submitOperation(
       task.value.task_id,
       kind,
       task.value.control_generation,
     );
+    if (!isCurrent()) {
+      return;
+    }
     // HTTP 202 NEVER overwrites server Task state — only tracks accepted Operation ID.
     activePendingOpId.value = accepted.operation_id;
     currentOpPoll.refreshNow();
@@ -167,6 +172,9 @@ async function handleOperate(kind: OperationKind): Promise<void> {
       void opsReq.refresh();
     }
   } catch {
+    if (!isCurrent()) {
+      return;
+    }
     // On unknown outcome (504/network) or conflict, immediately refresh authoritative Server state.
     taskPoll.refreshNow();
     runtimePoll.refreshNow();
@@ -223,7 +231,7 @@ watch(taskId, () => {
   } else if (activeTab.value === 'configuration') {
     void configReq.run();
   }
-});
+}, { flush: 'sync' });
 
 onMounted(() => {
   taskPoll.start();
@@ -240,6 +248,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  mutation.reset();
   taskPoll.stop();
   runtimePoll.stop();
   currentOpPoll.stop();

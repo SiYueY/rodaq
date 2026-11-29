@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { PortablePipelineConfig, PortableTaskConfig, TaskData } from '../../api/generated';
@@ -286,18 +286,28 @@ async function submit(): Promise<void> {
   if (validationIssues.value.length > 0) {
     return;
   }
+  const isCurrent = mutation.captureScope();
   const body = serializePortableConfig(draft.value);
   try {
     if (mode.value === 'create') {
       const created = await mutation.submitCreateTask(body);
+      if (!isCurrent()) {
+        return;
+      }
       dirty.value = false;
       await router.push(`/tasks/${encodeURIComponent(created.task_id)}`);
     } else if (taskId.value) {
       await mutation.submitConfigureTask(taskId.value, body, baseControlGeneration.value);
+      if (!isCurrent()) {
+        return;
+      }
       dirty.value = false;
       await router.push(`/tasks/${encodeURIComponent(taskId.value)}`);
     }
   } catch (err) {
+    if (!isCurrent()) {
+      return;
+    }
     if (err instanceof ApiFailure) {
       if (err.httpStatus === 409 && mode.value === 'configure') {
         conflictError.value = err;
@@ -335,7 +345,10 @@ onMounted(async () => {
   }
 });
 
+watch(taskId, () => mutation.reset(), { flush: 'sync' });
+
 onBeforeUnmount(() => {
+  mutation.reset();
   window.removeEventListener('beforeunload', handleBeforeUnload);
 });
 </script>

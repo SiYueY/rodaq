@@ -645,7 +645,9 @@ void TaskService::State::start_close(
                     }
                 };
 
-                std::size_t submitted_count = 0;
+                // Allocate every child before admitting any work.
+                std::vector<std::shared_ptr<PipeCloseWork>> children;
+                children.reserve(pipes.size());
                 for (const auto& pipe : pipes) {
                     auto sub = std::make_shared<PipeCloseWork>();
                     sub->exec_opts = owner->options->execution;
@@ -653,11 +655,15 @@ void TaskService::State::start_close(
                     sub->generation = generation;
                     sub->deadline = deadline.value();
                     sub->latch = latch;
-                    auto queued = exec_opts.pipeline_cleanup_lane->submit(std::move(sub));
+                    children.push_back(std::move(sub));
+                }
+                std::size_t submitted_count = 0;
+                for (const auto& sub : children) {
+                    auto queued = exec_opts.pipeline_cleanup_lane->submit(sub);
                     if (!queued.ok()) {
-                        if (pipe.controller) {
+                        if (sub->controller) {
                             settle_pipeline_close(
-                                exec_opts, pipe.controller, generation, deadline.value(),
+                                exec_opts, sub->controller, generation, deadline.value(),
                                 aggregate_failure, aggregate_impact, max_boundary);
                         }
                         std::lock_guard<std::mutex> lock(latch->mutex);
@@ -676,6 +682,11 @@ void TaskService::State::start_close(
                         if (aggregate_failure == StatusCode::Ok) {
                             aggregate_failure = StatusCode::DeadlineExceeded;
                         }
+                        // Settle the observer, retaining the Close owner until every child returns.
+                        lock.unlock();
+                        owner->fail_operation(entry, operation_id, aggregate_failure);
+                        lock.lock();
+                        latch->done.wait(lock, [&] { return latch->remaining == 0; });
                     }
                     if (latch->failure != StatusCode::Ok && aggregate_failure == StatusCode::Ok) {
                         aggregate_failure = latch->failure;
@@ -718,6 +729,13 @@ void TaskService::State::start_close(
             }
             if (aggregate_failure == StatusCode::Ok && aggregate_impact != DataImpact::None) {
                 aggregate_failure = StatusCode::DataLoss;
+            }
+            if (operation_id && entry->current_operation &&
+                entry->current_operation->operation_id == *operation_id &&
+                task::is_terminal(entry->current_operation->state)) {
+                entry->current_operation->data_impact =
+                    combine_impact(entry->current_operation->data_impact, aggregate_impact);
+                entry->operations.update(*entry->current_operation);
             }
             if (operation_id && entry->current_operation &&
                 entry->current_operation->operation_id == *operation_id &&

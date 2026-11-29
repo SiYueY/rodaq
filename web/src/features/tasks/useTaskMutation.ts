@@ -1,4 +1,4 @@
-import { ref } from 'vue';
+import { onScopeDispose, ref, watch } from 'vue';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type {
   DecimalString,
@@ -36,13 +36,24 @@ export function useTaskMutation() {
   const lastAccepted = ref<MutationAcceptedData | null>(null);
   const outcomeUnknownMessage = ref<string | null>(null);
 
+  let generation = 0;
+
+  function captureScope(): () => boolean {
+    const captured = generation;
+    return () => captured === generation;
+  }
+
   function reset(): void {
+    generation += 1;
     phase.value = 'idle';
     submitting.value = false;
     lastError.value = null;
     lastAccepted.value = null;
     outcomeUnknownMessage.value = null;
   }
+
+  watch(() => session.lifecycle, reset, { flush: 'sync' });
+  onScopeDispose(reset);
 
   function recordFailure(err: unknown): void {
     if (err instanceof ApiFailure) {
@@ -74,6 +85,7 @@ export function useTaskMutation() {
         kind: 'unauthenticated',
       });
     }
+    const isCurrent = captureScope();
     const key = generateIdempotencyKey();
     phase.value = 'submitting';
     submitting.value = true;
@@ -87,13 +99,19 @@ export function useTaskMutation() {
         idempotencyKey: key,
         timeoutMs: CLIENT_TIMEOUTS.mutation,
       });
-      phase.value = 'accepted';
+      if (isCurrent()) {
+        phase.value = 'accepted';
+      }
       return created;
     } catch (err) {
-      recordFailure(err);
+      if (isCurrent()) {
+        recordFailure(err);
+      }
       throw err;
     } finally {
-      submitting.value = false;
+      if (isCurrent()) {
+        submitting.value = false;
+      }
     }
   }
 
@@ -105,6 +123,7 @@ export function useTaskMutation() {
     if (!session.authenticated) {
       throw new Error('Not authenticated');
     }
+    const isCurrent = captureScope();
     const key = generateIdempotencyKey();
     const path = `/api/tasks/${encodeURIComponent(taskId)}/config`;
     phase.value = 'submitting';
@@ -120,14 +139,20 @@ export function useTaskMutation() {
         controlGeneration,
         timeoutMs: CLIENT_TIMEOUTS.mutation,
       });
-      lastAccepted.value = accepted;
-      phase.value = 'accepted';
+      if (isCurrent()) {
+        lastAccepted.value = accepted;
+        phase.value = 'accepted';
+      }
       return accepted;
     } catch (err) {
-      recordFailure(err);
+      if (isCurrent()) {
+        recordFailure(err);
+      }
       throw err;
     } finally {
-      submitting.value = false;
+      if (isCurrent()) {
+        submitting.value = false;
+      }
     }
   }
 
@@ -139,6 +164,7 @@ export function useTaskMutation() {
     if (!session.authenticated) {
       throw new Error('Not authenticated');
     }
+    const isCurrent = captureScope();
     const key = generateIdempotencyKey();
     const path = `/api/tasks/${encodeURIComponent(taskId)}/operations`;
     const bodyUtf8 = JSON.stringify({ kind, parameters: {} });
@@ -155,14 +181,20 @@ export function useTaskMutation() {
         controlGeneration,
         timeoutMs: CLIENT_TIMEOUTS.mutation,
       });
-      lastAccepted.value = accepted;
-      phase.value = 'accepted';
+      if (isCurrent()) {
+        lastAccepted.value = accepted;
+        phase.value = 'accepted';
+      }
       return accepted;
     } catch (err) {
-      recordFailure(err);
+      if (isCurrent()) {
+        recordFailure(err);
+      }
       throw err;
     } finally {
-      submitting.value = false;
+      if (isCurrent()) {
+        submitting.value = false;
+      }
     }
   }
 
@@ -173,6 +205,7 @@ export function useTaskMutation() {
     lastAccepted,
     outcomeUnknownMessage,
     reset,
+    captureScope,
     submitCreateTask,
     submitConfigureTask,
     submitOperation,

@@ -1,4 +1,5 @@
 #include "pipeline/pipeline_controller.hpp"
+#include "daq/composition.hpp"
 #include "artifact/artifact_catalog.hpp"
 #include "artifact/startup_scan.hpp"
 #include "persistence/atomic_file.hpp"
@@ -12,6 +13,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <memory>
 #include <string>
 #include <thread>
@@ -309,3 +311,129 @@ TEST_F(PipelineControllerTest, StorageUnknownFailurePreventsNormalArtifactCommit
 }
 
 }  // namespace
+
+TEST_F(PipelineControllerTest, TaskCloseTimeoutRetainsQueuedPipelineOwnership) {
+    for (const auto child_capacity : {1U, 8U}) {
+        auto cleanup = rodaq::ExecutionLane::create(2, 8).value();
+        auto children = rodaq::ExecutionLane::create(1, child_capacity).value();
+        struct Blocker final : rodaq::Work {
+            std::promise<void> entered;
+            std::shared_future<void> release;
+            void run() noexcept override {
+                entered.set_value();
+                release.wait();
+            }
+        };
+        std::promise<void> release;
+        auto blocker = std::make_shared<Blocker>();
+        blocker->release = release.get_future().share();
+        struct ReleaseGuard {
+            std::promise<void>& signal;
+            ~ReleaseGuard() { signal.set_value(); }
+        };
+        // Lanes are drained after release even if a test assertion returns early.
+        std::vector<std::shared_ptr<pipeline::PipelineController>> controllers;
+        struct LaneGuard {
+            std::vector<std::shared_ptr<pipeline::PipelineController>>& controllers;
+            std::shared_ptr<rodaq::ExecutionLane> cleanup;
+            std::shared_ptr<rodaq::ExecutionLane> children;
+            ~LaneGuard() {
+                (void)children->shutdown(std::chrono::steady_clock::now() + 2s);
+                (void)cleanup->shutdown(std::chrono::steady_clock::now() + 2s);
+                for (const auto& controller : controllers) {
+                    (void)controller->establish_control_fence();
+                    (void)controller->drain(soon());
+                    (void)controller->cleanup(soon());
+                }
+            }
+        } lanes{controllers, cleanup, children};
+        ReleaseGuard unblock{release};
+        ASSERT_TRUE(children->submit(blocker).ok());
+        ASSERT_EQ(blocker->entered.get_future().wait_for(2s), std::future_status::ready);
+
+        rodaq::task::ServiceOptions options;
+        fs::create_directory(root_ / "state");
+        options.root = root_ / ("state-" + std::to_string(child_capacity));
+        fs::create_directory(options.root);
+        options.plugin_manager = manager_;
+        options.create_lane = lane_;
+        options.control_lane = cleanup;
+        options.resource_profiles = {{"default", 1000000}};
+        options.output_roots = {"default"};
+        options.allowed_plugins = {
+            {"rodaq.fake.acquisition", "1.0.0", rodaq::task::AdmissionRole::Acquisition},
+            {"rodaq.fake.storage", "1.0.0", rodaq::task::AdmissionRole::Storage}};
+        auto execution = std::make_shared<rodaq::task::RunExecutionOptions>();
+        execution->preparation_lane = cleanup;
+        execution->cleanup_lane = cleanup;
+        execution->pipeline_cleanup_lane = children;
+        execution->sample = test_clock;
+        execution->native_timeout = 50ms;
+        execution->resolve = [this, &controllers](
+                                 auto id, auto version, auto generation,
+                                 const auto& config) -> rodaq::Result<rodaq::task::RunInputs> {
+            rodaq::task::RunInputs inputs;
+            for (const auto& definition : config.pipelines) {
+                auto opts = make_options(definition.pipeline_id, definition.pipeline_id);
+                opts.definition = definition;
+                opts.streams = {
+                    {definition.streams[0].stream_id, "first", 16},
+                    {definition.streams[1].stream_id, "second", 16}};
+                opts.identity.task_id = id;
+                opts.identity.control_generation = generation;
+                opts.manifest.task_id = id;
+                opts.manifest.config_version = version;
+                opts.manifest.control_generation = generation;
+                auto controller = pipeline::PipelineController::create(std::move(opts));
+                if (!controller.ok()) {
+                    return controller.status();
+                }
+                controllers.push_back(controller.value());
+                inputs.pipelines.push_back({std::move(controller.value()), true, {}, false});
+            }
+            return inputs;
+        };
+        options.execution = execution;
+        auto opened = rodaq::daq::Composition::open_task_service(std::move(options));
+        ASSERT_TRUE(opened.ok()) << opened.status().message();
+        auto service = std::move(opened.value());
+        rodaq::TaskConfig config;
+        config.name = "close-ownership";
+        config.segment_policy.max_duration = 60s;
+        config.pipelines = {make_options(1, 1).definition, make_options(2, 2).definition};
+        for (auto& definition : config.pipelines) {
+            definition.pipeline_id = 0;
+            definition.acquisition.json = R"({"streams":["first","second"],"mode":"silent"})";
+            for (auto& stream : definition.streams) {
+                stream.stream_id = 0;
+            }
+        }
+        auto created = service->create_task(config, {"create"});
+        ASSERT_TRUE(created.ok()) << created.status().message();
+        const auto id = created.value();
+        auto start = service->start(id, {"start"}, {true, 1});
+        ASSERT_TRUE(start.ok());
+        const auto wait_terminal = [&](auto operation) {
+            auto result = service->get_operation(id, operation).value();
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            while ((result.state == rodaq::OperationState::Accepted ||
+                    result.state == rodaq::OperationState::InProgress) &&
+                   std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::yield();
+                result = service->get_operation(id, operation).value();
+            }
+            return result;
+        };
+        ASSERT_EQ(wait_terminal(start.value()).state, rodaq::OperationState::Succeeded);
+        auto stop = service->stop(id, {"stop"}, {true, 2});
+        ASSERT_TRUE(stop.ok());
+        EXPECT_EQ(wait_terminal(stop.value()).status_code, StatusCode::DeadlineExceeded);
+        EXPECT_EQ(
+            service->get_task(id).value().execution_condition, rodaq::ExecutionCondition::Draining);
+        EXPECT_EQ(children->snapshot().queued, std::min(child_capacity, 2U));
+        auto retry = service->stop(id, {"stop-again"}, {true, 3});
+        ASSERT_TRUE(retry.ok());
+        EXPECT_EQ(wait_terminal(retry.value()).status_code, StatusCode::DeadlineExceeded);
+        EXPECT_EQ(children->snapshot().queued, std::min(child_capacity, 2U));
+    }
+}

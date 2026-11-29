@@ -96,12 +96,19 @@ async function submitRawImport(): Promise<void> {
     });
     return;
   }
+  const isCurrent = mutation.captureScope();
   try {
     const created = await mutation.submitCreateTask(importRawText.value);
+    if (!isCurrent()) {
+      return;
+    }
     showImport.value = false;
     importRawText.value = '';
     await router.push(`/tasks/${encodeURIComponent(created.task_id)}`);
   } catch (err) {
+    if (!isCurrent()) {
+      return;
+    }
     if (err instanceof ApiFailure) {
       importError.value = err;
     }
@@ -132,6 +139,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  mutation.reset();
   tasksPoll.stop();
   if (clockTimer !== null) {
     globalThis.clearInterval(clockTimer);

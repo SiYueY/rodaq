@@ -402,3 +402,120 @@ describe('OperationTable truncation notice', () => {
     expect(wrapper.text()).toContain('op-1');
   });
 });
+
+describe('Task mutation resource ownership', () => {
+  it.each(['accepted', 'failed', 'aba', 'unmount'])('ignores delayed A completion after %s transition', async (outcome) => {
+    let resolveMutation!: (response: Response) => void;
+    const operationQueries: string[] = [];
+    const reply = (data: unknown) => new Response(JSON.stringify({
+      api_version: { major: 1, minor: 0 }, request_id: 'route-test', data,
+    }), { headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } });
+    const mockFetch = vi.fn<typeof fetch>(async (input, init) => {
+      const url = String(input);
+      if (url === '/api/system') {
+        return new Response(
+          JSON.stringify({
+            api_version: { major: 1, minor: 0 },
+            request_id: 'r-sys',
+            data: {
+              server_phase: 'ready',
+              core_ready: true,
+              resources: { cpu_cores: 0.1, rss_bytes: 100, threads: 2, open_fds: 10 },
+              volumes: [],
+              backlog: { commit_items: 0, commit_bytes: 0, active_downloads: 0 },
+              captured_at: '2026-11-27T12:00:00Z',
+              snapshot_sequence: '1',
+              freshness: { state: 'fresh', age_ms: 0 },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+        );
+      }
+      if (url === '/api/capabilities') {
+        return new Response(
+          JSON.stringify({
+            api_version: { major: 1, minor: 0 },
+            request_id: 'r-cap',
+            data: {
+              application_version: '0.1.0',
+              backends: [],
+              output_roots: [],
+              resource_profiles: [],
+              api_limits: {
+                max_request_body_bytes: 4194304,
+                max_page_size: 200,
+                recommended_polling_floor_ms: 500,
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+        );
+      }
+      if (url === '/api/tasks/task-A') {
+        return new Response(
+          JSON.stringify({
+            api_version: { major: 1, minor: 0 },
+            request_id: 'r-a',
+            data: sampleTask({ task_id: 'task-A', name: 'Task A' }),
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+        );
+      }
+      if (url === '/api/tasks/task-B') {
+        return reply(sampleTask({ task_id: 'task-B', name: 'Task B' }));
+      }
+      if (url.endsWith('/runtime')) {
+        const tid = url.includes('task-B') ? 'task-B' : 'task-A';
+        return new Response(
+          JSON.stringify({
+            api_version: { major: 1, minor: 0 },
+            request_id: 'r-rt',
+            data: {
+              task_id: tid,
+              captured_at: '2026-11-27T12:00:00Z',
+              snapshot_sequence: '1',
+              freshness: { state: 'fresh', age_ms: 0 },
+              pipelines: [],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+        );
+      }
+      if (url === '/api/tasks/task-A/operations' && init?.method === 'POST') {
+        return new Promise<Response>((resolve) => { resolveMutation = resolve; });
+      }
+      if (url.includes('/operations/')) operationQueries.push(url);
+      return new Response('{}', { status: 404 });
+    });
+
+
+    const store = createSessionStore(mockFetch);
+    await store.login('memory-only-bearer-token-0123456789abcdef');
+    const router = makeRouter();
+    await router.push('/tasks/task-A');
+    await router.isReady();
+    const wrapper = mount(TaskDetailPage, {
+      global: { plugins: [router], provide: { [SESSION_STORE_KEY as symbol]: store } },
+    });
+    await flushPromises();
+    wrapper.findComponent(TaskControlPanel).vm.$emit('operate', 'start');
+    await flushPromises();
+    await router.push('/tasks/task-B');
+    await flushPromises();
+    if (outcome === 'aba') {
+      await router.push('/tasks/task-A');
+      await flushPromises();
+    }
+    if (outcome === 'unmount') wrapper.unmount();
+    resolveMutation(outcome === 'failed'
+      ? new Response('{}', { status: 504, headers: { 'RoDAQ-API-Version': '1.0' } })
+      : reply({ operation_id: 'op-A' }));
+    await flushPromises();
+    expect(operationQueries).toEqual([]);
+    if (outcome !== 'unmount') {
+      expect(wrapper.text()).not.toContain('Request outcome is unknown');
+      expect(wrapper.text()).not.toContain('accepted / tracking');
+      wrapper.unmount();
+    }
+  });
+});
