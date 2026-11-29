@@ -129,7 +129,7 @@ bool RunExecution::resources_settled(bool own_close) {
     std::vector<RunPipeline> snapshot;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (preparing || (closing && !own_close) || rotating) {
+        if (!preparation_returned || (closing && !own_close) || rotating) {
             return false;
         }
         snapshot = pipelines;
@@ -393,8 +393,6 @@ void TaskService::State::start_prepare(
                 {
                     std::lock_guard<std::mutex> elock(execution->mutex);
                     execution->preparing = false;
-                    execution->preparation_returned = true;
-                    execution->changed.notify_all();
                     fenced = execution->fenced;
                 }
                 if (entry->control_generation != execution->control_generation || fenced) {
@@ -489,15 +487,19 @@ void TaskService::State::start_prepare(
                 }
             }
 
+            // Start can be terminal while its worker still owns optional Pipeline cleanup.
+            {
+                std::lock_guard<std::mutex> elock(execution->mutex);
+                execution->preparation_returned = true;
+                execution->changed.notify_all();
+            }
+
             if (need_cleanup) {
                 execution->fence();
                 if (!superseded) {
                     owner->start_close(
                         entry, execution, std::nullopt, execution->control_generation, false, false,
                         true);
-                } else {
-                    std::lock_guard<std::mutex> elock(execution->mutex);
-                    execution->changed.notify_all();
                 }
             }
         }
@@ -571,11 +573,12 @@ void TaskService::State::start_close(
             const auto& exec_opts = *owner->options->execution;
             execution->fence();
 
-            // Wait for any in-flight PrepareJob to finish before touching controllers.
+            // Wait until Prepare and Rotation release their controllers.
             {
                 std::unique_lock<std::mutex> elock(execution->mutex);
                 const auto ready = [&] {
-                    return !execution->closing && !execution->preparing && !execution->rotating;
+                    return !execution->closing && execution->preparation_returned &&
+                           !execution->rotating;
                 };
                 if (!ready() && (!operation_id || !execution->changed.wait_for(
                                                       elock, exec_opts.native_timeout, ready))) {
