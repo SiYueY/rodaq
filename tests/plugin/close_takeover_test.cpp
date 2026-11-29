@@ -33,13 +33,18 @@ void* operator new(std::size_t size) {
 
 void* operator new[](std::size_t size) { return ::operator new(size); }
 
-void operator delete(void* pointer) noexcept { std::free(pointer); }
+// These are replacement allocation functions, with matching malloc/free storage.
+// Keep their deallocation bodies out of callers so GCC 13 does not diagnose
+// the underlying free as a mismatched delete after optimization.
+[[gnu::noinline]] void operator delete(void* pointer) noexcept { std::free(pointer); }
 
-void operator delete[](void* pointer) noexcept { std::free(pointer); }
+[[gnu::noinline]] void operator delete[](void* pointer) noexcept { std::free(pointer); }
 
-void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
+[[gnu::noinline]] void operator delete(void* pointer, std::size_t) noexcept { std::free(pointer); }
 
-void operator delete[](void* pointer, std::size_t) noexcept { std::free(pointer); }
+[[gnu::noinline]] void operator delete[](void* pointer, std::size_t) noexcept {
+    std::free(pointer);
+}
 
 void* operator new(std::size_t size, std::align_val_t alignment) {
     void* pointer = nullptr;
@@ -54,13 +59,19 @@ void* operator new[](std::size_t size, std::align_val_t alignment) {
     return ::operator new(size, alignment);
 }
 
-void operator delete(void* pointer, std::align_val_t) noexcept { std::free(pointer); }
+[[gnu::noinline]] void operator delete(void* pointer, std::align_val_t) noexcept {
+    std::free(pointer);
+}
 
-void operator delete[](void* pointer, std::align_val_t) noexcept { std::free(pointer); }
+[[gnu::noinline]] void operator delete[](void* pointer, std::align_val_t) noexcept {
+    std::free(pointer);
+}
 
-void operator delete(void* pointer, std::size_t, std::align_val_t) noexcept { std::free(pointer); }
+[[gnu::noinline]] void operator delete(void* pointer, std::size_t, std::align_val_t) noexcept {
+    std::free(pointer);
+}
 
-void operator delete[](void* pointer, std::size_t, std::align_val_t) noexcept {
+[[gnu::noinline]] void operator delete[](void* pointer, std::size_t, std::align_val_t) noexcept {
     std::free(pointer);
 }
 

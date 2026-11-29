@@ -265,16 +265,62 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead)
     auto publisher = node->create_generic_publisher(
         "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(100).reliable());
     ASSERT_TRUE(connected(publisher));
+#if RCLCPP_VERSION_MAJOR >= 28
+    // An independent reader observes the actual RMW source timestamp of each DDS sample.
+    const bool check_source =
+        std::string_view(rmw_get_implementation_identifier()) == "rmw_fastrtps_cpp";
+    std::set<std::uint64_t> source_timestamps;
+    rclcpp::ExecutorOptions witness_options;
+    witness_options.context = node->get_node_base_interface()->get_context();
+    rclcpp::executors::SingleThreadedExecutor witness_executor(witness_options);
+    rclcpp::GenericSubscription::SharedPtr witness;
+    if (check_source) {
+        witness = node->create_generic_subscription(
+            "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(100).reliable(),
+            [&](std::shared_ptr<rclcpp::SerializedMessage>, const rclcpp::MessageInfo& info) {
+                const auto stamp = info.get_rmw_message_info().source_timestamp;
+                EXPECT_GT(stamp, 0);
+                if (stamp > 0) {
+                    source_timestamps.insert(static_cast<std::uint64_t>(stamp));
+                }
+            });
+        witness_executor.add_node(node);
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (publisher->get_subscription_count() < 2 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(10ms);
+        }
+        ASSERT_GE(publisher->get_subscription_count(), 2U);
+    }
+#endif
     const auto first_publish = wall_nanoseconds();
     for (unsigned i = 0; i < 30; ++i) {
         publish(publisher);
         std::this_thread::sleep_for(10ms);
+#if RCLCPP_VERSION_MAJOR >= 28
+        if (check_source) {
+            witness_executor.spin_some();
+        }
+#endif
     }
+#if RCLCPP_VERSION_MAJOR >= 28
+    if (check_source) {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (source_timestamps.size() < 30 && std::chrono::steady_clock::now() < deadline) {
+            witness_executor.spin_some();
+            std::this_thread::sleep_for(2ms);
+        }
+        ASSERT_EQ(source_timestamps.size(), 30U);
+        witness_executor.remove_node(node);
+        witness.reset();
+    }
+#endif
 
     auto stop = core->tasks().stop(id, {"stop"}, {true, 2});
     ASSERT_TRUE(stop.ok());
     ASSERT_TRUE(completed(id, stop.value()));
     ASSERT_TRUE(core->observe().ok());
+    const auto last_publish = wall_nanoseconds();
 
     auto page = core->data().query_data({});
     ASSERT_TRUE(page.ok());
@@ -323,7 +369,6 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead)
     ASSERT_TRUE(reader.open(exported.string()).ok());
     std::uint64_t messages = 0;
     std::uint32_t expected_seq = 1;
-    const auto last_publish = wall_nanoseconds();
     bool saw_source_time = false;
     for (const auto& message : reader.readMessages()) {
         EXPECT_EQ(message.channel->topic, "/rodaq_test_0");
@@ -334,6 +379,11 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead)
         EXPECT_EQ(std::memcmp(message.message.data, expected.data(), expected.size()), 0);
         EXPECT_EQ(message.message.sequence, expected_seq++);
         expect_mcap_timestamps(message.message, first_publish, last_publish, saw_source_time);
+#if RCLCPP_VERSION_MAJOR >= 28
+        if (check_source) {
+            EXPECT_EQ(source_timestamps.erase(message.message.publishTime), 1U);
+        }
+#endif
         ++messages;
     }
     EXPECT_EQ(messages, coverage.written);
@@ -439,6 +489,7 @@ TEST_P(Ros2SegmentRuntime, LateStreamPauseResumeAndRotationPreserveAcceptedRecor
     ASSERT_TRUE(completed(id, stopped.value()));
     ASSERT_TRUE(core->observe().ok());
     EXPECT_EQ(core->tasks().get_task(id).value().control_generation, 5ULL);
+    const auto last_publish = wall_nanoseconds();
 
     auto page = core->data().query_data({});
     ASSERT_TRUE(page.ok());
@@ -446,7 +497,6 @@ TEST_P(Ros2SegmentRuntime, LateStreamPauseResumeAndRotationPreserveAcceptedRecor
     std::set<std::string> received;
     bool resumed_data = false;
     bool saw_source_time = false;
-    const auto last_publish = wall_nanoseconds();
     for (const auto& item : page.value().items) {
         auto data = core->data().get_data(item.data_id);
         ASSERT_TRUE(data.ok());

@@ -7,6 +7,9 @@ import argparse
 import hashlib
 import json
 import os
+import platform
+import re
+import shlex
 import shutil
 import signal
 import socket
@@ -31,6 +34,11 @@ ROS_DOMAIN_ID = 53
 BUILD_JOBS = 2
 DROGON_SOURCE: Path | None = None
 JSON_LICENSE: Path | None = None
+DROGON_BUILD_DIR: Path | None = None
+WEB_SOURCE_DIR = REPO_ROOT / "web"
+EXTERNAL_PUBLISHER = False
+EXPORT_MCAP: Path | None = None
+BUILD_EVIDENCE: dict = {}
 
 
 def sha256_file(path: Path) -> str:
@@ -118,6 +126,118 @@ def http_bytes(base_url: str, path: str, byte_range: str | None = None) -> tuple
         return resp.status, resp.read(), dict(resp.headers.items())
 
 
+def cache_values(directory: Path) -> dict[str, str]:
+    values = {}
+    for line in (directory / "CMakeCache.txt").read_text(encoding="utf-8").splitlines():
+        if line and not line.startswith(("#", "//")) and "=" in line and ":" in line.split("=", 1)[0]:
+            key, value = line.split("=", 1)
+            values[key.split(":", 1)[0]] = value
+    return values
+
+
+def clean_commit(source: Path) -> str:
+    if run_checked(["git", "-C", str(source), "status", "--porcelain",
+                    "--untracked-files=no", "--ignore-submodules=none"]).strip():
+        raise RuntimeError(f"Dirty tracked sources: {source}")
+    return run_checked(["git", "-C", str(source), "rev-parse", "HEAD"]).strip()
+
+
+def prepare_release_build() -> None:
+    global WEB_DIST_DIR, WEB_SOURCE_DIR, BUILD_EVIDENCE
+    commit = clean_commit(REPO_ROOT)
+    os_release = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines() if "=" in line)
+    expected_os = {"humble": "22.04", "jazzy": "24.04"}[ROS_DISTRO]
+    if platform.machine() != "x86_64" or os_release.get("VERSION_ID", "").strip('"') != expected_os:
+        raise RuntimeError("Release host OS/architecture does not match target")
+    if os.environ.get("ROS_DISTRO") != ROS_DISTRO:
+        raise RuntimeError("Source the matching ROS distribution before packaging")
+    cache = cache_values(BUILD_DIR)
+    if cache.get("CMAKE_HOME_DIRECTORY") != str(REPO_ROOT) or cache.get("CMAKE_BUILD_TYPE") != "Release":
+        raise RuntimeError("Build cache is not a Release build of this source tree")
+    if DROGON_SOURCE is None or DROGON_BUILD_DIR is None:
+        raise RuntimeError("Prepared Drogon source and build are required")
+    drogon_commit = clean_commit(DROGON_SOURCE)
+    trantor_commit = clean_commit(DROGON_SOURCE / "trantor")
+    if run_checked(["git", "-C", str(DROGON_SOURCE), "describe", "--tags", "--exact-match"]).strip() != "v1.9.14":
+        raise RuntimeError("Expected Drogon v1.9.14")
+    dc = cache_values(DROGON_BUILD_DIR)
+    if dc.get("CMAKE_HOME_DIRECTORY") != str(DROGON_SOURCE) or dc.get("CMAKE_BUILD_TYPE") != "Release":
+        raise RuntimeError("Drogon build cache must match its Release source")
+    dep_prefix = Path(dc["CMAKE_INSTALL_PREFIX"]).resolve()
+    # Reinstall from the explicitly bound dependency build, not an unrelated library prefix.
+    run_checked(["cmake", "--build", str(DROGON_BUILD_DIR), "-j", str(BUILD_JOBS)])
+    run_checked(["cmake", "--install", str(DROGON_BUILD_DIR)])
+    web_root = OUT_DIR / f"web-source-{ROS_DISTRO}"
+    web_root.mkdir(parents=True, exist_ok=False)
+    archive = subprocess.check_output(["git", "archive", commit, "web"], cwd=REPO_ROOT)
+    import io
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tf:
+        tf.extractall(web_root)
+    WEB_SOURCE_DIR = web_root / "web"
+    # Rebuild exact locked Web dependencies from the immutable source snapshot.
+    run_checked(["npm", "ci", "--offline", "--no-audit", "--no-fund"], cwd=WEB_SOURCE_DIR)
+    web_env = dict(os.environ, RODAQ_WEB_BUILD_ID=f"rodaq-web-{commit}")
+    run_checked(["npm", "run", "build", "--", "--sourcemap", "hidden"], cwd=WEB_SOURCE_DIR, env=web_env)
+    WEB_DIST_DIR = WEB_SOURCE_DIR / "dist"
+    web_packages = set()
+    for source_map in WEB_DIST_DIR.rglob("*.map"):
+        for source in json.loads(source_map.read_text())["sources"]:
+            if "node_modules/" in source:
+                parts = source.split("node_modules/")[-1].split("/")
+                web_packages.add("/".join(parts[:2] if parts[0].startswith("@") else parts[:1]))
+        source_map.unlink()
+    if not web_packages:
+        raise RuntimeError("Web dependency inventory was not generated")
+    run_checked(["cmake", "-S", str(REPO_ROOT), "-B", str(BUILD_DIR),
+                 f"-DRODAQ_WEB_DIST_DIR={WEB_DIST_DIR}",
+                 f"-DDrogon_DIR={dep_prefix / 'lib/cmake/Drogon'}",
+                 f"-DTrantor_DIR={dep_prefix / 'lib/cmake/Trantor'}"])
+    targets = ["rodaq", "rodaq_ros2_acquisition", "rodaq_mcap_storage"]
+    if cache_values(BUILD_DIR).get("RODAQ_BUILD_BEHAVIORAL_FAKES") == "ON":
+        targets += ["rodaq_fake_acquisition", "rodaq_fake_storage"]
+    run_checked(["cmake", "--build", str(BUILD_DIR), "-j", str(BUILD_JOBS), "--target", *targets])
+    cache = cache_values(BUILD_DIR)
+    link = shlex.split((BUILD_DIR / "server/CMakeFiles/rodaq.dir/link.txt").read_text())
+    linked_paths = {(BUILD_DIR / "server" / arg).resolve() for arg in link if arg.endswith(".a")}
+    linked_archives = {}
+    for name in ("libdrogon.a", "libtrantor.a"):
+        path = dep_prefix / "lib" / name
+        if path.resolve() not in linked_paths:
+            raise RuntimeError(f"Server did not link the prepared dependency: {path}")
+        linked_archives[name] = sha256_file(path)
+    if clean_commit(REPO_ROOT) != commit or clean_commit(DROGON_SOURCE) != drogon_commit or clean_commit(DROGON_SOURCE / "trantor") != trantor_commit:
+        raise RuntimeError("Source identity changed during build")
+    json_version = Path(cache["nlohmann_json_DIR"]) / "nlohmann_jsonConfigVersion.cmake"
+    version_match = re.search(r'set\(PACKAGE_VERSION "([^"]+)"\)', json_version.read_text())
+    if version_match is None:
+        raise RuntimeError("Cannot determine selected nlohmann_json version")
+    packages = {}
+    for name in (f"ros-{ROS_DISTRO}-rclcpp", f"ros-{ROS_DISTRO}-rmw-fastrtps-cpp",
+                 f"ros-{ROS_DISTRO}-fastrtps", f"ros-{ROS_DISTRO}-fastcdr",
+                 f"ros-{ROS_DISTRO}-rosbag2-storage-mcap"):
+        packages[name] = run_checked(["dpkg-query", "-W", "-f=${Version}", name]).strip()
+    json_header = Path(cache["nlohmann_json_DIR"]).parents[2] / "include/nlohmann/json.hpp"
+    if not json_header.is_file():
+        raise RuntimeError("Selected nlohmann_json header cannot be fingerprinted")
+    runtime_packages = {}
+    for name in ("libjsoncpp25", "libuuid1", "libbrotli1", "zlib1g",
+                 "libssl3" if ROS_DISTRO == "humble" else "libssl3t64"):
+        runtime_packages[name] = run_checked(["dpkg-query", "-W", "-f=${Version}", name]).strip()
+    BUILD_EVIDENCE = {
+        "source_commit": commit, "compiler": run_checked([cache["CMAKE_CXX_COMPILER"], "--version"]).splitlines()[0],
+        "cmake": run_checked(["cmake", "--version"]).splitlines()[0],
+        "node": run_checked(["node", "--version"]).strip(), "npm": run_checked(["npm", "--version"]).strip(),
+        "nlohmann_json": version_match.group(1), "nlohmann_json_header_sha256": sha256_file(json_header),
+        "ros_packages": packages, "os_runtime_packages": runtime_packages,
+        "drogon_commit": drogon_commit, "trantor_commit": trantor_commit,
+        "linked_dependency_sha256": linked_archives,
+        "web_bundle_packages": {name: json.loads((WEB_SOURCE_DIR / "node_modules" / name / "package.json").read_text())["version"]
+                                for name in sorted(web_packages)},
+        "web_dist_sha256": {str(p.relative_to(WEB_DIST_DIR)): sha256_file(p)
+                            for p in sorted(WEB_DIST_DIR.rglob("*")) if p.is_file()},
+    }
+
+
 def stage_release_package() -> tuple[Path, Path, str]:
     print("[REL-1] Staging final release package...")
     if not (WEB_DIST_DIR / "index.html").exists():
@@ -125,10 +245,8 @@ def stage_release_package() -> tuple[Path, Path, str]:
     OUT_DIR.mkdir(parents=True, exist_ok=True)
     stage_dir = OUT_DIR / "release" / RELEASE_NAME
     if stage_dir.exists():
-        chmod_tree_rw(stage_dir)
-        shutil.rmtree(stage_dir)
-    run_checked(["cmake", "-B", str(BUILD_DIR), f"-DRODAQ_WEB_DIST_DIR={WEB_DIST_DIR}"])
-    run_checked(["cmake", "--install", str(BUILD_DIR), "--prefix", str(stage_dir)])
+        raise RuntimeError(f"Refusing to overwrite existing release: {stage_dir}")
+    run_checked(["cmake", "--install", str(BUILD_DIR), "--prefix", str(stage_dir), "--strip"])
 
     # Remove behavioral fake test plugins from production release staging.
     plugins_dir = stage_dir / "lib" / "rodaq" / "plugins"
@@ -209,26 +327,49 @@ def stage_release_package() -> tuple[Path, Path, str]:
         "Drogon-LICENSE": DROGON_SOURCE / "LICENSE",
         "Trantor-LICENSE": DROGON_SOURCE / "trantor/License",
         "nlohmann-json-LICENSE": JSON_LICENSE,
-        "Vue-LICENSE": REPO_ROOT / "web/node_modules/vue/LICENSE",
-        "Vue-Router-LICENSE": REPO_ROOT / "web/node_modules/vue-router/LICENSE",
+        "Vue-LICENSE": WEB_SOURCE_DIR / "node_modules/vue/LICENSE",
     }.items():
         shutil.copy2(path, licenses / name)
+    for name, version in BUILD_EVIDENCE["web_bundle_packages"].items():
+        root = WEB_SOURCE_DIR / "node_modules" / name
+        notices = [p for p in root.iterdir()
+                   if p.is_file() and p.name.lower().startswith(("license", "copying", "notice"))]
+        if not notices:
+            raise RuntimeError(f"No license notice in bundled Web package {name}@{version}")
+        for notice in notices:
+            shutil.copy2(notice, licenses / f"web-{name.replace('/', '-')}-{version}-{notice.name}")
 
+    # Runtime checks must not inherit arbitrary development prefixes.
     env = os.environ.copy()
-    env["LD_LIBRARY_PATH"] = f"{stage_dir / 'lib'}:{env.get('LD_LIBRARY_PATH', '')}"
+    ros_paths = [p for p in env.get("LD_LIBRARY_PATH", "").split(":")
+                 if p.startswith(f"/opt/ros/{ROS_DISTRO}/")]
+    env["LD_LIBRARY_PATH"] = ":".join([str(stage_dir / "lib"), *ros_paths])
     dependency_reports = {}
     for binary in [stage_dir / "bin/rodaq", *sorted((stage_dir / "lib").glob("librodaq*.so")),
                    *sorted(plugins_dir.glob("*/*/lib/*.so"))]:
+        elf = run_checked(["readelf", "-h", str(binary)], env=dict(env, LC_ALL="C"))
+        if "Advanced Micro Devices X86-64" not in elf:
+            raise RuntimeError(f"Incorrect ELF architecture: {binary}")
+        dynamic = run_checked(["readelf", "-d", str(binary)])
+        if any("RPATH" in l or "RUNPATH" in l for l in dynamic.splitlines()):
+            raise RuntimeError(f"Unexpected installed RPATH/RUNPATH: {binary}")
         deps = run_checked(["ldd", str(binary)], env=env)
-        if "not found" in deps or str(BUILD_DIR) in deps:
-            raise RuntimeError(f"Unresolved or build-tree dependency: {binary}\n{deps}")
-        dependency_reports[str(binary.relative_to(stage_dir))] = deps
+        if "not found" in deps:
+            raise RuntimeError(f"Unresolved dependency: {binary}\n{deps}")
+        for path in re.findall(r"=> (/[^ ]+)", deps):
+            if not any(path.startswith(prefix) for prefix in (str(stage_dir) + "/", "/lib/", "/lib64/", "/usr/lib/", f"/opt/ros/{ROS_DISTRO}/")):
+                raise RuntimeError(f"Unexpected development dependency: {path}")
+        dependency_reports[str(binary.relative_to(stage_dir))] = re.sub(r" \(0x[0-9a-f]+\)", "", deps.replace(str(stage_dir), "<PACKAGE>"))
     (stage_dir / "DEPENDENCIES.txt").write_text(
         "\n".join(f"[{name}]\n{deps}" for name, deps in dependency_reports.items()),
         encoding="utf-8")
-    commit = run_checked(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"]).strip()
+    shutil.copy2(REPO_ROOT / "server/README.md", stage_dir / "README.md")
+    commit = clean_commit(REPO_ROOT)
+    if commit != BUILD_EVIDENCE["source_commit"]:
+        raise RuntimeError("Source changed before packaging")
     release = {
         "release_name": RELEASE_NAME,
+        **BUILD_EVIDENCE,
         "source_commit": commit,
         "ros_distro": ROS_DISTRO,
         "architecture": "amd64",
@@ -238,13 +379,16 @@ def stage_release_package() -> tuple[Path, Path, str]:
         "submodules": run_checked(["git", "-C", str(REPO_ROOT), "submodule", "status"]).splitlines(),
         "web_lock_sha256": sha256_file(REPO_ROOT / "web/package-lock.json"),
         "os_release": Path("/etc/os-release").read_text(encoding="utf-8"),
+        "installed_file_sha256": {str(p.relative_to(stage_dir)): sha256_file(p)
+                                   for p in sorted(stage_dir.rglob("*")) if p.is_file()},
         "qualification": "amd64 release candidate; production qualification separate",
     }
     (stage_dir / "RELEASE.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
-    shutil.copy2(REPO_ROOT / "server/README.md", stage_dir / "README.md")
     tarball = OUT_DIR / f"{RELEASE_NAME}.tar.gz"
-    with tarfile.open(tarball, "w:gz") as tf:
+    temporary_tar = tarball.with_suffix(".tmp")
+    with tarfile.open(temporary_tar, "w:gz") as tf:
         tf.add(stage_dir, arcname=RELEASE_NAME)
+    temporary_tar.replace(tarball)
     digest = sha256_file(tarball)
     print(f"  Staged tarball: {tarball} ({tarball.stat().st_size} bytes, sha256={digest[:16]}...)")
     return stage_dir, tarball, digest
@@ -511,9 +655,11 @@ def run_installed_ros2_mcap_workload_and_restart_check(tarball: Path) -> dict:
         with tarfile.open(tarball, "r:gz") as tf:
             tf.extractall(tmp)
         prefix = tmp / RELEASE_NAME
-        plugins = tmp / "plugins"
-        shutil.copytree(prefix / "lib/rodaq/plugins", plugins)
-        chmod_tree_ro(plugins)
+        release = json.loads((prefix / "RELEASE.json").read_text())
+        assert release["ros_distro"] == ROS_DISTRO and platform.machine() == "x86_64"
+        for rel, digest in release["installed_file_sha256"].items():
+            assert sha256_file(prefix / rel) == digest, rel
+        plugins = prefix / "lib/rodaq/plugins"
 
         state_dir = tmp / "state"
         vol_dir = tmp / "volume"
@@ -612,7 +758,13 @@ def run_installed_ros2_mcap_workload_and_restart_check(tarball: Path) -> dict:
                     out = p.stdout.read() if p.stdout else ""
                     raise RuntimeError(f"rodaq exited early ({p.returncode}):\n{out}")
                 time.sleep(0.05)
-            raise RuntimeError("rodaq did not reach ready phase")
+            p.terminate()
+            try:
+                out, _ = p.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                out, _ = p.communicate()
+            raise RuntimeError(f"rodaq did not reach ready phase:\n{out}")
 
         # Multi-topic ROS 2 publisher: /rel_chatter (60 KB @ 50 Hz) + /rel_telemetry (100 Hz).
         pub_py = tmp / "rel_pub.py"
@@ -642,15 +794,11 @@ finally:
 """,
             encoding="utf-8",
         )
-        ros_pub = subprocess.Popen(
-            [
-                "bash",
-                "-lc",
-                f'source /opt/ros/{ROS_DISTRO}/setup.bash && export ROS_DOMAIN_ID={ROS_DOMAIN_ID} && exec python3 "{pub_py}"',
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
+        if not EXTERNAL_PUBLISHER:
+            ros_pub = subprocess.Popen(
+                ["bash", "-lc", f'source /opt/ros/{ROS_DISTRO}/setup.bash && export ROS_DOMAIN_ID={ROS_DOMAIN_ID} && exec python3 "{pub_py}"'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            )
 
         daemon = start_daemon("initialize")
 
@@ -715,10 +863,10 @@ finally:
         assert code == 201, f"create failed: {code} {created}"
         task_id = created["data"]["task_id"]
 
-        def wait_op(op_id: str) -> dict:
+        def wait_op(op_id: str, owner: str = task_id) -> dict:
             dl = time.monotonic() + 15.0
             while time.monotonic() < dl:
-                c, body, _ = http_json(base_url, "GET", f"/api/tasks/{task_id}/operations/{op_id}")
+                c, body, _ = http_json(base_url, "GET", f"/api/tasks/{owner}/operations/{op_id}")
                 if c == 200 and body["data"]["state"] in ("succeeded", "failed", "partially_succeeded", "superseded"):
                     return body["data"]
                 time.sleep(0.05)
@@ -734,6 +882,22 @@ finally:
         assert code == 202, f"start rejected: {code} {op}"
         st = wait_op(op["data"]["operation_id"])
         assert st["state"] == "succeeded", f"start failed: {st}"
+
+        rolling_task_id = None
+        rolling_seen = set()
+        rolling_result = None
+        if not EXTERNAL_PUBLISHER:
+            rolling_config = json.loads(json.dumps(task_cfg))
+            rolling_config["name"] = "rel-rolling-secondary"
+            rolling_config["segment_policy"]["max_duration_ms"] = 1000
+            rolling_config["retention_policy"] = {"mode": "rolling", "max_duration_ms": None,
+                                                  "max_physical_bytes": 4194304}
+            c, created2, _ = http_json(base_url, "POST", "/api/tasks", rolling_config, idem_key="rel-create-2")
+            assert c == 201, created2
+            rolling_task_id = created2["data"]["task_id"]
+            c, op2, _ = http_json(base_url, "POST", f"/api/tasks/{rolling_task_id}/operations",
+                                  {"kind": "start", "parameters": {}}, idem_key="rel-start-2")
+            assert c == 202 and wait_op(op2["data"]["operation_id"], rolling_task_id)["state"] == "succeeded"
 
         # Sample system & runtime for ~4.5s (triggers >=2 rotated single-file MCAP segments).
         api_latencies_ms: list[float] = []
@@ -757,8 +921,33 @@ finally:
                 max_accepted_records = max(max_accepted_records, int(p["admission"]["accepted_records"]))
                 queue_rec_hwm = max(queue_rec_hwm, int(p["queue"]["high_watermark_records"]))
                 queue_bytes_hwm = max(queue_bytes_hwm, int(p["queue"]["high_watermark_bytes"]))
+            if rolling_task_id:
+                c, rolling_page, _ = http_json(base_url, "GET", f"/api/data?task_id={rolling_task_id}&limit=50")
+                assert c == 200 and not rolling_page["data"]["has_more"]
+                rolling_seen.update(item["data_id"] for item in rolling_page["data"]["items"])
             time.sleep(0.1)
         rec_elapsed_s = max(0.1, time.monotonic() - t_rec_start)
+        if rolling_task_id:
+            c, stop2, _ = http_json(base_url, "POST", f"/api/tasks/{rolling_task_id}/operations",
+                                    {"kind": "stop", "parameters": {}}, idem_key="rel-stop-2")
+            assert c == 202 and wait_op(stop2["data"]["operation_id"], rolling_task_id)["state"] == "succeeded"
+            c, primary, _ = http_json(base_url, "GET", f"/api/tasks/{task_id}")
+            assert c == 200 and primary["data"]["desired_state"] == "running"
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                c, page, _ = http_json(base_url, "GET", f"/api/data?task_id={rolling_task_id}&limit=50")
+                assert c == 200 and not page["data"]["has_more"]
+                items = page["data"]["items"]
+                current = {item["data_id"] for item in items}
+                rolling_seen.update(current)
+                size = sum(int(item["physical_bytes"]) for item in items)
+                if current and rolling_seen - current and size <= 4194304:
+                    rolling_result = {"observed": len(rolling_seen), "retained": len(current),
+                                      "reclaimed": len(rolling_seen - current), "retained_bytes": size}
+                    break
+                time.sleep(0.1)
+            assert rolling_result is not None, "Rolling retention did not settle within the bounded probe"
+
 
         # Pause -> Resume -> Stop lifecycle check.
         for kind in ("pause", "resume", "stop"):
@@ -801,6 +990,39 @@ finally:
         )
         assert "/rel_chatter" in bag_info and "/rel_telemetry" in bag_info, f"Missing topics in ros2 bag info:\n{bag_info}"
 
+        def committed_snapshot(expected_ids=None) -> dict:
+            c, page, _ = http_json(base_url, "GET", "/api/data?limit=50")
+            assert c == 200 and not page["data"]["has_more"], page
+            snapshot = {}
+            for item in page["data"]["items"]:
+                data_id = item["data_id"]
+                if expected_ids is not None and data_id not in expected_ids:
+                    continue
+                c, detail, _ = http_json(base_url, "GET", f"/api/data/{data_id}")
+                assert c == 200
+                assert detail["data"]["coverage"]["complete"], detail
+                files = {}
+                for file in detail["data"]["files"]:
+                    req = urllib.request.Request(base_url + file["download_url"], headers={
+                        "Authorization": f"Bearer {BEARER_TOKEN}", "RoDAQ-API-Version": "2.0"})
+                    digest = hashlib.sha256()
+                    size = 0
+                    with urllib.request.urlopen(req, timeout=15) as response:
+                        assert response.status == 200
+                        for chunk in iter(lambda: response.read(65536), b""):
+                            size += len(chunk)
+                            digest.update(chunk)
+                    assert size == int(file["size"])
+                    files[file["file_id"]] = {"size": size, "sha256": digest.hexdigest()}
+                assert files and data_id not in snapshot
+                snapshot[data_id] = files
+            return snapshot
+
+        before_restart = committed_snapshot()
+        assert {x["data_id"] for x in data_items} <= set(before_restart)
+        if EXPORT_MCAP is not None:
+            shutil.copy2(dl_mcap, EXPORT_MCAP)
+
         # SIGKILL during active recording -> restart rebuilds Catalog synchronously,
         # cleans staging .tmp, preserves committed data byte-for-byte, and starts Task in Stopped.
         c, op_s1, _ = http_json(
@@ -823,7 +1045,12 @@ finally:
         restart_ready_ms = round((time.perf_counter() - t_restart0) * 1000.0, 1)
 
         c, data_after, _ = http_json(base_url, "GET", f"/api/data?task_id={task_id}&limit=50")
-        assert c == 200 and len(data_after["data"]["items"]) >= len(data_items)
+        assert c == 200
+        after_restart = committed_snapshot(set(before_restart))
+        missing = set(before_restart) - set(after_restart)
+        changed = [data_id for data_id, files in before_restart.items()
+                   if data_id in after_restart and after_restart[data_id] != files]
+        assert not missing and not changed, (missing, changed)
         sc_after, after_bytes, _ = http_bytes(base_url, mcap_file["download_url"])
         assert sc_after == 200 and after_bytes == full_bytes
 
@@ -911,7 +1138,11 @@ finally:
             "ros2_bag_info_verified": True,
             "sigkill_restart_ready_ms": restart_ready_ms,
             "sigkill_restart_task_stopped": True,
-            "committed_data_loss_count": 0,
+            "rolling_retention": rolling_result,
+            "committed_data_loss_count": len(missing),
+            "committed_file_change_count": len(changed),
+            "committed_recovery_before": before_restart,
+            "committed_recovery_after": after_restart,
             "mid_download_disconnect_lease_release_and_reset": True,
             "api_latency_ms": {
                 "samples": len(api_latencies_ms),
@@ -943,21 +1174,37 @@ finally:
 
 
 def main() -> int:
-    global BUILD_DIR, RELEASE_NAME, ROS_DISTRO, ROS_DOMAIN_ID, OUT_DIR, BUILD_JOBS, DROGON_SOURCE, JSON_LICENSE
+    global BUILD_DIR, RELEASE_NAME, ROS_DISTRO, ROS_DOMAIN_ID, OUT_DIR, BUILD_JOBS, DROGON_SOURCE, JSON_LICENSE, DROGON_BUILD_DIR, EXTERNAL_PUBLISHER, EXPORT_MCAP
     parser = argparse.ArgumentParser()
     parser.add_argument("--build-dir", default=str(BUILD_DIR))
     parser.add_argument("--ros-distro", default="humble", choices=["humble", "jazzy"])
     parser.add_argument("--domain-id", type=int, default=53)
     parser.add_argument("--output-dir", default=str(OUT_DIR))
     parser.add_argument("--jobs", type=int, default=2)
-    parser.add_argument("--drogon-source", type=Path, required=True)
-    parser.add_argument("--json-license", type=Path, required=True)
+    parser.add_argument("--drogon-source", type=Path)
+    parser.add_argument("--drogon-build-dir", type=Path)
+    parser.add_argument("--json-license", type=Path)
+    parser.add_argument("--runtime-only", type=Path, help="Test an existing archive without a build tree")
+    parser.add_argument("--external-publisher", action="store_true")
+    parser.add_argument("--export-mcap", type=Path)
     args = parser.parse_args()
     if args.jobs < 1:
         parser.error("--jobs must be positive")
+    ROS_DISTRO = args.ros_distro
+    ROS_DOMAIN_ID = args.domain_id
+    if args.runtime_only:
+        archive = args.runtime_only.resolve()
+        RELEASE_NAME = archive.name.removesuffix(".tar.gz")
+        EXTERNAL_PUBLISHER = args.external_publisher
+        EXPORT_MCAP = args.export_mcap
+        print(json.dumps(run_installed_ros2_mcap_workload_and_restart_check(archive), indent=2))
+        return 0
+    if not all((args.drogon_source, args.drogon_build_dir, args.json_license)):
+        parser.error("Packaging requires --drogon-source, --drogon-build-dir and --json-license")
     OUT_DIR = Path(args.output_dir).resolve()
     BUILD_JOBS = args.jobs
     DROGON_SOURCE = args.drogon_source.resolve()
+    DROGON_BUILD_DIR = args.drogon_build_dir.resolve()
     JSON_LICENSE = args.json_license.resolve()
     if not OUT_DIR.is_relative_to(REPO_ROOT / "build"):
         parser.error("--output-dir must be inside the repository build tree")
@@ -969,8 +1216,14 @@ def main() -> int:
     BUILD_DIR = Path(args.build_dir).resolve()
     ROS_DISTRO = args.ros_distro
     ROS_DOMAIN_ID = args.domain_id
-    RELEASE_NAME = f"rodaq-0.1.0-linux-amd64-{ROS_DISTRO}"
-
+    version = re.search(r"project\(RoDAQ VERSION ([0-9.]+)", (REPO_ROOT / "CMakeLists.txt").read_text())
+    if version is None:
+        raise RuntimeError("Cannot determine project version")
+    RELEASE_NAME = f"rodaq-{version.group(1)}-linux-amd64-{ROS_DISTRO}"
+    report_path = OUT_DIR / f"release-verification-{ROS_DISTRO}.json"
+    if report_path.exists() or (OUT_DIR / f"{RELEASE_NAME}.tar.gz").exists():
+        raise RuntimeError("Use a new output directory; existing release evidence is immutable")
+    prepare_release_build()
     stage_dir, tarball, digest = stage_release_package()
     oot = replay_out_of_tree_sdk(tarball)
     runtime = run_installed_ros2_mcap_workload_and_restart_check(tarball)
@@ -984,8 +1237,10 @@ def main() -> int:
         "out_of_tree_sdk_replay": oot,
         "installed_ros2_mcap_qualification": runtime,
     }
-    report_path = OUT_DIR / f"release-verification-{ROS_DISTRO}.json"
-    report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    temporary_report = report_path.with_suffix(".tmp")
+    temporary_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    temporary_report.replace(report_path)
+    (OUT_DIR / f"{RELEASE_NAME}.tar.gz.sha256").write_text(f"{digest}  {tarball.name}\n", encoding="utf-8")
     print(f"[REL] Wrote verification report to {report_path}")
     return 0
 

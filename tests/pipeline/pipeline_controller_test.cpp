@@ -244,7 +244,8 @@ TEST_F(PipelineControllerTest, FullPrepareOpenRotateDrainCommitAndCleanupLifecyc
     ASSERT_GE(controller->snapshot().value().gate.accepted_records, 2ULL);
 
     auto rotated = controller->rotate(8, soon());
-    ASSERT_TRUE(rotated.ok()) << rotated.status().message();
+    ASSERT_TRUE(rotated.ok()) << static_cast<int>(rotated.status().code()) << ": "
+                              << rotated.status().message();
     ASSERT_TRUE(rotated.value().has_value());
     const auto rotated_work = rotated.value()->work_id;
     EXPECT_EQ(rotated.value()->segment_id, 7ULL);

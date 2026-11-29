@@ -21,7 +21,13 @@ rodaq --deployment /etc/rodaq/deployment.json
 
 Use the archive for your target: Ubuntu 22.04 / ROS 2 Humble or Ubuntu 24.04 /
 ROS 2 Jazzy, both amd64. The archive does not replace the target ROS 2
-installation or OS shared libraries. See `DEPENDENCIES.txt`, `RELEASE.json`
+installation or OS shared libraries. Install the matching ROS 2 base environment
+with Fast DDS RMW. On Ubuntu, the native runtime packages include
+`libjsoncpp25`, `libuuid1`, `libbrotli1`, `zlib1g`, and `libssl3`
+(Humble) or `libssl3t64` (Jazzy); the ROS 2 acquisition plugin requires
+the matching rclcpp, rmw_fastrtps_cpp and ROS interface support libraries.
+The optional independent playback test also requires rosbag2-storage-mcap.
+See `DEPENDENCIES.txt`, `RELEASE.json`
 and `share/licenses/RoDAQ/` in the archive. Node.js is not a runtime dependency.
 
 Extract the archive, set `PREFIX` to its absolute directory, and load the
@@ -88,9 +94,17 @@ Release build (the dependency source and license must match the build):
 python3 tools/verify_release_package.py --build-dir build/<release-build> \
   --ros-distro <humble-or-jazzy> --jobs 2 \
   --drogon-source /path/to/drogon-v1.9.14-source \
+  --drogon-build-dir /path/to/prepared-drogon-release-build \
   --json-license /path/to/nlohmann-json-copyright \
   --output-dir build/<qualification-output>
 ```
+
+The verifier rebuilds from the clean tracked source and prepared dependency
+build, uses an offline npm cache for the locked Web dependencies, and refuses
+to overwrite existing release evidence. Use a fresh output directory per attempt.
+The archive may be tested in a separate sourced runtime environment without a
+source or build tree by passing `--runtime-only /path/to/archive.tar.gz` with
+the matching `--ros-distro` and a dedicated `--domain-id`.
 
 This is an engineering release candidate, not a declaration of industrial
 production qualification. ARM64, full load, long-duration and physical power-loss

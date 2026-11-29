@@ -192,13 +192,24 @@ TEST_F(TaskServiceTest, ConcurrentCreateRequestsRespectSlotLimits) {
             return service_->create_task(config_, RequestIdentity{"conc-" + std::to_string(i)});
         }));
     }
-    int succeeded = 0;
+    std::vector<rodaq::TaskId> succeeded;
     for (auto& fut : calls) {
-        if (fut.get().ok()) {
-            ++succeeded;
+        auto result = fut.get();
+        if (result.ok()) {
+            succeeded.push_back(result.value());
+        } else {
+            EXPECT_EQ(result.status().code(), StatusCode::ResourceExhausted);
         }
     }
-    EXPECT_EQ(succeeded, 2);
+    ASSERT_EQ(succeeded.size(), 2U);
+    EXPECT_NE(succeeded[0], succeeded[1]);
+    restart();
+    auto page = service_->list_tasks({"", 10});
+    ASSERT_TRUE(page.ok());
+    ASSERT_EQ(page.value().items.size(), succeeded.size());
+    for (const auto& id : succeeded) {
+        EXPECT_TRUE(service_->get_task(id).ok());
+    }
 }
 
 TEST_F(TaskServiceTest, RejectedResetAndRetireDispatchCompleteAndReleaseControl) {
