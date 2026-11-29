@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -198,6 +199,75 @@ TEST_F(TaskServiceTest, ConcurrentCreateRequestsRespectSlotLimits) {
         }
     }
     EXPECT_EQ(succeeded, 2);
+}
+
+TEST_F(TaskServiceTest, RejectedResetAndRetireDispatchCompleteAndReleaseControl) {
+    auto cleanup = rodaq::ExecutionLane::create(1, 1);
+    ASSERT_TRUE(cleanup.ok());
+    ASSERT_TRUE(cleanup.value()->shutdown(std::chrono::steady_clock::now() + 2s).ok());
+    auto execution = std::make_shared<task::RunExecutionOptions>();
+    execution->cleanup_lane = cleanup.value();
+    options_.execution = execution;
+    open_service();
+    ASSERT_TRUE(service_);
+    auto id = service_->create_task(config_, {"create"});
+    ASSERT_TRUE(id.ok());
+
+    auto reset = service_->reset(id.value(), {"reset"}, {true, 1});
+    ASSERT_TRUE(reset.ok());
+    const auto reset_result = service_->get_operation(id.value(), reset.value());
+    ASSERT_TRUE(reset_result.ok());
+    EXPECT_EQ(reset_result.value().state, OperationState::Failed);
+    EXPECT_EQ(reset_result.value().status_code, StatusCode::InvalidState);
+    EXPECT_EQ(service_->reset(id.value(), {"reset"}, {true, 1}).value(), reset.value());
+
+    auto retire = service_->retire(id.value(), {"retire"}, {true, 2});
+    ASSERT_TRUE(retire.ok());
+    const auto retire_result = service_->get_operation(id.value(), retire.value());
+    ASSERT_TRUE(retire_result.ok());
+    EXPECT_EQ(retire_result.value().state, OperationState::Failed);
+    EXPECT_EQ(retire_result.value().status_code, StatusCode::InvalidState);
+    EXPECT_TRUE(service_->reset(id.value(), {"retry"}, {true, 3}).ok());
+}
+
+TEST_F(TaskServiceTest, ThrowingArtifactCallbacksCompleteResetAndRetire) {
+    auto execution = std::make_shared<task::RunExecutionOptions>();
+    execution->cleanup_lane = control_lane_;
+    execution->artifacts.reset_targets =
+        [](rodaq::TaskId) -> rodaq::Result<std::vector<rodaq::ArtifactId>> {
+        throw std::bad_alloc();
+    };
+    execution->artifacts.delete_for_reset = [](rodaq::ArtifactId, auto) -> rodaq::Result<void> {
+        return {};
+    };
+    execution->artifacts.retire_eligible = [](rodaq::TaskId) -> rodaq::Result<bool> {
+        throw std::runtime_error("artifact eligibility");
+    };
+    options_.execution = execution;
+    open_service();
+    ASSERT_TRUE(service_);
+    auto id = service_->create_task(config_, {"create"});
+    ASSERT_TRUE(id.ok());
+
+    const auto check_failure = [&](rodaq::OperationId operation, StatusCode failure) {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        auto result = service_->get_operation(id.value(), operation);
+        while (result.ok() && result.value().state == OperationState::InProgress &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            result = service_->get_operation(id.value(), operation);
+        }
+        ASSERT_TRUE(result.ok());
+        EXPECT_EQ(result.value().state, OperationState::Failed);
+        EXPECT_EQ(result.value().status_code, failure);
+    };
+    const auto reset = service_->reset(id.value(), {"reset"}, {true, 1});
+    ASSERT_TRUE(reset.ok());
+    check_failure(reset.value(), StatusCode::ResourceExhausted);
+    const auto retire = service_->retire(id.value(), {"retire"}, {true, 2});
+    ASSERT_TRUE(retire.ok());
+    check_failure(retire.value(), StatusCode::Internal);
+    EXPECT_TRUE(service_->get_task(id.value()).ok());
 }
 
 }  // namespace

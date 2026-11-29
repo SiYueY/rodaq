@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -528,19 +529,20 @@ Result<OperationId> TaskService::lifecycle(
                 return Status(StatusCode::InvalidArgument, {});
         }
 
+        if ((kind == OperationKind::Reset || kind == OperationKind::Retire) &&
+            (!state_->options->execution || !state_->options->execution->cleanup_lane)) {
+            return Status(StatusCode::Unavailable, "Execution backend unavailable");
+        }
+
         auto op_id = task::new_operation_id();
         if (!op_id.ok()) {
             return op_id.status();
         }
         accepted_op_id = op_id.value();
-        accepted_gen = ++entry->control_generation;
-
-        // Supersede any non-terminal current operation when Stop/Pause preempts it.
-        if (entry->current_operation && !task::is_terminal(entry->current_operation->state)) {
-            entry->current_operation->state = OperationState::Superseded;
-            entry->current_operation->terminal_at = now;
-            entry->operations.update(*entry->current_operation);
+        if (entry->control_generation == std::numeric_limits<ControlGeneration>::max()) {
+            return Status(StatusCode::ResourceExhausted, {});
         }
+        accepted_gen = entry->control_generation + 1;
 
         OperationSnapshot op;
         op.operation_id = accepted_op_id;
@@ -551,35 +553,52 @@ Result<OperationId> TaskService::lifecycle(
 
         if (kind == OperationKind::Start || kind == OperationKind::Resume) {
             if (!state_->options->execution || !state_->options->execution->resolve) {
-                --entry->control_generation;
                 return Status(StatusCode::Unavailable, "Execution backend unavailable");
             }
-            if (kind == OperationKind::Start) {
-                entry->recording_base_ns = 0;
+            try {
+                to_prepare = std::make_shared<task::RunExecution>();
+                to_prepare->task_id = entry->id;
+                to_prepare->config_version = entry->metadata.active_config_version;
+                to_prepare->control_generation = accepted_gen;
+                to_prepare->start_operation_id = accepted_op_id;
+                to_prepare->recording_base_ns =
+                    kind == OperationKind::Start ? 0 : entry->recording_base_ns;
+                to_prepare->config = entry->config;
+            } catch (const std::bad_alloc&) {
+                return Status(StatusCode::ResourceExhausted, {});
             }
-            entry->desired_state = DesiredState::Running;
-            auto exec = std::make_shared<task::RunExecution>();
-            exec->task_id = entry->id;
-            exec->config_version = entry->metadata.active_config_version;
-            exec->control_generation = accepted_gen;
-            exec->start_operation_id = accepted_op_id;
-            exec->recording_base_ns = entry->recording_base_ns;
-            exec->config = entry->config;
-            entry->execution = exec;
-            to_prepare = exec;
-        } else if (kind == OperationKind::Pause) {
-            entry->desired_state = DesiredState::Paused;
+        } else if (kind == OperationKind::Pause || kind == OperationKind::Stop) {
             to_close = entry->execution;
-            to_close->fence();
-        } else if (kind == OperationKind::Stop) {
-            entry->desired_state = DesiredState::Stopped;
-            if (entry->execution) {
-                to_close = entry->execution;
+            if (!to_close) {
+                op.state = OperationState::Succeeded;
+                op.terminal_at = now;
+            }
+        }
+        std::optional<OperationId> supersede;
+        if (entry->current_operation && !task::is_terminal(entry->current_operation->state)) {
+            supersede = entry->current_operation->operation_id;
+        }
+        try {
+            auto recorded = entry->operations.record(request.request_key, sig, op, now, supersede);
+            if (!recorded.ok()) {
+                return recorded.status();
+            }
+        } catch (const std::bad_alloc&) {
+            return Status(StatusCode::ResourceExhausted, {});
+        }
+
+        entry->control_generation = accepted_gen;
+        if (to_prepare) {
+            entry->recording_base_ns = to_prepare->recording_base_ns;
+            entry->desired_state = DesiredState::Running;
+            entry->execution = to_prepare;
+        } else if (kind == OperationKind::Pause || kind == OperationKind::Stop) {
+            entry->desired_state =
+                kind == OperationKind::Pause ? DesiredState::Paused : DesiredState::Stopped;
+            if (to_close) {
                 to_close->fence();
             } else {
                 entry->recording_base_ns = 0;
-                op.state = OperationState::Succeeded;
-                op.terminal_at = now;
             }
         } else if (kind == OperationKind::Reset) {
             entry->resetting = true;
@@ -588,25 +607,7 @@ Result<OperationId> TaskService::lifecycle(
             entry->retiring = true;
             launch_retire = true;
         }
-
-        auto recorded = entry->operations.record(request.request_key, sig, op, now);
-        if (!recorded.ok()) {
-            // Roll back in-memory mutation if registry full.
-            if (to_prepare) {
-                entry->execution.reset();
-                entry->desired_state =
-                    kind == OperationKind::Resume ? DesiredState::Paused : DesiredState::Stopped;
-            }
-            if (launch_reset) {
-                entry->resetting = false;
-            }
-            if (launch_retire) {
-                entry->retiring = false;
-            }
-            --entry->control_generation;
-            return recorded.status();
-        }
-        entry->current_operation = op;
+        entry->current_operation = std::move(op);
         state_->publish_locked(*entry);
     }
 

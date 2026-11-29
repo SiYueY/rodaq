@@ -52,7 +52,7 @@ public:
     // exceeding max_entries or TTL.
     Result<void> record(
         std::string request_key, RequestSignature signature, OperationSnapshot snapshot,
-        WallTime now);
+        WallTime now, std::optional<OperationId> supersede = {});
 
     bool update(const OperationSnapshot& updated) noexcept;
     Result<OperationSnapshot> get(OperationId id, WallTime now) const;

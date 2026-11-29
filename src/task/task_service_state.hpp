@@ -99,7 +99,7 @@ struct RunExecution {
     DataImpact data_impact{DataImpact::None};
 
     void fence(std::optional<std::uint64_t> monotonic_ns = {}) noexcept;
-    bool resources_settled();
+    bool resources_settled(bool own_close = false);
     ExecutionCondition condition(DesiredState desired);
 };
 
@@ -157,6 +157,9 @@ struct TaskService::State : std::enable_shared_from_this<TaskService::State> {
     std::shared_ptr<task::TaskEntry> find(TaskId id);
     void publish_locked(task::TaskEntry& entry) noexcept;
 
+    void fail_operation(
+        const std::shared_ptr<task::TaskEntry>& entry, std::optional<OperationId> id,
+        StatusCode failure, std::shared_ptr<task::RunExecution> unstarted_prepare = {}) noexcept;
     void start_prepare(
         const std::shared_ptr<task::TaskEntry>& entry,
         const std::shared_ptr<task::RunExecution>& execution) noexcept;

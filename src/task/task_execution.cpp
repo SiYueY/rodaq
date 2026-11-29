@@ -105,24 +105,29 @@ void settle_pipeline_close(
 namespace task {
 
 void RunExecution::fence(std::optional<std::uint64_t> monotonic_ns) noexcept {
-    std::vector<RunPipeline> snapshot;
+    std::size_t count = 0;
     {
         std::lock_guard<std::mutex> lock(mutex);
         fenced = true;
-        snapshot = pipelines;
+        count = pipelines.size();
     }
-    for (const auto& pipe : snapshot) {
-        if (pipe.controller) {
-            (void)pipe.controller->establish_control_fence(monotonic_ns);
+    for (std::size_t index = 0; index < count; ++index) {
+        std::shared_ptr<pipeline::PipelineController> controller;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            controller = pipelines[index].controller;
+        }
+        if (controller) {
+            (void)controller->establish_control_fence(monotonic_ns);
         }
     }
 }
 
-bool RunExecution::resources_settled() {
+bool RunExecution::resources_settled(bool own_close) {
     std::vector<RunPipeline> snapshot;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (preparing || closing || rotating) {
+        if (preparing || (closing && !own_close) || rotating) {
             return false;
         }
         snapshot = pipelines;
@@ -205,6 +210,39 @@ ExecutionCondition RunExecution::condition(DesiredState desired) {
 
 }  // namespace task
 
+void TaskService::State::fail_operation(
+    const std::shared_ptr<task::TaskEntry>& entry, std::optional<OperationId> id,
+    StatusCode failure, std::shared_ptr<task::RunExecution> unstarted_prepare) noexcept {
+    std::lock_guard<std::mutex> lock(entry->control_mutex);
+    if (unstarted_prepare) {
+        std::lock_guard<std::mutex> run_lock(unstarted_prepare->mutex);
+        unstarted_prepare->preparing = false;
+        unstarted_prepare->preparation_returned = true;
+        unstarted_prepare->failure = failure;
+        unstarted_prepare->changed.notify_all();
+        if (entry->execution == unstarted_prepare && entry->current_operation &&
+            entry->current_operation->operation_id == unstarted_prepare->start_operation_id) {
+            entry->execution.reset();
+        }
+    }
+    if (id && entry->current_operation && entry->current_operation->operation_id == *id &&
+        !task::is_terminal(entry->current_operation->state)) {
+        auto& operation = *entry->current_operation;
+        if (operation.kind == OperationKind::Reset) {
+            entry->resetting = false;
+        } else if (operation.kind == OperationKind::Retire) {
+            entry->retiring = false;
+        }
+        operation.state = OperationState::Failed;
+        operation.terminal_at = task::control_wall_now();
+        operation.status_code = failure;
+        operation.failure_domain = FailureDomain::TaskControl;
+        operation.retryability = Retryability::AfterConditionChange;
+        entry->operations.update(operation);
+    }
+    publish_locked(*entry);
+}
+
 void TaskService::State::start_prepare(
     const std::shared_ptr<task::TaskEntry>& entry,
     const std::shared_ptr<task::RunExecution>& execution) noexcept {
@@ -219,6 +257,28 @@ void TaskService::State::start_prepare(
                 ~ActiveGuard() noexcept { counter.fetch_sub(1, std::memory_order_release); }
             } active{owner->active_jobs};
 
+            try {
+                prepare();
+            } catch (const std::bad_alloc&) {
+                fail(StatusCode::ResourceExhausted);
+            } catch (...) {
+                fail(StatusCode::Internal);
+            }
+        }
+
+        void fail(StatusCode code) noexcept {
+            execution->fence();
+            {
+                std::lock_guard<std::mutex> lock(execution->mutex);
+                execution->preparing = false;
+                execution->preparation_returned = true;
+                execution->failure = code;
+                execution->changed.notify_all();
+            }
+            owner->fail_operation(entry, execution->start_operation_id, code);
+        }
+
+        void prepare() {
             const auto& exec_opts = *owner->options->execution;
             auto deadline = plugin::Deadline::after(exec_opts.native_timeout);
             StatusCode fail_code = StatusCode::Ok;
@@ -308,6 +368,17 @@ void TaskService::State::start_prepare(
                 fail_msg = "Prepare barrier failed";
             }
 
+            Result<time::ClockSample> sample = Status(StatusCode::Unavailable, {});
+            if (fail_code == StatusCode::Ok) {
+                try {
+                    sample = exec_opts.sample();
+                } catch (const std::bad_alloc&) {
+                    sample = Status(StatusCode::ResourceExhausted, {});
+                } catch (...) {
+                    sample = Status(StatusCode::Internal, {});
+                }
+            }
+
             // 3. Evaluate barrier under Task control lock and Open Admission if current.
             bool opened_all = false;
             bool superseded = false;
@@ -321,13 +392,13 @@ void TaskService::State::start_prepare(
                     std::lock_guard<std::mutex> elock(execution->mutex);
                     execution->preparing = false;
                     execution->preparation_returned = true;
+                    execution->changed.notify_all();
                     fenced = execution->fenced;
                 }
                 if (entry->control_generation != execution->control_generation || fenced) {
                     superseded = true;
                     need_cleanup = true;
                 } else if (fail_code == StatusCode::Ok) {
-                    auto sample = exec_opts.sample();
                     if (!sample.ok()) {
                         fail_code = sample.status().code();
                         need_cleanup = true;
@@ -437,24 +508,18 @@ void TaskService::State::start_prepare(
         job->entry = entry;
         job->execution = execution;
         auto submitted = options->execution->preparation_lane->submit(std::move(job));
-        if (!submitted.ok()) {
-            active_jobs.fetch_sub(1, std::memory_order_release);
-            std::lock_guard<std::mutex> lock(entry->control_mutex);
-            execution->preparing = false;
-            execution->preparation_returned = true;
-            execution->failure = submitted.status().code();
-            if (entry->current_operation &&
-                entry->current_operation->operation_id == execution->start_operation_id) {
-                entry->current_operation->state = OperationState::Failed;
-                entry->current_operation->terminal_at = task::control_wall_now();
-                entry->current_operation->status_code = submitted.status().code();
-                entry->operations.update(*entry->current_operation);
-            }
-            entry->execution.reset();
-            publish_locked(*entry);
+        if (submitted.ok()) {
+            return;
         }
+        active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, execution->start_operation_id, submitted.status().code(), execution);
+    } catch (const std::bad_alloc&) {
+        active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(
+            entry, execution->start_operation_id, StatusCode::ResourceExhausted, execution);
     } catch (...) {
         active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, execution->start_operation_id, StatusCode::Internal, execution);
     }
 }
 
@@ -472,6 +537,7 @@ void TaskService::State::start_close(
         bool is_pause{false};
         bool process_drain{false};
         bool internal_cleanup{false};
+        bool owns_close{false};
 
         void run() noexcept override {
             struct ActiveGuard {
@@ -479,19 +545,42 @@ void TaskService::State::start_close(
                 ~ActiveGuard() noexcept { counter.fetch_sub(1, std::memory_order_release); }
             } active{owner->active_jobs};
 
+            try {
+                close();
+            } catch (const std::bad_alloc&) {
+                release_close();
+                owner->fail_operation(entry, operation_id, StatusCode::ResourceExhausted);
+            } catch (...) {
+                release_close();
+                owner->fail_operation(entry, operation_id, StatusCode::Internal);
+            }
+        }
+
+        void release_close() noexcept {
+            if (owns_close) {
+                std::lock_guard<std::mutex> lock(execution->mutex);
+                execution->closing = false;
+                owns_close = false;
+                execution->changed.notify_all();
+            }
+        }
+
+        void close() {
             const auto& exec_opts = *owner->options->execution;
             execution->fence();
 
             // Wait for any in-flight PrepareJob to finish before touching controllers.
             {
                 std::unique_lock<std::mutex> elock(execution->mutex);
-                if (execution->closing) {
+                const auto ready = [&] { return !execution->closing && !execution->preparing; };
+                if (!ready() && (!operation_id || !execution->changed.wait_for(
+                                                      elock, exec_opts.native_timeout, ready))) {
+                    elock.unlock();
+                    owner->fail_operation(entry, operation_id, StatusCode::DeadlineExceeded);
                     return;
                 }
                 execution->closing = true;
-                execution->changed.wait_for(elock, exec_opts.native_timeout, [&] {
-                    return execution->preparation_returned || !execution->preparing;
-                });
+                owns_close = true;
             }
 
             std::vector<task::RunPipeline> pipes;
@@ -522,7 +611,7 @@ void TaskService::State::start_close(
                 latch->max_boundary = max_boundary;
 
                 struct PipeCloseWork final : Work {
-                    const task::RunExecutionOptions* exec_opts{nullptr};
+                    std::shared_ptr<const task::RunExecutionOptions> exec_opts;
                     std::shared_ptr<pipeline::PipelineController> controller;
                     ControlGeneration generation{0};
                     plugin::Deadline deadline{plugin::Deadline::infinite()};
@@ -552,7 +641,7 @@ void TaskService::State::start_close(
                 std::size_t submitted_count = 0;
                 for (const auto& pipe : pipes) {
                     auto sub = std::make_shared<PipeCloseWork>();
-                    sub->exec_opts = &exec_opts;
+                    sub->exec_opts = owner->options->execution;
                     sub->controller = pipe.controller;
                     sub->generation = generation;
                     sub->deadline = deadline.value();
@@ -597,27 +686,31 @@ void TaskService::State::start_close(
                 }
             }
 
+            std::lock_guard<std::mutex> lock(entry->control_mutex);
             {
                 std::lock_guard<std::mutex> elock(execution->mutex);
-                execution->closing = false;
                 if (aggregate_failure != StatusCode::Ok && execution->failure == StatusCode::Ok) {
                     execution->failure = aggregate_failure;
                 }
                 execution->data_impact = combine_impact(execution->data_impact, aggregate_impact);
+                aggregate_impact = execution->data_impact;
             }
-            const bool settled = execution->resources_settled();
-
-            std::lock_guard<std::mutex> lock(entry->control_mutex);
-            entry->last_data_impact = combine_impact(entry->last_data_impact, aggregate_impact);
-            if (settled) {
-                if (is_pause) {
-                    entry->recording_base_ns = max_boundary;
-                } else if (!process_drain && !internal_cleanup) {
-                    entry->recording_base_ns = 0;
-                }
-                if (entry->execution == execution) {
+            const bool settled = execution->resources_settled(true);
+            release_close();
+            if (entry->execution == execution) {
+                entry->last_data_impact = combine_impact(entry->last_data_impact, aggregate_impact);
+                if (settled) {
+                    if (entry->desired_state == DesiredState::Paused &&
+                        (is_pause || internal_cleanup)) {
+                        entry->recording_base_ns = max_boundary;
+                    } else if (!process_drain && entry->desired_state == DesiredState::Stopped) {
+                        entry->recording_base_ns = 0;
+                    }
                     entry->execution.reset();
                 }
+            }
+            if (aggregate_failure == StatusCode::Ok && aggregate_impact != DataImpact::None) {
+                aggregate_failure = StatusCode::DataLoss;
             }
             if (operation_id && entry->current_operation &&
                 entry->current_operation->operation_id == *operation_id &&
@@ -657,11 +750,17 @@ void TaskService::State::start_close(
         job->process_drain = process_drain;
         job->internal_cleanup = internal_cleanup;
         auto submitted = options->execution->cleanup_lane->submit(std::move(job));
-        if (!submitted.ok()) {
-            active_jobs.fetch_sub(1, std::memory_order_release);
+        if (submitted.ok()) {
+            return;
         }
+        active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, operation_id, submitted.status().code());
+    } catch (const std::bad_alloc&) {
+        active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, operation_id, StatusCode::ResourceExhausted);
     } catch (...) {
         active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, operation_id, StatusCode::Internal);
     }
 }
 
@@ -685,27 +784,35 @@ void TaskService::State::start_reset(
             std::size_t deleted_count = 0;
             std::size_t failed_count = 0;
 
-            if (!artifacts.reset_targets || !artifacts.delete_for_reset) {
-                fail = StatusCode::Unavailable;
-            } else {
-                auto targets = artifacts.reset_targets(entry->id);
-                if (!targets.ok()) {
-                    fail = targets.status().code();
+            try {
+                if (!artifacts.reset_targets || !artifacts.delete_for_reset) {
+                    fail = StatusCode::Unavailable;
                 } else {
-                    const auto deadline = std::chrono::steady_clock::now() +
-                                          owner->options->execution->native_timeout;
-                    for (const auto id : targets.value()) {
-                        auto res = artifacts.delete_for_reset(id, deadline);
-                        if (res.ok() || res.status().code() == StatusCode::NotFound) {
-                            ++deleted_count;
-                        } else {
-                            ++failed_count;
-                            if (fail == StatusCode::Ok) {
-                                fail = res.status().code();
+                    auto targets = artifacts.reset_targets(entry->id);
+                    if (!targets.ok()) {
+                        fail = targets.status().code();
+                    } else {
+                        const auto deadline = std::chrono::steady_clock::now() +
+                                              owner->options->execution->native_timeout;
+                        for (const auto id : targets.value()) {
+                            auto res = artifacts.delete_for_reset(id, deadline);
+                            if (res.ok() || res.status().code() == StatusCode::NotFound) {
+                                ++deleted_count;
+                            } else {
+                                ++failed_count;
+                                if (fail == StatusCode::Ok) {
+                                    fail = res.status().code();
+                                }
                             }
                         }
                     }
                 }
+            } catch (const std::bad_alloc&) {
+                fail = StatusCode::ResourceExhausted;
+                ++failed_count;
+            } catch (...) {
+                fail = StatusCode::Internal;
+                ++failed_count;
             }
 
             std::lock_guard<std::mutex> lock(entry->control_mutex);
@@ -746,13 +853,17 @@ void TaskService::State::start_reset(
         job->operation_id = operation_id;
         job->generation = generation;
         auto submitted = options->execution->cleanup_lane->submit(std::move(job));
-        if (!submitted.ok()) {
-            active_jobs.fetch_sub(1, std::memory_order_release);
-            std::lock_guard<std::mutex> lock(entry->control_mutex);
-            entry->resetting = false;
+        if (submitted.ok()) {
+            return;
         }
+        active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, operation_id, submitted.status().code());
+    } catch (const std::bad_alloc&) {
+        active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, operation_id, StatusCode::ResourceExhausted);
     } catch (...) {
         active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, operation_id, StatusCode::Internal);
     }
 }
 
@@ -773,22 +884,28 @@ void TaskService::State::start_retire(
 
             const auto& exec_opts = *owner->options->execution;
             StatusCode fail = StatusCode::Ok;
-            if (!exec_opts.artifacts.retire_eligible) {
-                fail = StatusCode::Unavailable;
-            } else {
-                auto eligible = exec_opts.artifacts.retire_eligible(entry->id);
-                if (!eligible.ok()) {
-                    fail = eligible.status().code();
-                } else if (!eligible.value()) {
-                    fail = StatusCode::Conflict;
+            try {
+                if (!exec_opts.artifacts.retire_eligible) {
+                    fail = StatusCode::Unavailable;
+                } else {
+                    auto eligible = exec_opts.artifacts.retire_eligible(entry->id);
+                    if (!eligible.ok()) {
+                        fail = eligible.status().code();
+                    } else if (!eligible.value()) {
+                        fail = StatusCode::Conflict;
+                    }
                 }
-            }
-            if (fail == StatusCode::Ok) {
-                std::lock_guard<std::mutex> slock(owner->store_mutex);
-                auto removed = owner->store->remove_task(entry->id);
-                if (!removed.ok()) {
-                    fail = removed.status().code();
+                if (fail == StatusCode::Ok) {
+                    std::lock_guard<std::mutex> slock(owner->store_mutex);
+                    auto removed = owner->store->remove_task(entry->id);
+                    if (!removed.ok()) {
+                        fail = removed.status().code();
+                    }
                 }
+            } catch (const std::bad_alloc&) {
+                fail = StatusCode::ResourceExhausted;
+            } catch (...) {
+                fail = StatusCode::Internal;
             }
 
             if (fail == StatusCode::Ok) {
@@ -840,13 +957,17 @@ void TaskService::State::start_retire(
         job->operation_id = operation_id;
         job->generation = generation;
         auto submitted = options->execution->cleanup_lane->submit(std::move(job));
-        if (!submitted.ok()) {
-            active_jobs.fetch_sub(1, std::memory_order_release);
-            std::lock_guard<std::mutex> lock(entry->control_mutex);
-            entry->retiring = false;
+        if (submitted.ok()) {
+            return;
         }
+        active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, operation_id, submitted.status().code());
+    } catch (const std::bad_alloc&) {
+        active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, operation_id, StatusCode::ResourceExhausted);
     } catch (...) {
         active_jobs.fetch_sub(1, std::memory_order_release);
+        fail_operation(entry, operation_id, StatusCode::Internal);
     }
 }
 

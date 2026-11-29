@@ -74,6 +74,26 @@ TEST(OperationRegistry, EvictsOldestTerminalEntriesByCountAndTtlAndPreservesKeys
     EXPECT_EQ(expired.status().code(), StatusCode::NotFound);
 }
 
+TEST(OperationRegistry, FullRegistryAdmitsSupersedingStopWithoutDroppingCurrentOnRejection) {
+    task::OperationRegistry reg({1, 1h});
+    const auto start = make_op(2);
+    const auto stop = make_op(3, OperationKind::Stop);
+    const task::RequestSignature start_signature{OperationKind::Start, {}, {}};
+    const task::RequestSignature stop_signature{OperationKind::Stop, {}, {}};
+    ASSERT_TRUE(reg.record("start", start_signature, start, WallTime{1s}).ok());
+    EXPECT_EQ(
+        reg.record("stop", stop_signature, stop, WallTime{2s}).status().code(),
+        StatusCode::ResourceExhausted);
+    ASSERT_TRUE(reg.get(start.operation_id, WallTime{2s}).ok());
+    EXPECT_EQ(reg.get(start.operation_id, WallTime{2s}).value().state, OperationState::Accepted);
+    ASSERT_TRUE(reg.record("stop", stop_signature, stop, WallTime{2s}, start.operation_id).ok());
+    EXPECT_EQ(reg.find_request("stop", stop_signature, WallTime{2s}).value(), stop.operation_id);
+    const auto page = reg.list(task_id(), {"", 4}, WallTime{2s}).value();
+    ASSERT_EQ(page.items.size(), 1);
+    EXPECT_TRUE(page.history_truncated);
+    EXPECT_EQ(page.items[0].operation_id, stop.operation_id);
+}
+
 TEST(CreateRegistry, SuppressesDuplicatesAndRejectsConflictingConfig) {
     task::CreateRegistry reg({4, 1h});
     rodaq::TaskConfig cfg1;

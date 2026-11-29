@@ -80,21 +80,30 @@ Result<OperationId> OperationRegistry::find_request(
 }
 
 Result<void> OperationRegistry::record(
-    std::string request_key, RequestSignature signature, OperationSnapshot snapshot, WallTime now) {
+    std::string request_key, RequestSignature signature, OperationSnapshot snapshot, WallTime now,
+    std::optional<OperationId> supersede) {
     try {
         prune(now);
-        if (entries_.size() >= policy_.max_entries) {
-            const auto it = std::find_if(entries_.begin(), entries_.end(), [](const auto& item) {
-                return is_terminal(item.snapshot.state);
-            });
-            if (it == entries_.end()) {
-                return Status(StatusCode::ResourceExhausted, "Operation registry full");
-            }
-            entries_.erase(it);
-            truncated_ = true;
+        if (entries_.size() >= policy_.max_entries &&
+            std::none_of(entries_.begin(), entries_.end(), [&](const auto& item) {
+                return is_terminal(item.snapshot.state) ||
+                       (supersede && item.snapshot.operation_id == *supersede);
+            })) {
+            return Status(StatusCode::ResourceExhausted, "Operation registry full");
         }
         entries_.push_back(RegisteredOperation{
-            next_order_++, std::move(request_key), std::move(signature), std::move(snapshot)});
+            next_order_, std::move(request_key), std::move(signature), std::move(snapshot)});
+        ++next_order_;
+        if (supersede) {
+            for (auto& item : entries_) {
+                if (item.snapshot.operation_id == *supersede) {
+                    item.snapshot.state = OperationState::Superseded;
+                    item.snapshot.terminal_at = now;
+                    break;
+                }
+            }
+        }
+        prune(now);
         return {};
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
@@ -104,7 +113,22 @@ Result<void> OperationRegistry::record(
 bool OperationRegistry::update(const OperationSnapshot& updated) noexcept {
     for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
         if (it->snapshot.operation_id == updated.operation_id) {
-            it->snapshot = updated;
+            // Terminal facts must survive diagnostic allocation failure.
+            auto& snapshot = it->snapshot;
+            snapshot.kind = updated.kind;
+            snapshot.state = updated.state;
+            snapshot.control_generation = updated.control_generation;
+            snapshot.accepted_at = updated.accepted_at;
+            snapshot.terminal_at = updated.terminal_at;
+            snapshot.retryability = updated.retryability;
+            snapshot.failure_domain = updated.failure_domain;
+            snapshot.data_impact = updated.data_impact;
+            snapshot.status_code = updated.status_code;
+            try {
+                snapshot.diagnostic = updated.diagnostic;
+            } catch (const std::bad_alloc&) {
+                snapshot.diagnostic.clear();
+            }
             return true;
         }
     }
