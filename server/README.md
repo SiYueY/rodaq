@@ -16,3 +16,82 @@ Configure with `-DRODAQ_BUILD_SERVER=ON` and `-DCMAKE_PREFIX_PATH=<drogon-prefix
 ```bash
 rodaq --deployment /etc/rodaq/deployment.json
 ```
+
+## Installed amd64 release candidate
+
+Use the archive for your target: Ubuntu 22.04 / ROS 2 Humble or Ubuntu 24.04 /
+ROS 2 Jazzy, both amd64. The archive does not replace the target ROS 2
+installation or OS shared libraries. See `DEPENDENCIES.txt`, `RELEASE.json`
+and `share/licenses/RoDAQ/` in the archive. Node.js is not a runtime dependency.
+
+Extract the archive, set `PREFIX` to its absolute directory, and load the
+matching ROS environment. Keep the writable state, recording volume and token
+outside the install directory. For a new local deployment:
+
+```bash
+ROS_DISTRO=humble  # use jazzy on Ubuntu 24.04
+source "/opt/ros/$ROS_DISTRO/setup.bash"
+export PREFIX=/absolute/path/to/extracted/rodaq
+export LD_LIBRARY_PATH="$PREFIX/lib:${LD_LIBRARY_PATH:-}"
+export DATA_ROOT="$HOME/rodaq-local"
+mkdir -p "$DATA_ROOT/state" "$DATA_ROOT/volume"
+umask 077
+test -e "$DATA_ROOT/server.token" || openssl rand -hex 32 > "$DATA_ROOT/server.token"
+```
+
+Create a deployment JSON with the absolute paths substituted:
+
+```json
+{
+  "format_version": "1.0",
+  "static_assets_root": "/absolute/path/to/extracted/rodaq/share/rodaq/web",
+  "server": {
+    "format_version": "1.0",
+    "http": {"listen_address": "127.0.0.1", "port": 8080, "worker_threads": 2},
+    "security": {"bearer_token_file": "/absolute/path/to/rodaq-local/server.token"}
+  },
+  "daq": {
+    "state_root": "/absolute/path/to/rodaq-local/state",
+    "volume_root": "/absolute/path/to/rodaq-local/volume",
+    "mode": "initialize",
+    "plugin_search_paths": ["/absolute/path/to/extracted/rodaq/lib/rodaq/plugins"],
+    "qualified_runtime_profile_id": "amd64-local",
+    "volume": {"name": "local"},
+    "allowed_backends": [
+      {"plugin_id": "com.rodaq.acquisition.ros2", "plugin_version": "1.0.0",
+       "role": "acquisition", "support_status": "required", "qualification_status": "qualified"},
+      {"plugin_id": "com.rodaq.storage.mcap", "plugin_version": "1.0.0",
+       "role": "storage", "storage_format": "mcap", "support_status": "required",
+       "qualification_status": "qualified"}
+    ]
+  }
+}
+```
+
+Save it as `$DATA_ROOT/deployment.json` and launch:
+
+```bash
+"$PREFIX/bin/rodaq" --deployment "$DATA_ROOT/deployment.json"
+```
+
+Open `http://127.0.0.1:8080` and authenticate with the token file contents.
+Use the matching ROS 2 domain ID when configuring an acquisition Task.
+For subsequent starts, set `daq.mode` to `existing`. Stop tasks before
+shutting down the daemon with SIGTERM. Removing the extracted package does not
+require deleting the separate state, volume or token. Preserve those directories
+unless an explicit user-approved data removal is intended.
+
+For developers, the existing release verifier can stage and exercise a prepared
+Release build (the dependency source and license must match the build):
+
+```bash
+python3 tools/verify_release_package.py --build-dir build/<release-build> \
+  --ros-distro <humble-or-jazzy> --jobs 2 \
+  --drogon-source /path/to/drogon-v1.9.14-source \
+  --json-license /path/to/nlohmann-json-copyright \
+  --output-dir build/<qualification-output>
+```
+
+This is an engineering release candidate, not a declaration of industrial
+production qualification. ARM64, full load, long-duration and physical power-loss
+qualification remain independent.

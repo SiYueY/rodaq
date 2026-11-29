@@ -28,6 +28,9 @@ RELEASE_NAME = "rodaq-0.1.0-linux-amd64-humble"
 ROS_DISTRO = "humble"
 BEARER_TOKEN = "rodaq_release_qual_bearer_secret_256bit_0123456789abcdef"
 ROS_DOMAIN_ID = 53
+BUILD_JOBS = 2
+DROGON_SOURCE: Path | None = None
+JSON_LICENSE: Path | None = None
 
 
 def sha256_file(path: Path) -> str:
@@ -193,6 +196,52 @@ def stage_release_package() -> tuple[Path, Path, str]:
     if not (stage_dir / "share/licenses/RoDAQ/mcap-cpp-LICENSE").is_file():
         raise RuntimeError("Missing standalone MCAP C++ license")
 
+    # Include notices for bundled code; OS/ROS libraries remain target-system dependencies.
+    licenses = stage_dir / "share/licenses/RoDAQ"
+    licenses.mkdir(parents=True, exist_ok=True)
+    if DROGON_SOURCE is None or JSON_LICENSE is None:
+        raise RuntimeError("Supply the prepared Drogon source and nlohmann_json license")
+    if run_checked(["git", "-C", str(DROGON_SOURCE), "describe", "--tags", "--exact-match"]).strip() != "v1.9.14":
+        raise RuntimeError("Drogon license source must match v1.9.14")
+    for name, path in {
+        "RoDAQ-LICENSE": REPO_ROOT / "LICENSE",
+        "fmt-LICENSE": REPO_ROOT / "third_party/fmt/LICENSE",
+        "Drogon-LICENSE": DROGON_SOURCE / "LICENSE",
+        "Trantor-LICENSE": DROGON_SOURCE / "trantor/License",
+        "nlohmann-json-LICENSE": JSON_LICENSE,
+        "Vue-LICENSE": REPO_ROOT / "web/node_modules/vue/LICENSE",
+        "Vue-Router-LICENSE": REPO_ROOT / "web/node_modules/vue-router/LICENSE",
+    }.items():
+        shutil.copy2(path, licenses / name)
+
+    env = os.environ.copy()
+    env["LD_LIBRARY_PATH"] = f"{stage_dir / 'lib'}:{env.get('LD_LIBRARY_PATH', '')}"
+    dependency_reports = {}
+    for binary in [stage_dir / "bin/rodaq", *sorted((stage_dir / "lib").glob("librodaq*.so")),
+                   *sorted(plugins_dir.glob("*/*/lib/*.so"))]:
+        deps = run_checked(["ldd", str(binary)], env=env)
+        if "not found" in deps or str(BUILD_DIR) in deps:
+            raise RuntimeError(f"Unresolved or build-tree dependency: {binary}\n{deps}")
+        dependency_reports[str(binary.relative_to(stage_dir))] = deps
+    (stage_dir / "DEPENDENCIES.txt").write_text(
+        "\n".join(f"[{name}]\n{deps}" for name, deps in dependency_reports.items()),
+        encoding="utf-8")
+    commit = run_checked(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"]).strip()
+    release = {
+        "release_name": RELEASE_NAME,
+        "source_commit": commit,
+        "ros_distro": ROS_DISTRO,
+        "architecture": "amd64",
+        "build_type": "Release",
+        "drogon_commit": run_checked(["git", "-C", str(DROGON_SOURCE), "rev-parse", "HEAD"]).strip(),
+        "trantor_commit": run_checked(["git", "-C", str(DROGON_SOURCE / "trantor"), "rev-parse", "HEAD"]).strip(),
+        "submodules": run_checked(["git", "-C", str(REPO_ROOT), "submodule", "status"]).splitlines(),
+        "web_lock_sha256": sha256_file(REPO_ROOT / "web/package-lock.json"),
+        "os_release": Path("/etc/os-release").read_text(encoding="utf-8"),
+        "qualification": "amd64 release candidate; production qualification separate",
+    }
+    (stage_dir / "RELEASE.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
+    shutil.copy2(REPO_ROOT / "server/README.md", stage_dir / "README.md")
     tarball = OUT_DIR / f"{RELEASE_NAME}.tar.gz"
     with tarfile.open(tarball, "w:gz") as tf:
         tf.add(stage_dir, arcname=RELEASE_NAME)
@@ -395,7 +444,7 @@ int main(int argc, char** argv) {
                 "-lc",
                 f'source /opt/ros/{ROS_DISTRO}/setup.bash && '
                 f'cmake -S "{src}" -B "{bld}" -DCMAKE_PREFIX_PATH="{relocated_prefix}" && '
-                f'cmake --build "{bld}" -j4 && '
+                f'cmake --build "{bld}" -j{BUILD_JOBS} && '
                 f'cmake --install "{bld}" --prefix "{oot_install}"',
             ]
         )
@@ -432,10 +481,10 @@ int main(int argc, char** argv) {
                 f'source /opt/ros/{ROS_DISTRO}/setup.bash && '
                 f'cmake -S "{iso_mcap_src}" -B "{tmp / "iso_mcap_build"}" -DCMAKE_PREFIX_PATH="{relocated_prefix}" '
                 f'-DRODAQ_MCAP_CPP_INCLUDE_DIR="{mcap_include}" -DRODAQ_WARNINGS_AS_ERRORS=ON && '
-                f'cmake --build "{tmp / "iso_mcap_build"}" -j4 && '
+                f'cmake --build "{tmp / "iso_mcap_build"}" -j{BUILD_JOBS} && '
                 f'cmake -S "{iso_ros2_src}" -B "{tmp / "iso_ros2_build"}" -DCMAKE_PREFIX_PATH="{relocated_prefix}" '
                 '-DRODAQ_WARNINGS_AS_ERRORS=ON && '
-                f'cmake --build "{tmp / "iso_ros2_build"}" -j4',
+                f'cmake --build "{tmp / "iso_ros2_build"}" -j{BUILD_JOBS}',
             ]
         )
 
@@ -495,7 +544,7 @@ def run_installed_ros2_mcap_workload_and_restart_check(tarball: Path) -> dict:
                             "volume_root": str(vol_dir),
                             "mode": mode,
                             "plugin_search_paths": [str(plugins)],
-                            "qualified_runtime_profile_id": "rel-devhost-humble-mcap",
+                            "qualified_runtime_profile_id": f"rel-devhost-{ROS_DISTRO}-mcap",
                             "max_tasks": 2,
                             "max_pipelines_per_task": 2,
                             "volume": {
@@ -612,7 +661,7 @@ finally:
         # Create multi-stream ROS 2 -> MCAP Task under frozen simplified TaskConfig.
         task_cfg = {
             "format_version": "1.0",
-            "name": "rel-humble-mcap-qual",
+            "name": f"rel-{ROS_DISTRO}-mcap-qual",
             "segment_policy": {
                 "max_duration_ms": 2000,
                 "max_physical_bytes": None,
@@ -894,12 +943,29 @@ finally:
 
 
 def main() -> int:
-    global BUILD_DIR, RELEASE_NAME, ROS_DISTRO, ROS_DOMAIN_ID
+    global BUILD_DIR, RELEASE_NAME, ROS_DISTRO, ROS_DOMAIN_ID, OUT_DIR, BUILD_JOBS, DROGON_SOURCE, JSON_LICENSE
     parser = argparse.ArgumentParser()
     parser.add_argument("--build-dir", default=str(BUILD_DIR))
     parser.add_argument("--ros-distro", default="humble", choices=["humble", "jazzy"])
     parser.add_argument("--domain-id", type=int, default=53)
+    parser.add_argument("--output-dir", default=str(OUT_DIR))
+    parser.add_argument("--jobs", type=int, default=2)
+    parser.add_argument("--drogon-source", type=Path, required=True)
+    parser.add_argument("--json-license", type=Path, required=True)
     args = parser.parse_args()
+    if args.jobs < 1:
+        parser.error("--jobs must be positive")
+    OUT_DIR = Path(args.output_dir).resolve()
+    BUILD_JOBS = args.jobs
+    DROGON_SOURCE = args.drogon_source.resolve()
+    JSON_LICENSE = args.json_license.resolve()
+    if not OUT_DIR.is_relative_to(REPO_ROOT / "build"):
+        parser.error("--output-dir must be inside the repository build tree")
+    cache = (Path(args.build_dir) / "CMakeCache.txt").read_text(encoding="utf-8")
+    if "CMAKE_BUILD_TYPE:STRING=Release\n" not in cache:
+        parser.error("Release package requires a Release build")
+    if run_checked(["git", "-C", str(REPO_ROOT), "status", "--porcelain", "--untracked-files=no"]).strip():
+        parser.error("Release package requires a clean tracked source tree")
     BUILD_DIR = Path(args.build_dir).resolve()
     ROS_DISTRO = args.ros_distro
     ROS_DOMAIN_ID = args.domain_id
@@ -914,6 +980,7 @@ def main() -> int:
         "staged_dir": str(stage_dir.relative_to(REPO_ROOT)),
         "tarball": str(tarball.relative_to(REPO_ROOT)),
         "tarball_sha256": digest,
+        "source_commit": run_checked(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"]).strip(),
         "out_of_tree_sdk_replay": oot,
         "installed_ros2_mcap_qualification": runtime,
     }
