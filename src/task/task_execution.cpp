@@ -39,6 +39,8 @@ void commit_sealed_segment(
         committed = exec_opts.commit_with_ack(sealed, ack);
     } catch (const std::bad_alloc&) {
         // The caller still owns the handoff if the callback could not be allocated.
+    } catch (...) {
+        committed = Status(StatusCode::Internal, {});
     }
     if (sealed) {
         auto aborted = exec_opts.abort_sealed(*sealed);
@@ -572,7 +574,9 @@ void TaskService::State::start_close(
             // Wait for any in-flight PrepareJob to finish before touching controllers.
             {
                 std::unique_lock<std::mutex> elock(execution->mutex);
-                const auto ready = [&] { return !execution->closing && !execution->preparing; };
+                const auto ready = [&] {
+                    return !execution->closing && !execution->preparing && !execution->rotating;
+                };
                 if (!ready() && (!operation_id || !execution->changed.wait_for(
                                                       elock, exec_opts.native_timeout, ready))) {
                     elock.unlock();
@@ -1134,11 +1138,34 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
                         {
                             std::lock_guard<std::mutex> elock(exec->mutex);
                             exec->rotating = false;
+                            exec->changed.notify_all();
                         }
                         counter.fetch_sub(1, std::memory_order_release);
                     }
                 } guard{owner->active_jobs, execution};
 
+                try {
+                    rotate();
+                } catch (const std::bad_alloc&) {
+                    protect(StatusCode::ResourceExhausted);
+                } catch (...) {
+                    protect(StatusCode::Internal);
+                }
+            }
+
+            void protect(StatusCode code) noexcept {
+                execution->fence();
+                {
+                    std::lock_guard<std::mutex> lock(execution->mutex);
+                    execution->failure = code;
+                }
+                std::lock_guard<std::mutex> lock(entry->control_mutex);
+                if (entry->execution == execution) {
+                    owner->publish_locked(*entry);
+                }
+            }
+
+            void rotate() {
                 const auto& exec_opts = *owner->options->execution;
                 std::vector<task::RunPipeline> pipes;
                 {
@@ -1169,8 +1196,10 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
                             exec_opts, pipe.controller, rotated.value(), fail, impact);
                         if (impact != DataImpact::None) {
                             std::lock_guard<std::mutex> lock(entry->control_mutex);
-                            entry->last_data_impact =
-                                combine_impact(entry->last_data_impact, impact);
+                            if (entry->execution == execution) {
+                                entry->last_data_impact =
+                                    combine_impact(entry->last_data_impact, impact);
+                            }
                         }
                     }
                 }
@@ -1191,11 +1220,13 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
             if (!submitted.ok()) {
                 std::lock_guard<std::mutex> elock(exec->mutex);
                 exec->rotating = false;
+                exec->changed.notify_all();
                 state_->active_jobs.fetch_sub(1, std::memory_order_release);
             }
         } catch (...) {
             std::lock_guard<std::mutex> elock(exec->mutex);
             exec->rotating = false;
+            exec->changed.notify_all();
             state_->active_jobs.fetch_sub(1, std::memory_order_release);
         }
     }
