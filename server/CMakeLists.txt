@@ -5,6 +5,7 @@ find_package(Drogon 1.9.14 REQUIRED CONFIG)
 add_library(rodaq_server_lib STATIC
     src/api/json_codec.cpp
     src/api/error_response.cpp
+    src/api/http_response.cpp
     src/api/dto.cpp
     src/config.cpp
     src/security/auth.cpp

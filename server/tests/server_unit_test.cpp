@@ -1,5 +1,6 @@
 #include "api/dto.hpp"
 #include "api/error_response.hpp"
+#include "api/http_response.hpp"
 #include "api/json_codec.hpp"
 #include "config.hpp"
 #include "download/download_registry.hpp"
@@ -14,6 +15,8 @@
 #include <condition_variable>
 #include <filesystem>
 #include <fstream>
+#include <future>
+#include <stdexcept>
 #include <mutex>
 #include <string>
 #include <sys/stat.h>
@@ -177,6 +180,31 @@ TEST(RangeAndDispositionTest, ParsesRfc9110SingleRangeIfRangeAndSanitizesFilenam
     EXPECT_EQ(disp.find('\r'), std::string::npos);
     EXPECT_EQ(disp.find('\n'), std::string::npos);
     EXPECT_NE(disp.find("attachment; filename=\""), std::string::npos);
+}
+
+TEST(ControlExecutorTest, ThrowingControlWorkCompletesWithOneStructuredError) {
+    ExecutionConfig options;
+    auto executor = ControlExecutor::create(options);
+    ASSERT_TRUE(executor.ok());
+    std::promise<drogon::HttpResponsePtr> reply;
+    auto result = reply.get_future();
+    std::atomic<unsigned> calls{0};
+    dispatch_control_response(
+        *executor.value(), 1s, "req-exception", {}, 4096,
+        [&](const auto& response) {
+            if (calls.fetch_add(1) == 0) {
+                reply.set_value(response);
+            }
+        },
+        []() -> drogon::HttpResponsePtr { throw std::runtime_error("private diagnostic"); });
+    ASSERT_EQ(result.wait_for(2s), std::future_status::ready);
+    const auto response = result.get();
+    EXPECT_EQ(response->statusCode(), drogon::k500InternalServerError);
+    EXPECT_EQ(response->getHeader("RoDAQ-Request-ID"), "req-exception");
+    EXPECT_EQ(nlohmann::json::parse(response->body())["error"]["code"], "internal_error");
+    EXPECT_EQ(response->body().find("private diagnostic"), std::string_view::npos);
+    EXPECT_TRUE(executor.value()->shutdown(std::chrono::steady_clock::now() + 2s).ok());
+    EXPECT_EQ(calls.load(), 1u);
 }
 
 TEST(ControlExecutorTest, ObserverTimeoutRetainsWorkerSlotUntilLateReturnAndEnforcesQueueBound) {

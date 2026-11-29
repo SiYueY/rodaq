@@ -206,13 +206,28 @@ void ControlExecutor::worker_loop(const std::shared_ptr<SharedState>& state) {
         }
 
         if (should_run && item->work) {
-            auto try_claim = [item]() -> bool {
-                std::lock_guard<std::mutex> slock(item->state_mutex);
-                if (item->timed_out || item->response_claimed) {
-                    return false;
+            auto try_claim = [item, state]() -> bool {
+                std::function<void()> expired;
+                {
+                    std::lock_guard<std::mutex> slock(item->state_mutex);
+                    if (item->response_claimed) {
+                        return false;
+                    }
+                    item->response_claimed = true;
+                    if (std::chrono::steady_clock::now() < item->deadline) {
+                        return true;
+                    }
+                    item->timed_out = true;
+                    expired = std::move(item->on_timeout);
                 }
-                item->response_claimed = true;
-                return true;
+                {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    ++state->stats.timed_out;
+                }
+                if (expired) {
+                    expired();
+                }
+                return false;
             };
             try {
                 item->work(try_claim);

@@ -3,6 +3,7 @@
 #include "api/dto.hpp"
 #include "api/error_response.hpp"
 #include "api/json_codec.hpp"
+#include "api/http_response.hpp"
 #include "download/download_session.hpp"
 #include "security/auth.hpp"
 #include "static_assets.hpp"
@@ -24,11 +25,6 @@
 
 namespace rodaq::server {
 namespace {
-
-constexpr const char* kCspHeaderValue =
-    "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-    "font-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri "
-    "'none'";
 
 std::string to_lower_ascii(std::string_view s) {
     std::string out(s);
@@ -78,55 +74,6 @@ std::size_t estimate_header_bytes(const drogon::HttpRequestPtr& req) {
         total += kv.first.size() + kv.second.size() + 4;
     }
     return total;
-}
-
-void apply_common_headers(
-    const drogon::HttpResponsePtr& resp, const std::string& request_id,
-    ApiVersion ver = {kApiMajor, kApiMinor}) {
-    resp->addHeader(
-        "RoDAQ-API-Version", std::to_string(ver.major) + "." + std::to_string(ver.minor));
-    resp->addHeader("RoDAQ-Request-ID", request_id);
-    resp->addHeader("Content-Security-Policy", kCspHeaderValue);
-    resp->addHeader("Referrer-Policy", "no-referrer");
-    resp->addHeader("X-Content-Type-Options", "nosniff");
-    resp->addHeader("X-Frame-Options", "DENY");
-}
-
-drogon::HttpResponsePtr make_json_response(
-    int http_status, const nlohmann::json& body, const std::string& request_id,
-    std::size_t max_response_bytes, ApiVersion ver = {kApiMajor, kApiMinor},
-    std::optional<std::uint32_t> retry_after = std::nullopt) {
-    std::string dumped = body.dump();
-    if (dumped.size() > max_response_bytes) {
-        ApiError overflow;
-        overflow.http_status = 500;
-        overflow.code = "response_too_large";
-        overflow.message = "serialized response exceeded max_json_response_bytes";
-        overflow.failure_domain = FailureDomain::Process;
-        overflow.retryability = Retryability::AfterConditionChange;
-        http_status = 500;
-        dumped = make_error_envelope(request_id, std::move(overflow), ver).dump();
-    }
-    auto resp = drogon::HttpResponse::newHttpResponse();
-    resp->setStatusCode(static_cast<drogon::HttpStatusCode>(http_status));
-    resp->setContentTypeCodeAndCustomString(drogon::CT_CUSTOM, "application/json; charset=utf-8");
-    resp->setBody(std::move(dumped));
-    resp->addHeader("Cache-Control", "no-store");
-    if (retry_after) {
-        resp->addHeader("Retry-After", std::to_string(*retry_after));
-    }
-    apply_common_headers(resp, request_id, ver);
-    return resp;
-}
-
-drogon::HttpResponsePtr make_error_http(
-    ApiError err, const std::string& request_id, std::size_t max_response_bytes,
-    ApiVersion ver = {kApiMajor, kApiMinor}) {
-    const int status = err.http_status;
-    const auto retry_after = err.retry_after_seconds;
-    return make_json_response(
-        status, make_error_envelope(request_id, std::move(err), ver), request_id,
-        max_response_bytes, ver, retry_after);
 }
 
 std::string new_request_id() {
@@ -360,50 +307,6 @@ struct ServerApp::Impl {
         return true;
     }
 
-    void dispatch_control(
-        const RequestGuardResult& guard,
-        std::function<void(const drogon::HttpResponsePtr&)> http_cb,
-        std::function<drogon::HttpResponsePtr()> work_fn) {
-        struct ResponseGate {
-            std::atomic<bool> sent{false};
-            std::function<void(const drogon::HttpResponsePtr&)> cb;
-
-            void send_once(const drogon::HttpResponsePtr& resp) {
-                if (!sent.exchange(true, std::memory_order_acq_rel) && cb) {
-                    cb(resp);
-                }
-            }
-        };
-        auto gate = std::make_shared<ResponseGate>();
-        gate->cb = std::move(http_cb);
-        const std::string req_id = guard.request_id;
-        const ApiVersion ver = guard.api_version;
-        const auto max_resp = config.http.max_json_response_bytes;
-
-        auto submitted = executor->submit(
-            config.timeouts.mutation_acceptance,
-            [gate, work_fn = std::move(work_fn)](const std::function<bool()>& try_claim_response) {
-                auto resp = work_fn();
-                if (try_claim_response()) {
-                    gate->send_once(resp);
-                }
-            },
-            [gate, req_id, ver, max_resp]() {
-                gate->send_once(make_error_http(
-                    make_request_error(
-                        504, "observer_timeout",
-                        "observer deadline exceeded; refresh authoritative Task state"),
-                    req_id, max_resp, ver));
-            });
-
-        if (!submitted.admitted) {
-            gate->send_once(make_error_http(
-                make_request_error(
-                    503, "server_busy", "control execution capacity temporarily saturated"),
-                req_id, max_resp, ver));
-        }
-    }
-
     void register_routes() {
         auto& app = drogon::app();
 
@@ -538,8 +441,9 @@ struct ServerApp::Impl {
                         config.http.max_json_response_bytes, g.api_version));
                     return;
                 }
-                dispatch_control(
-                    g, std::move(cb),
+                dispatch_control_response(
+                    *executor, config.timeouts.mutation_acceptance, g.request_id, g.api_version,
+                    config.http.max_json_response_bytes, std::move(cb),
                     [ctx = this->ctx, cfg = std::move(parsed_cfg.value()),
                      req_id_obj = std::move(req_id_obj), req_id = g.request_id,
                      ver = g.api_version]() {
@@ -700,8 +604,9 @@ struct ServerApp::Impl {
                         config.http.max_json_response_bytes, g.api_version));
                     return;
                 }
-                dispatch_control(
-                    g, std::move(cb),
+                dispatch_control_response(
+                    *executor, config.timeouts.mutation_acceptance, g.request_id, g.api_version,
+                    config.http.max_json_response_bytes, std::move(cb),
                     [ctx = this->ctx, tid = parsed_id.value(), cfg = std::move(parsed_cfg.value()),
                      req_id_obj = std::move(req_id_obj), precondition, req_id = g.request_id,
                      ver = g.api_version]() {
@@ -767,8 +672,9 @@ struct ServerApp::Impl {
                     return;
                 }
                 const auto kind = dto.value().kind;
-                dispatch_control(
-                    g, std::move(cb),
+                dispatch_control_response(
+                    *executor, config.timeouts.mutation_acceptance, g.request_id, g.api_version,
+                    config.http.max_json_response_bytes, std::move(cb),
                     [ctx = this->ctx, tid = parsed_id.value(), kind,
                      req_id_obj = std::move(req_id_obj), precondition, req_id = g.request_id,
                      ver = g.api_version]() {

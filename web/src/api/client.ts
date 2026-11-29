@@ -34,6 +34,7 @@ export interface RequestOptions<TBody = never> {
 
 export interface ApiClientHooks {
   getBearerToken: () => string | null;
+  getSessionGeneration?: () => number;
   onUnauthenticated: () => void;
   onApiIncompatible: (reason: string) => void;
 }
@@ -42,7 +43,7 @@ export interface ApiClient {
   request<TResponse, TBody = never>(options: RequestOptions<TBody>): Promise<TResponse>;
   requestRawConfig(path: string, signal?: AbortSignal): Promise<ConfigExportResult>;
   head(path: string, signal?: AbortSignal): Promise<HeadMetadata>;
-  downloadBlob(path: string, signal?: AbortSignal): Promise<{ blob: Blob; contentDisposition: string | null }>;
+  download(path: string, signal: AbortSignal): Promise<Response>;
 }
 
 function buildUrl(path: string, query?: Record<string, string | undefined>): string {
@@ -98,7 +99,12 @@ export function createApiClient(
   hooks: ApiClientHooks,
   fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
 ): ApiClient {
-  async function executeRaw(options: RequestOptions<unknown>): Promise<Response> {
+  function currentRequest(signal?: AbortSignal): () => boolean {
+    const generation = hooks.getSessionGeneration?.();
+    return () => !signal?.aborted && generation === hooks.getSessionGeneration?.();
+  }
+
+  async function executeRaw(options: RequestOptions<unknown>, isCurrent: () => boolean, redirect?: RequestRedirect): Promise<Response> {
     const url = buildUrl(options.path, options.query);
     const headers: Record<string, string> = {
       'RoDAQ-API-Version': CLIENT_API_VERSION_HEADER,
@@ -132,13 +138,14 @@ export function createApiClient(
         headers,
         body: payload,
         credentials: 'omit',
+        redirect,
         signal: merged.signal,
       });
 
       const verHeader = parseApiVersionHeader(resp.headers.get('RoDAQ-API-Version'));
       if (verHeader && verHeader.major !== CLIENT_API_MAJOR) {
         const msg = `Server API major ${verHeader.major} is incompatible with Web major ${CLIENT_API_MAJOR}`;
-        hooks.onApiIncompatible(msg);
+        if (isCurrent() && !options.suppressAuthHook) hooks.onApiIncompatible(msg);
         throw new ApiFailure({
           message: msg,
           httpStatus: resp.status,
@@ -180,7 +187,7 @@ export function createApiClient(
     }
   }
 
-  async function handleErrorResponse(resp: Response, suppressAuthHook = false): Promise<never> {
+  async function handleErrorResponse(resp: Response, isCurrent: () => boolean, suppressAuthHook = false): Promise<never> {
     const requestId = resp.headers.get('RoDAQ-Request-ID');
     const retryAfterMs = parseRetryAfterMs(resp.headers.get('Retry-After'));
     let apiError: ApiErrorBody | null = null;
@@ -197,10 +204,10 @@ export function createApiClient(
     }
 
     const kind = classifyFailureKind(resp.status, apiError);
-    if (kind === 'unauthenticated' && !suppressAuthHook) {
+    if (kind === 'unauthenticated' && !suppressAuthHook && isCurrent()) {
       hooks.onUnauthenticated();
     }
-    if (kind === 'api_incompatible') {
+    if (kind === 'api_incompatible' && !suppressAuthHook && isCurrent()) {
       hooks.onApiIncompatible(apiError?.message ?? 'Unsupported API version');
     }
 
@@ -216,9 +223,10 @@ export function createApiClient(
 
   return {
     async request<TResponse, TBody = never>(options: RequestOptions<TBody>): Promise<TResponse> {
-      const resp = await executeRaw(options as RequestOptions<unknown>);
+      const isCurrent = currentRequest(options.signal);
+      const resp = await executeRaw(options as RequestOptions<unknown>, isCurrent);
       if (!resp.ok) {
-        await handleErrorResponse(resp, Boolean(options.suppressAuthHook));
+        await handleErrorResponse(resp, isCurrent, Boolean(options.suppressAuthHook));
       }
       if (resp.status === 204 || options.method === 'HEAD') {
         return undefined as unknown as TResponse;
@@ -226,7 +234,7 @@ export function createApiClient(
       const env = (await resp.json()) as SuccessEnvelope<TResponse>;
       if (env.api_version && env.api_version.major !== CLIENT_API_MAJOR) {
         const msg = `Response envelope API major ${env.api_version.major} incompatible`;
-        hooks.onApiIncompatible(msg);
+        if (isCurrent() && !options.suppressAuthHook) hooks.onApiIncompatible(msg);
         throw new ApiFailure({
           message: msg,
           httpStatus: resp.status,
@@ -240,14 +248,15 @@ export function createApiClient(
     },
 
     async requestRawConfig(path: string, signal?: AbortSignal): Promise<ConfigExportResult> {
+      const isCurrent = currentRequest(signal);
       const resp = await executeRaw({
         method: 'GET',
         path,
         timeoutMs: CLIENT_TIMEOUTS.query,
         signal,
-      });
+      }, isCurrent);
       if (!resp.ok) {
-        await handleErrorResponse(resp);
+        await handleErrorResponse(resp, isCurrent);
       }
       const rawJson = await resp.text();
       const config = JSON.parse(rawJson) as PortableTaskConfig;
@@ -260,14 +269,15 @@ export function createApiClient(
     },
 
     async head(path: string, signal?: AbortSignal): Promise<HeadMetadata> {
+      const isCurrent = currentRequest(signal);
       const resp = await executeRaw({
         method: 'HEAD',
         path,
         timeoutMs: CLIENT_TIMEOUTS.headPreflight,
         signal,
-      });
+      }, isCurrent);
       if (!resp.ok) {
-        await handleErrorResponse(resp);
+        await handleErrorResponse(resp, isCurrent);
       }
       return {
         contentLength: resp.headers.get('Content-Length'),
@@ -278,28 +288,18 @@ export function createApiClient(
       };
     },
 
-    async downloadBlob(
-      path: string,
-      signal?: AbortSignal,
-    ): Promise<{ blob: Blob; contentDisposition: string | null }> {
-      const headers: Record<string, string> = {
-        'RoDAQ-API-Version': CLIENT_API_VERSION_HEADER,
-      };
-      const token = hooks.getBearerToken();
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-      }
-      const resp = await fetchImpl(path, {
+    async download(path: string, signal: AbortSignal): Promise<Response> {
+      const isCurrent = currentRequest(signal);
+      const resp = await executeRaw({
         method: 'GET',
-        headers,
-        credentials: 'omit',
+        path,
+        timeoutMs: CLIENT_TIMEOUTS.headPreflight,
         signal,
-      });
+      }, isCurrent, 'error');
       if (!resp.ok) {
-        await handleErrorResponse(resp);
+        await handleErrorResponse(resp, isCurrent);
       }
-      const blob = await resp.blob();
-      return { blob, contentDisposition: resp.headers.get('Content-Disposition') };
+      return resp;
     },
   };
 }

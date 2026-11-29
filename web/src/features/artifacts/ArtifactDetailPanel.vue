@@ -1,5 +1,4 @@
 <script setup lang="ts">
-import { onBeforeUnmount } from 'vue';
 import type { ArtifactData } from '../../api/generated';
 import { formatIecBytes } from '../../format/decimal';
 import { formatDurationMs, formatTimestampUtc } from '../../format/time';
@@ -13,9 +12,6 @@ defineProps<{
 
 const download = useArtifactDownload();
 
-onBeforeUnmount(() => {
-  download.abortPreflight();
-});
 </script>
 
 <template>

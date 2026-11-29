@@ -40,6 +40,7 @@ export function createSessionStore(fetchImpl?: typeof fetch): SessionStore {
   // Single high-entropy Bearer token stored in memory ONLY (never cookie/localStorage/sessionStorage).
   let bearerToken: string | null = null;
   let nextNotificationId = 1;
+  let generation = 0;
 
   const state = reactive<{
     lifecycle: AppLifecycleState;
@@ -64,6 +65,7 @@ export function createSessionStore(fetchImpl?: typeof fetch): SessionStore {
   });
 
   function clearMemoryAuth(): void {
+    generation += 1;
     bearerToken = null;
     state.authenticated = false;
   }
@@ -83,6 +85,7 @@ export function createSessionStore(fetchImpl?: typeof fetch): SessionStore {
   const api = createApiClient(
     {
       getBearerToken: () => bearerToken,
+      getSessionGeneration: () => generation,
       onUnauthenticated: handleUnauthenticated,
       onApiIncompatible: handleApiIncompatible,
     },
@@ -116,14 +119,16 @@ export function createSessionStore(fetchImpl?: typeof fetch): SessionStore {
     if (!state.authenticated || state.lifecycle === 'ApiIncompatible') {
       return;
     }
+    const current = generation;
     try {
-      state.capabilities = await api.request<CapabilitiesData>({
+      const capabilities = await api.request<CapabilitiesData>({
         method: 'GET',
         path: '/api/capabilities',
         timeoutMs: CLIENT_TIMEOUTS.sessionOrSystem,
       });
+      if (current === generation) state.capabilities = capabilities;
     } catch (err) {
-      if (err instanceof ApiFailure) {
+      if (current === generation && err instanceof ApiFailure) {
         state.lastError = err;
       }
     }
@@ -135,6 +140,7 @@ export function createSessionStore(fetchImpl?: typeof fetch): SessionStore {
       state.lifecycle = 'Unauthenticated';
       return;
     }
+    const current = ++generation;
     state.lifecycle = 'Bootstrapping';
     try {
       const sys = await api.request<SystemData>({
@@ -142,10 +148,12 @@ export function createSessionStore(fetchImpl?: typeof fetch): SessionStore {
         path: '/api/system',
         timeoutMs: CLIENT_TIMEOUTS.sessionOrSystem,
       });
+      if (current !== generation) return;
       state.authenticated = true;
       applySystemPhase(sys);
       await refreshCapabilities();
     } catch (err) {
+      if (current !== generation) return;
       if (err instanceof ApiFailure) {
         state.lastError = err;
         if (err.kind === 'unauthenticated') {
@@ -164,6 +172,11 @@ export function createSessionStore(fetchImpl?: typeof fetch): SessionStore {
 
   async function login(rawToken: string): Promise<void> {
     const trimmed = rawToken.trim();
+    clearMemoryAuth();
+    const current = generation;
+    state.capabilities = null;
+    state.systemSnapshot = null;
+    state.serverPhase = null;
     state.lifecycle = 'Authenticating';
     state.lastError = null;
     try {
@@ -174,11 +187,13 @@ export function createSessionStore(fetchImpl?: typeof fetch): SessionStore {
         suppressAuthHook: true,
         timeoutMs: CLIENT_TIMEOUTS.sessionOrSystem,
       });
+      if (current !== generation) return;
       bearerToken = trimmed;
       state.authenticated = true;
       applySystemPhase(sys);
       await refreshCapabilities();
     } catch (err) {
+      if (current !== generation) return;
       clearMemoryAuth();
       if (err instanceof ApiFailure) {
         state.lastError = err;

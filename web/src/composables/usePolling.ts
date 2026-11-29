@@ -71,15 +71,17 @@ export function usePolling<T>(options: PollingOptions<T>): PollingHandle<T> {
   }
 
   function scheduleNext(gen: number): void {
-    clearScheduled();
     if (!running || gen !== state.generation) {
       return;
     }
+    clearScheduled();
     const delay = nextCadenceMs();
-    timerId = setTimer(() => {
+    const scheduled = setTimer(() => {
+      if (gen !== state.generation || timerId !== scheduled) return;
       timerId = null;
       void tick(gen);
     }, delay);
+    timerId = scheduled;
   }
 
   async function tick(gen: number): Promise<void> {
@@ -130,8 +132,7 @@ export function usePolling<T>(options: PollingOptions<T>): PollingHandle<T> {
       state.phase = state.data !== null ? 'stale' : 'error';
 
       if (failure.kind === 'unauthenticated' || failure.kind === 'api_incompatible') {
-        running = false;
-        clearScheduled();
+        stop();
         return;
       }
 
