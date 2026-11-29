@@ -412,7 +412,13 @@ int main(int argc, char** argv) {
         shutil.copytree(REPO_ROOT / "plugins/storage/mcap", iso_mcap_src)
         shutil.copytree(REPO_ROOT / "plugins/acquisition/ros2", iso_ros2_src)
         for isolated_src in (iso_mcap_src, iso_ros2_src):
-            shutil.copy2(REPO_ROOT / "internal/strict_json.hpp", isolated_src)
+            for support_file in (
+                "internal/strict_json.hpp",
+                "cmake/RoDAQQuality.cmake",
+                "cmake/RoDAQWarnings.cmake",
+                ".clang-tidy",
+            ):
+                shutil.copy2(REPO_ROOT / support_file, isolated_src)
         mcap_include = REPO_ROOT / "third_party/mcap-cpp/cpp/mcap/include"
 
         run_checked(
@@ -421,9 +427,10 @@ int main(int argc, char** argv) {
                 "-lc",
                 f'source /opt/ros/{ROS_DISTRO}/setup.bash && '
                 f'cmake -S "{iso_mcap_src}" -B "{tmp / "iso_mcap_build"}" -DCMAKE_PREFIX_PATH="{relocated_prefix}" '
-                f'-DRODAQ_MCAP_CPP_INCLUDE_DIR="{mcap_include}" && '
+                f'-DRODAQ_MCAP_CPP_INCLUDE_DIR="{mcap_include}" -DRODAQ_WARNINGS_AS_ERRORS=ON && '
                 f'cmake --build "{tmp / "iso_mcap_build"}" -j4 && '
-                f'cmake -S "{iso_ros2_src}" -B "{tmp / "iso_ros2_build"}" -DCMAKE_PREFIX_PATH="{relocated_prefix}" && '
+                f'cmake -S "{iso_ros2_src}" -B "{tmp / "iso_ros2_build"}" -DCMAKE_PREFIX_PATH="{relocated_prefix}" '
+                '-DRODAQ_WARNINGS_AS_ERRORS=ON && '
                 f'cmake --build "{tmp / "iso_ros2_build"}" -j4',
             ]
         )

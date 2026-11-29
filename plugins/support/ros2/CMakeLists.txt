@@ -8,7 +8,7 @@ add_library(rodaq_ros2_support STATIC schema.cpp qos.cpp)
 add_library(rodaq::ros2_support ALIAS rodaq_ros2_support)
 set_target_properties(rodaq_ros2_support PROPERTIES EXPORT_NAME ros2_support)
 target_compile_features(rodaq_ros2_support PUBLIC cxx_std_17)
-target_compile_options(rodaq_ros2_support PRIVATE -Wall -Wextra -Wpedantic)
+rodaq_enable_project_warnings(rodaq_ros2_support)
 target_link_libraries(rodaq_ros2_support PUBLIC rodaq::plugin ament_index_cpp::ament_index_cpp)
 target_include_directories(rodaq_ros2_support PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>

@@ -7,6 +7,17 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 
+if(PROJECT_IS_TOP_LEVEL)
+    # Official source bundles carry the same private build policy as the main tree.
+    set(_rodaq_quality_dir "${CMAKE_CURRENT_SOURCE_DIR}")
+    if(NOT EXISTS "${_rodaq_quality_dir}/RoDAQQuality.cmake")
+        set(_rodaq_quality_dir "${CMAKE_CURRENT_SOURCE_DIR}/../../../cmake")
+    endif()
+    option(RODAQ_WARNINGS_AS_ERRORS "Treat project compiler warnings as errors" OFF)
+    include("${_rodaq_quality_dir}/RoDAQQuality.cmake")
+    include("${_rodaq_quality_dir}/RoDAQWarnings.cmake")
+endif()
+
 if(NOT TARGET rodaq::plugin)
     find_package(RoDAQ REQUIRED CONFIG)
 endif()
@@ -31,7 +42,7 @@ endif()
 add_library(rodaq_mcap_format STATIC mcap_impl.cpp checked_sink.cpp qos.cpp config.cpp storage.cpp)
 set_source_files_properties(mcap_impl.cpp PROPERTIES CXX_CLANG_TIDY "")
 target_compile_definitions(rodaq_mcap_format PUBLIC MCAP_COMPRESSION_NO_LZ4 MCAP_COMPRESSION_NO_ZSTD)
-target_compile_options(rodaq_mcap_format PRIVATE -Wall -Wextra -Wpedantic)
+rodaq_enable_project_warnings(rodaq_mcap_format)
 target_link_libraries(rodaq_mcap_format PUBLIC rodaq::plugin
     PRIVATE nlohmann_json::nlohmann_json)
 target_include_directories(rodaq_mcap_format PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
@@ -47,7 +58,7 @@ target_include_directories(rodaq_mcap_format PRIVATE "${RODAQ_STRICT_JSON_INCLUD
 target_include_directories(rodaq_mcap_format SYSTEM PUBLIC ${RODAQ_MCAP_CPP_INCLUDE_DIR})
 
 add_library(rodaq_mcap_storage SHARED plugin.cpp)
-target_compile_options(rodaq_mcap_storage PRIVATE -Wall -Wextra -Wpedantic)
+rodaq_enable_project_warnings(rodaq_mcap_storage)
 target_link_libraries(rodaq_mcap_storage PRIVATE rodaq_mcap_format)
 rodaq_register_plugin(rodaq_mcap_storage
     PLUGIN_ID "com.rodaq.storage.mcap" PLUGIN_NAME "RoDAQ MCAP Storage" PLUGIN_VERSION "1.0.0")

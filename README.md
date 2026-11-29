@@ -1,13 +1,32 @@
 # RoDAQ
 
-RoDAQ（Robot Data Acquisition）面向工业机器人数据采集、录制与管理。
+RoDAQ（Robot Data Acquisition）是面向工业机器人的采集、录制和管理系统。Core 提供本地 Task、System 和 Artifact 服务，官方插件提供 ROS 2 采集和 MCAP 存储。启用 Server 后，`rodaq` daemon 可通过 loopback HTTP API 和同源 Web 控制台操作这些服务。
 
-当前正在重新收敛设计，**Notion 为设计文档的唯一当前基线**；仓库中的旧设计草稿、插件实现及对应测试已从 `next` 分支移除，后续以审核通过的新设计为依据分阶段重新实现。
+[Notion RoDAQ](https://app.notion.com/p/417da2b2a80f81c68d97cffe766805b3) 是权威设计入口。[00 · 开发实施计划与项目状态](https://app.notion.com/p/418da2b2a80f8141a08ae0cc08a73962) 记录已验证的工程基线和生产资格门禁。
 
-- [当前 Notion 设计文档](https://verbose-vulture-f51.notion.site/RoDAQ-417da2b2a80f81c68d97cffe766805b3)
-- [服务端模块](server/README.md) · [Web 前端模块](web/README.md)
-- [C++17 代码规范](docs/coding_guidelines/cpp_coding_guidelines.md)
-- [仓库协作约定](AGENTS.md)
+## 构建与测试
+
+开发基线使用 CMake 3.22+、GCC 11、C11 和 C++17。先准备本机构建依赖和仓库固定的子模块，再使用 `dev` preset：
+
+```bash
+git submodule update --init --recursive
+cmake --preset dev
+cmake --build --preset dev
+ctest --preset dev
+```
+
+- Core 测试需要可由 CMake 找到的 nlohmann_json 和 GoogleTest。将预安装依赖路径传给 `CMAKE_PREFIX_PATH`。
+- `RODAQ_BUILD_MCAP_STORAGE=ON` 启用 MCAP 插件，Generic Profile 无需 ROS 2。
+- `RODAQ_BUILD_ROS2_ACQUISITION=ON` 启用 ROS 2 插件和可选 SDK 组件。配置与运行前加载部署使用的 ROS 2 环境。
+- `RODAQ_BUILD_SERVER=ON` 启用需要 Drogon 1.9.14 的 daemon。Web 使用 Node 26，构建产物可通过 `RODAQ_WEB_DIST_DIR` 加入安装。
+- `RODAQ_BUILD_BEHAVIORAL_FAKES=ON` 启用集成测试需要的替身插件。
+
+可用 `ctest --test-dir build/dev -N` 查看已配置的测试，再用 `-R` 运行受修改影响的用例。ASan/UBSan 和 TSan 使用独立的 `asan-ubsan`、`tsan` presets。
+
+## SDK 与插件
+
+- [安装和使用 SDK、开发插件](plugins/README.md)
+- [Server 构建与运行](server/README.md)
+- [Web 开发与测试](web/README.md)
+- [C++17 编码规范入口](docs/coding_guidelines/cpp_coding_guidelines.md) · [仓库协作约定](AGENTS.md)
 - [Apache License 2.0](LICENSE)
-
-当前保留最小 C++17 工程基础（Result、Status、Logging、构建和基础测试），**不代表插件等业务模块已实现**。
