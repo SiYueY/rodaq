@@ -160,6 +160,9 @@ TEST(BoundedJsonCodecTest, EnforcesSizeDepthUint64AndRfc3339) {
     const auto parsed_ts = parse_rfc3339_utc("2026-11-27T12:34:56.123456789Z");
     ASSERT_TRUE(parsed_ts.has_value());
     EXPECT_EQ(format_rfc3339_utc(*parsed_ts), "2026-11-27T12:34:56.123456789Z");
+    EXPECT_EQ(format_rfc3339_utc(rodaq::WallTime::max()), "2262-04-11T23:47:16.854775807Z");
+    EXPECT_EQ(format_rfc3339_utc(rodaq::WallTime::min()), "1677-09-21T00:12:43.145224192Z");
+    EXPECT_EQ(format_rfc3339_utc(rodaq::WallTime{}), "1970-01-01T00:00:00Z");
     EXPECT_FALSE(parse_rfc3339_utc("2026-11-27 12:34:56Z").has_value());
 }
 

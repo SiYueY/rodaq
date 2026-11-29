@@ -89,7 +89,8 @@ std::string format_rfc3339_utc(WallTime tp) {
     std::tm utc{};
     gmtime_r(&t, &utc);
 
-    char base[32];
+    // Cover the full int formatting range; WallTime itself is nanosecond-bounded.
+    char base[80];
     std::snprintf(
         base, sizeof(base), "%04d-%02d-%02dT%02d:%02d:%02d", utc.tm_year + 1900, utc.tm_mon + 1,
         utc.tm_mday, utc.tm_hour, utc.tm_min, utc.tm_sec);

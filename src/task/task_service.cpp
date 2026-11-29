@@ -269,17 +269,19 @@ Result<TaskId> TaskService::create_task(const TaskConfig& config, const RequestI
                 entry->desired_state = DesiredState::Stopped;
                 entry->control_generation = 1;
                 owner->publish_locked(*entry);
+                bool published = false;
                 {
                     std::lock_guard<std::mutex> lock(owner->catalog_mutex);
-                    if (owner->entries.size() >= owner->options->max_tasks) {
-                        lock.~lock_guard();
-                        std::lock_guard<std::mutex> slock(owner->store_mutex);
-                        (void)owner->store->remove_task(entry->id);
-                        reply->complete(
-                            Status(StatusCode::ResourceExhausted, "Task limit reached"));
-                        return;
+                    if (owner->entries.size() < owner->options->max_tasks) {
+                        owner->entries.push_back(entry);
+                        published = true;
                     }
-                    owner->entries.push_back(entry);
+                }
+                if (!published) {
+                    std::lock_guard<std::mutex> slock(owner->store_mutex);
+                    (void)owner->store->remove_task(entry->id);
+                    reply->complete(Status(StatusCode::ResourceExhausted, "Task limit reached"));
+                    return;
                 }
                 {
                     std::lock_guard<std::mutex> lock(owner->create_mutex);

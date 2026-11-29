@@ -2,6 +2,7 @@
 
 #ifdef RODAQ_MCAP_PACKAGE
 #include <rodaq/daq/runtime.hpp>
+#include <rclcpp/version.h>
 
 #include <map>
 #include <set>
@@ -9,6 +10,37 @@
 #include "persistence/atomic_file.hpp"
 
 namespace rodaq::test::ros2_backend {
+
+namespace {
+
+std::uint64_t wall_nanoseconds() {
+    return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                          std::chrono::system_clock::now().time_since_epoch())
+                                          .count());
+}
+
+void expect_mcap_timestamps(
+    const mcap::Message& message, std::uint64_t first, std::uint64_t last, bool& saw_source_time) {
+    EXPECT_GT(message.logTime, 0ULL);
+    EXPECT_GE(message.publishTime, first);
+    EXPECT_LE(message.publishTime, last);
+#if RCLCPP_VERSION_MAJOR < 28
+    EXPECT_EQ(message.publishTime, message.logTime);
+#endif
+    saw_source_time |= message.publishTime != message.logTime;
+}
+
+void expect_source_timestamp_if_qualified(bool saw_source_time) {
+#if RCLCPP_VERSION_MAJOR >= 28
+    if (std::string_view(rmw_get_implementation_identifier()) == "rmw_fastrtps_cpp") {
+        EXPECT_TRUE(saw_source_time);
+    }
+#else
+    EXPECT_FALSE(saw_source_time);
+#endif
+}
+
+}  // namespace
 
 TEST_F(Ros2Runtime, SeparatelyInstalledCustomMessageRecordsWithoutCompiledMessageHeaders) {
     open_core();
@@ -233,6 +265,7 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead)
     auto publisher = node->create_generic_publisher(
         "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(100).reliable());
     ASSERT_TRUE(connected(publisher));
+    const auto first_publish = wall_nanoseconds();
     for (unsigned i = 0; i < 30; ++i) {
         publish(publisher);
         std::this_thread::sleep_for(10ms);
@@ -290,6 +323,8 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead)
     ASSERT_TRUE(reader.open(exported.string()).ok());
     std::uint64_t messages = 0;
     std::uint32_t expected_seq = 1;
+    const auto last_publish = wall_nanoseconds();
+    bool saw_source_time = false;
     for (const auto& message : reader.readMessages()) {
         EXPECT_EQ(message.channel->topic, "/rodaq_test_0");
         EXPECT_EQ(message.channel->messageEncoding, "cdr");
@@ -298,10 +333,11 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead)
         ASSERT_EQ(message.message.dataSize, expected.size());
         EXPECT_EQ(std::memcmp(message.message.data, expected.data(), expected.size()), 0);
         EXPECT_EQ(message.message.sequence, expected_seq++);
-        EXPECT_EQ(message.message.publishTime, message.message.logTime);
+        expect_mcap_timestamps(message.message, first_publish, last_publish, saw_source_time);
         ++messages;
     }
     EXPECT_EQ(messages, coverage.written);
+    expect_source_timestamp_if_qualified(saw_source_time);
 }
 
 class Ros2SegmentRuntime : public Ros2Runtime, public testing::WithParamInterface<bool> {};
@@ -379,6 +415,7 @@ TEST_P(Ros2SegmentRuntime, LateStreamPauseResumeAndRotationPreserveAcceptedRecor
             std::this_thread::sleep_for(10ms);
         }
     };
+    const auto first_publish = wall_nanoseconds();
     pump(1, 28, true);
     auto paused = core->tasks().pause(id, {"pause"}, {true, 2});
     ASSERT_TRUE(paused.ok());
@@ -408,6 +445,8 @@ TEST_P(Ros2SegmentRuntime, LateStreamPauseResumeAndRotationPreserveAcceptedRecor
     ASSERT_GT(page.value().items.size(), before.value().items.size());
     std::set<std::string> received;
     bool resumed_data = false;
+    bool saw_source_time = false;
+    const auto last_publish = wall_nanoseconds();
     for (const auto& item : page.value().items) {
         auto data = core->data().get_data(item.data_id);
         ASSERT_TRUE(data.ok());
@@ -449,13 +488,14 @@ TEST_P(Ros2SegmentRuntime, LateStreamPauseResumeAndRotationPreserveAcceptedRecor
             EXPECT_TRUE(received.insert(text).second) << text;
             resumed_data = resumed_data || text.rfind("2/", 0) == 0;
             EXPECT_EQ(message.message.sequence, ++channel_seq[message.message.channelId]);
-            EXPECT_EQ(message.message.publishTime, message.message.logTime);
+            expect_mcap_timestamps(message.message, first_publish, last_publish, saw_source_time);
             ++decoded_count;
         }
         EXPECT_EQ(decoded_count, accepted);
     }
     EXPECT_TRUE(resumed_data);
     EXPECT_FALSE(received.empty());
+    expect_source_timestamp_if_qualified(saw_source_time);
 }
 
 INSTANTIATE_TEST_SUITE_P(DurationAndPhysical, Ros2SegmentRuntime, testing::Bool());
