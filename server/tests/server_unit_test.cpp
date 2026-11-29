@@ -478,9 +478,9 @@ TEST(StaticAssetServiceTest, EnforcesManifestMajorCachePolicyAndNeverFallbacksAp
     write_file_mode(dir.path / "assets/app.abc123.js", "console.log('ok');", 0644);
     write_file_mode(
         dir.path / "web_manifest.json",
-        R"({"web_build_id":"build-1","api_major":1,"api_minor_min":0})", 0644);
+        R"({"web_build_id":"build-1","api_major":2,"api_minor_min":0})", 0644);
 
-    const auto svc = StaticAssetService::create(dir.path, 1);
+    const auto svc = StaticAssetService::create(dir.path, kApiMajor);
     EXPECT_TRUE(svc.usable());
     EXPECT_FALSE(svc.deployment_error().has_value());
 
@@ -499,7 +499,10 @@ TEST(StaticAssetServiceTest, EnforcesManifestMajorCachePolicyAndNeverFallbacksAp
     EXPECT_FALSE(svc.resolve("/api/unknown").found);
     EXPECT_FALSE(svc.resolve("/../etc/passwd").found);
 
-    const auto bad = StaticAssetService::create(dir.path, 2);
+    write_file_mode(
+        dir.path / "web_manifest.json",
+        R"({"web_build_id":"old-build","api_major":1,"api_minor_min":0})", 0644);
+    const auto bad = StaticAssetService::create(dir.path, kApiMajor);
     EXPECT_FALSE(bad.usable());
     ASSERT_TRUE(bad.deployment_error().has_value());
     EXPECT_EQ(*bad.deployment_error(), "web_bundle_api_major_mismatch");

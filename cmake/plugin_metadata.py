@@ -84,7 +84,7 @@ const rodaq_plugin_entry_t* rodaq_plugin_get_entry(void) {
 
 def manifest(args):
     data = json.loads(args.metadata.read_text())
-    data["library"] = "lib/" + args.artifact.name
+    data["library"] = "lib/" + args.library.name
     args.output.write_text(json.dumps(data, indent=2) + "\n")
 
 
@@ -99,7 +99,7 @@ if __name__ == "__main__":
     config.add_argument("--output", type=pathlib.Path, required=True)
     make_manifest = commands.add_parser("manifest")
     make_manifest.add_argument("--metadata", type=pathlib.Path, required=True)
-    make_manifest.add_argument("--artifact", type=pathlib.Path, required=True)
+    make_manifest.add_argument("--library", type=pathlib.Path, required=True)
     make_manifest.add_argument("--output", type=pathlib.Path, required=True)
     arguments = parser.parse_args()
     if arguments.command == "configure":

@@ -54,8 +54,8 @@ def replay(args):
                 provider = root / provider_name
                 for minor in (0, 1):
                     for implementation in ("provider-0", "provider-1", "cpp_provider-0"):
-                        artifact = provider / f"counter/{implementation}-installed/lib/rodaq/plugins/com.example.counter/1.0.0/lib"
-                        binary = next(artifact.glob("*.so"))
+                        library_dir = provider / f"counter/{implementation}-installed/lib/rodaq/plugins/com.example.counter/1.0.0/lib"
+                        binary = next(library_dir.glob("*.so"))
                         run([consumer / f"counter/consumer-{minor}-build/consumer", binary], environment)
                 for family in ("acquisition", "storage"):
                     for old in (0, 1):

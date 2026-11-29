@@ -66,7 +66,7 @@ async function waitForServerReady(baseUrl: string, token: string): Promise<void>
       const res = await fetch(`${baseUrl}/api/system`, {
         headers: {
           Authorization: `Bearer ${token}`,
-          'RoDAQ-API-Version': '1.0',
+          'RoDAQ-API-Version': '2.0',
         },
       });
       if (res.ok) {

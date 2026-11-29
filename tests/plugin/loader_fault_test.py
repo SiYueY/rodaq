@@ -15,9 +15,8 @@ def main(args):
         root = pathlib.Path(temporary)
         package = root / "package"
         package.mkdir()
-        artifact = package / "fault.so"
-        shutil.copyfile(args.provider, artifact)
-        manifest.pop("artifact", None)
+        library_path = package / "fault.so"
+        shutil.copyfile(args.provider, library_path)
         manifest["library"] = "fault.so"
         (package / "manifest.json").write_text(json.dumps(manifest))
         for mode, status in (("major", 7), ("minor", 7), ("bad_revision", 7), ("short_entry", 1),

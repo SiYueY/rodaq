@@ -12,7 +12,7 @@ function rodaqWebManifestPlugin(): Plugin {
     generateBundle() {
       const manifest = {
         web_build_id: resolveBuildId(),
-        api_major: 1,
+        api_major: 2,
         api_minor_min: 0,
       };
       this.emitFile({

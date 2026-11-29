@@ -37,10 +37,10 @@ def main(args):
     packages = prefix / "lib/rodaq/plugins"
     for manifest in packages.rglob("manifest.json"):
         data = json.loads(manifest.read_text())
-        artifact = manifest.parent / data["library"]
-        if not artifact.is_file():
+        library_path = manifest.parent / data["library"]
+        if not library_path.is_file():
             raise ValueError("Counter package library missing")
-        run(["python3", args.source / "tools/check_plugin_symbols.py", artifact], log)
+        run(["python3", args.source / "tools/check_plugin_symbols.py", library_path], log)
     for path in packages.rglob("*"):
         path.chmod(0o555 if path.is_dir() else 0o444)
     packages.chmod(0o555)

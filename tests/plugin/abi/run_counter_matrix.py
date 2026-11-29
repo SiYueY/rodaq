@@ -52,11 +52,11 @@ def main(args):
                              "acquisition_provider": "com.example.acquisition.probe"}.get(kind, "com.example.counter")
                 manifest = installed / f"lib/rodaq/plugins/{plugin_id}/1.0.0/manifest.json"
                 data = json.loads(manifest.read_text())
-                artifact = manifest.parent / data["library"]
-                if not artifact.is_file():
+                library_path = manifest.parent / data["library"]
+                if not library_path.is_file():
                     raise ValueError("Manifest library file missing")
-                run(["python3", args.source / "tools/check_plugin_symbols.py", artifact], log)
-                programs[identity] = artifact
+                run(["python3", args.source / "tools/check_plugin_symbols.py", library_path], log)
+                programs[identity] = library_path
             else:
                 programs[identity] = build / "consumer"
 

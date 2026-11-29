@@ -147,7 +147,7 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
       if (url === '/api/system') {
         return new Response(
           JSON.stringify({
-            api_version: { major: 1, minor: 0 },
+            api_version: { major: 2, minor: 0 },
             request_id: 'r-sys',
             data: {
               server_phase: 'ready',
@@ -160,13 +160,13 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
               freshness: { state: 'fresh', age_ms: 0 },
             },
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } },
         );
       }
       if (url === '/api/capabilities') {
         return new Response(
           JSON.stringify({
-            api_version: { major: 1, minor: 0 },
+            api_version: { major: 2, minor: 0 },
             request_id: 'r-cap',
             data: {
               application_version: '0.1.0',
@@ -180,17 +180,17 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
               },
             },
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } },
         );
       }
       if (url === '/api/tasks/task-A') {
         return new Response(
           JSON.stringify({
-            api_version: { major: 1, minor: 0 },
+            api_version: { major: 2, minor: 0 },
             request_id: 'r-a',
             data: sampleTask({ task_id: 'task-A', name: 'Task A' }),
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } },
         );
       }
       if (url === '/api/tasks/task-B') {
@@ -202,7 +202,7 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
         const tid = url.includes('task-B') ? 'task-B' : 'task-A';
         return new Response(
           JSON.stringify({
-            api_version: { major: 1, minor: 0 },
+            api_version: { major: 2, minor: 0 },
             request_id: 'r-rt',
             data: {
               task_id: tid,
@@ -212,14 +212,14 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
               pipelines: [],
             },
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } },
         );
       }
       if (url === '/api/tasks/task-A/operations' && init?.method === 'POST') {
         operationPostCount += 1;
         return new Response(
           JSON.stringify({
-            api_version: { major: 1, minor: 0 },
+            api_version: { major: 2, minor: 0 },
             request_id: 'r-504',
             error: {
               code: 'observer_timeout',
@@ -230,7 +230,7 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
               details: [],
             },
           }),
-          { status: 504, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+          { status: 504, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } },
         );
       }
       return new Response('{}', { status: 404 });
@@ -268,11 +268,11 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
     resolveTaskB(
       new Response(
         JSON.stringify({
-          api_version: { major: 1, minor: 0 },
+          api_version: { major: 2, minor: 0 },
           request_id: 'r-b',
           data: sampleTask({ task_id: 'task-B', name: 'Task B' }),
         }),
-        { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+        { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } },
       ),
     );
     await flushPromises();
@@ -408,14 +408,14 @@ describe('Task mutation resource ownership', () => {
     let resolveMutation!: (response: Response) => void;
     const operationQueries: string[] = [];
     const reply = (data: unknown) => new Response(JSON.stringify({
-      api_version: { major: 1, minor: 0 }, request_id: 'route-test', data,
-    }), { headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } });
+      api_version: { major: 2, minor: 0 }, request_id: 'route-test', data,
+    }), { headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } });
     const mockFetch = vi.fn<typeof fetch>(async (input, init) => {
       const url = String(input);
       if (url === '/api/system') {
         return new Response(
           JSON.stringify({
-            api_version: { major: 1, minor: 0 },
+            api_version: { major: 2, minor: 0 },
             request_id: 'r-sys',
             data: {
               server_phase: 'ready',
@@ -428,13 +428,13 @@ describe('Task mutation resource ownership', () => {
               freshness: { state: 'fresh', age_ms: 0 },
             },
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } },
         );
       }
       if (url === '/api/capabilities') {
         return new Response(
           JSON.stringify({
-            api_version: { major: 1, minor: 0 },
+            api_version: { major: 2, minor: 0 },
             request_id: 'r-cap',
             data: {
               application_version: '0.1.0',
@@ -448,17 +448,17 @@ describe('Task mutation resource ownership', () => {
               },
             },
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } },
         );
       }
       if (url === '/api/tasks/task-A') {
         return new Response(
           JSON.stringify({
-            api_version: { major: 1, minor: 0 },
+            api_version: { major: 2, minor: 0 },
             request_id: 'r-a',
             data: sampleTask({ task_id: 'task-A', name: 'Task A' }),
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } },
         );
       }
       if (url === '/api/tasks/task-B') {
@@ -468,7 +468,7 @@ describe('Task mutation resource ownership', () => {
         const tid = url.includes('task-B') ? 'task-B' : 'task-A';
         return new Response(
           JSON.stringify({
-            api_version: { major: 1, minor: 0 },
+            api_version: { major: 2, minor: 0 },
             request_id: 'r-rt',
             data: {
               task_id: tid,
@@ -478,7 +478,7 @@ describe('Task mutation resource ownership', () => {
               pipelines: [],
             },
           }),
-          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '1.0' } },
+          { status: 200, headers: { 'Content-Type': 'application/json', 'RoDAQ-API-Version': '2.0' } },
         );
       }
       if (url === '/api/tasks/task-A/operations' && init?.method === 'POST') {
@@ -508,7 +508,7 @@ describe('Task mutation resource ownership', () => {
     }
     if (outcome === 'unmount') wrapper.unmount();
     resolveMutation(outcome === 'failed'
-      ? new Response('{}', { status: 504, headers: { 'RoDAQ-API-Version': '1.0' } })
+      ? new Response('{}', { status: 504, headers: { 'RoDAQ-API-Version': '2.0' } })
       : reply({ operation_id: 'op-A' }));
     await flushPromises();
     expect(operationQueries).toEqual([]);

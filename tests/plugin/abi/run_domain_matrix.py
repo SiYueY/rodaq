@@ -40,11 +40,11 @@ def main(args):
                     run(["cmake", "--install", build, "--prefix", installed], log)
                     manifest = installed / f"lib/rodaq/plugins/com.example.{domain}.compat/1.0.0/manifest.json"
                     data = json.loads(manifest.read_text())
-                    artifact = manifest.parent / data["library"]
-                    if not artifact.is_file():
+                    library_path = manifest.parent / data["library"]
+                    if not library_path.is_file():
                         raise ValueError("Installed domain library missing")
-                    run(["python3", args.source / "tools/check_plugin_symbols.py", artifact], log)
-                    programs[identity] = artifact
+                    run(["python3", args.source / "tools/check_plugin_symbols.py", library_path], log)
+                    programs[identity] = library_path
                 else:
                     programs[identity] = build / "domain_consumer"
         for consumer in (0, 1):

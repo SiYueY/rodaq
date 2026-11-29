@@ -82,7 +82,7 @@ def http_json(
 ) -> tuple[int, dict, float]:
     headers = {
         "Authorization": f"Bearer {BEARER_TOKEN}",
-        "RoDAQ-API-Version": "1.0",
+        "RoDAQ-API-Version": "2.0",
     }
     data = None
     if body is not None:
@@ -106,7 +106,7 @@ def http_json(
 def http_bytes(base_url: str, path: str, byte_range: str | None = None) -> tuple[int, bytes, dict]:
     headers = {
         "Authorization": f"Bearer {BEARER_TOKEN}",
-        "RoDAQ-API-Version": "1.0",
+        "RoDAQ-API-Version": "2.0",
     }
     if byte_range:
         headers["Range"] = byte_range
@@ -137,6 +137,7 @@ def stage_release_package() -> tuple[Path, Path, str]:
 
     required_files = [
         "bin/rodaq",
+        "include/rodaq/data/data_service.hpp",
         "lib/librodaq_plugin.so",
         "lib/librodaq_daq.so",
         "lib/librodaq_ros2_support.a",
@@ -154,6 +155,9 @@ def stage_release_package() -> tuple[Path, Path, str]:
     for rel in required_files:
         if not (stage_dir / rel).exists():
             raise RuntimeError(f"Missing required release file: {rel}")
+
+    if (stage_dir / "include/rodaq/artifact").exists():
+        raise RuntimeError("Obsolete SDK module directory in release package")
 
     targets_cmake = (stage_dir / "lib/cmake/RoDAQ/RoDAQTargets.cmake").read_text(encoding="utf-8")
     exported = [
@@ -807,7 +811,7 @@ finally:
             f"GET {mcap_file['download_url']} HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{port}\r\n"
             f"Authorization: Bearer {BEARER_TOKEN}\r\n"
-            f"RoDAQ-API-Version: 1.0\r\n"
+            f"RoDAQ-API-Version: 2.0\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
         raw_sock.sendall(raw_req)

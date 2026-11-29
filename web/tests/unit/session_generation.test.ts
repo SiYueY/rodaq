@@ -35,7 +35,7 @@ it.each([401, 200])('ignores old-session global errors (HTTP %i)', async (status
   await session.login('new');
   resolve(new Response('{}', {
     status,
-    headers: status === 200 ? { 'RoDAQ-API-Version': '2.0' } : {},
+    headers: status === 200 ? { 'RoDAQ-API-Version': '1.0' } : {},
   }));
   await oldRequest;
   expect(session.lifecycle).toBe('AuthenticatedReady');

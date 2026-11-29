@@ -33,4 +33,4 @@ ctest --preset dev
 
 ### Pre-release data layout
 
-RoDAQ uses the Data domain across the SDK, HTTP API and Web console. The data volume layout is version 2.0 (`.rodaq/data/`); Manifest schema 2.0 and MCAP content are unchanged. Older volume layout 1.0 is rejected without migrating or deleting existing recording files. Use a fresh state/volume for this pre-release revision and retain old volumes with their original executable. Rebuild SDK consumers against the current headers and libraries.
+RoDAQ uses the Data domain across the SDK, HTTP API and Web console. The data volume layout is version 2.0 (`.rodaq/data/`); Manifest schema 2.0 and MCAP content are unchanged. Older volume layout 1.0 is rejected without migrating or deleting existing recording files. Use a fresh state/volume for this pre-release revision and retain old volumes with their original executable. HTTP API 2.0 rejects earlier API 1.x clients and Web bundles; deploy matching components. Rebuild SDK consumers against the current headers and libraries.

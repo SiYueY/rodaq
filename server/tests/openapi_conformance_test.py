@@ -106,6 +106,7 @@ def main() -> int:
     assert isinstance(doc, dict), "openapi.yaml root must be a mapping"
     assert doc.get("openapi") == "3.1.0", f"expected OpenAPI 3.1.0, got {doc.get('openapi')}"
 
+    assert doc["info"]["version"] == "2.0.0"
     paths = doc.get("paths", {})
     assert "/api/session" not in paths, "/api/session must not exist in V1 simplified contract"
     for p in paths:

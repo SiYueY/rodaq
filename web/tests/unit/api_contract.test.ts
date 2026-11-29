@@ -15,10 +15,12 @@ describe('OpenAPI 3.1 contract parity & Bearer API version compatibility', () =>
     const raw = fs.readFileSync(OPENAPI_PATH, 'utf8');
     const doc = parseYaml(raw) as {
       openapi: string;
+      info: { version: string };
       paths: Record<string, unknown>;
       components: { schemas: Record<string, { enum?: string[] }> };
     };
     expect(doc.openapi).toBe('3.1.0');
+    expect(doc.info.version).toBe('2.0.0');
 
     const paths = Object.keys(doc.paths);
     expect(paths.length).toBeGreaterThanOrEqual(11);
@@ -53,11 +55,11 @@ describe('OpenAPI 3.1 contract parity & Bearer API version compatibility', () =>
       mockFetch,
     );
 
-    // 1. Minor 1.2 with extra optional field succeeds cleanly.
+    // 1. Minor 2.2 with extra optional field succeeds cleanly.
     mockFetch.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          api_version: { major: 1, minor: 2 },
+          api_version: { major: 2, minor: 2 },
           request_id: 'req-1',
           data: {
             server_phase: 'ready',
@@ -75,7 +77,7 @@ describe('OpenAPI 3.1 contract parity & Bearer API version compatibility', () =>
           status: 200,
           headers: {
             'Content-Type': 'application/json',
-            'RoDAQ-API-Version': '1.2',
+            'RoDAQ-API-Version': '2.2',
             'RoDAQ-Request-ID': 'req-1',
           },
         },
@@ -91,15 +93,15 @@ describe('OpenAPI 3.1 contract parity & Bearer API version compatibility', () =>
     const firstCall = mockFetch.mock.calls[0];
     const firstHeaders = firstCall[1]?.headers as Record<string, string>;
     expect(firstHeaders['Authorization']).toBe('Bearer test-memory-bearer-token-0123456789abcdef');
-    expect(firstHeaders['RoDAQ-API-Version']).toBe('1.0');
+    expect(firstHeaders['RoDAQ-API-Version']).toBe('2.0');
     expect(firstHeaders['RoDAQ-CSRF-Token']).toBeUndefined();
     expect(firstCall[1]?.credentials).toBe('omit');
 
-    // 2. Major 2.0 triggers onApiIncompatible and fails closed.
+    // 2. Legacy major 1.0 triggers onApiIncompatible and fails closed.
     mockFetch.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          api_version: { major: 2, minor: 0 },
+          api_version: { major: 1, minor: 0 },
           request_id: 'req-2',
           data: { server_phase: 'ready' },
         }),
@@ -107,7 +109,7 @@ describe('OpenAPI 3.1 contract parity & Bearer API version compatibility', () =>
           status: 200,
           headers: {
             'Content-Type': 'application/json',
-            'RoDAQ-API-Version': '2.0',
+            'RoDAQ-API-Version': '1.0',
           },
         },
       ),
@@ -125,7 +127,7 @@ describe('OpenAPI 3.1 contract parity & Bearer API version compatibility', () =>
     mockFetch.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          api_version: { major: 1, minor: 0 },
+          api_version: { major: 2, minor: 0 },
           request_id: 'req-401',
           error: {
             code: 'unauthenticated',
@@ -140,7 +142,7 @@ describe('OpenAPI 3.1 contract parity & Bearer API version compatibility', () =>
           status: 401,
           headers: {
             'Content-Type': 'application/json',
-            'RoDAQ-API-Version': '1.0',
+            'RoDAQ-API-Version': '2.0',
           },
         },
       ),
@@ -158,7 +160,7 @@ describe('OpenAPI 3.1 contract parity & Bearer API version compatibility', () =>
     mockFetch.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          api_version: { major: 1, minor: 0 },
+          api_version: { major: 2, minor: 0 },
           request_id: 'req-mut',
           data: { task_id: 't1', operation_id: 'op1', state: 'accepted' },
         }),
@@ -166,7 +168,7 @@ describe('OpenAPI 3.1 contract parity & Bearer API version compatibility', () =>
           status: 202,
           headers: {
             'Content-Type': 'application/json',
-            'RoDAQ-API-Version': '1.0',
+            'RoDAQ-API-Version': '2.0',
           },
         },
       ),

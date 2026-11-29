@@ -66,14 +66,14 @@ function(rodaq_register_plugin target)
         "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/plugin.exports")
     add_custom_command(TARGET ${target} POST_BUILD
         COMMAND ${Python3_EXECUTABLE} "${tool}" manifest
-            --metadata "${generated}/metadata.json" --artifact $<TARGET_FILE:${target}>
+            --metadata "${generated}/metadata.json" --library $<TARGET_FILE:${target}>
             --output "${package}/manifest.json" VERBATIM)
     set(destination "lib/rodaq/plugins/${package_id}/${plugin_PLUGIN_VERSION}")
     install(TARGETS ${target} LIBRARY DESTINATION "${destination}/lib")
     install(CODE "
         execute_process(COMMAND \"${Python3_EXECUTABLE}\" \"${tool}\" manifest
             --metadata \"${generated}/metadata.json\"
-            --artifact \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${destination}/lib/$<TARGET_FILE_NAME:${target}>\"
+            --library \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${destination}/lib/$<TARGET_FILE_NAME:${target}>\"
             --output \"\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/${destination}/manifest.json\"
             RESULT_VARIABLE manifest_result)
         if(NOT manifest_result EQUAL 0)

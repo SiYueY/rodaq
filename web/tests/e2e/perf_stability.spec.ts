@@ -66,7 +66,7 @@ async function waitForServerReady(baseUrl: string, token: string): Promise<void>
   while (Date.now() < deadline) {
     try {
       const res = await fetch(`${baseUrl}/api/system`, {
-        headers: { Authorization: `Bearer ${token}`, 'RoDAQ-API-Version': '1.0' },
+        headers: { Authorization: `Bearer ${token}`, 'RoDAQ-API-Version': '2.0' },
       });
       if (res.ok) {
         const body = (await res.json()) as { data?: { server_phase?: string } };
@@ -197,7 +197,7 @@ test('1280x720 sustained 1 Hz multi-stream runtime polling keeps bounded DOM and
     method: 'POST',
     headers: {
       Authorization: `Bearer ${BEARER_TOKEN}`,
-      'RoDAQ-API-Version': '1.0',
+      'RoDAQ-API-Version': '2.0',
       'Content-Type': 'application/json',
       'Idempotency-Key': 'perf-create-1',
     },
@@ -237,7 +237,7 @@ test('1280x720 sustained 1 Hz multi-stream runtime polling keeps bounded DOM and
     method: 'POST',
     headers: {
       Authorization: `Bearer ${BEARER_TOKEN}`,
-      'RoDAQ-API-Version': '1.0',
+      'RoDAQ-API-Version': '2.0',
       'Content-Type': 'application/json',
       'Idempotency-Key': 'perf-start-1',
     },

@@ -3,6 +3,7 @@ import { onMounted, ref, watch } from 'vue';
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router';
 import { useSessionStore } from './composables/useSession';
 import StatusBadge from './components/StatusBadge.vue';
+import { CLIENT_API_VERSION_HEADER } from './api/client';
 
 const session = useSessionStore();
 const route = useRoute();
@@ -106,7 +107,7 @@ onMounted(() => {
       </nav>
       <div class="app-sidebar-footer">
         <div class="muted">Auth: <strong>Local Bearer (memory)</strong></div>
-        <div class="muted">API: v1.0</div>
+        <div class="muted">API: v{{ CLIENT_API_VERSION_HEADER }}</div>
         <button type="button" class="btn" @click="handleLogout">Sign Out</button>
       </div>
     </aside>

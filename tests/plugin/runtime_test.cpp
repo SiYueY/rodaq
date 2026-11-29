@@ -843,8 +843,8 @@ TEST_F(PluginRuntimeTest, CleanBackingReleaseAllowsRecreationWhileMainDsoRemains
         ASSERT_TRUE(loaded.ok());
         EXPECT_TRUE(manager.shutdown(soon()).ok());
     }
-    const auto artifact = root_ / "counter/lib/libcounter_cpp.so";
-    void* resident = dlopen(artifact.c_str(), RTLD_NOW | RTLD_NOLOAD);
+    const auto library_path = root_ / "counter/lib/libcounter_cpp.so";
+    void* resident = dlopen(library_path.c_str(), RTLD_NOW | RTLD_NOLOAD);
     ASSERT_NE(resident, nullptr);
     EXPECT_NE(dlsym(resident, "rodaq_plugin_abi_version"), nullptr);
     EXPECT_EQ(dlclose(resident), 0);

@@ -62,7 +62,7 @@ async function waitForServerReady(baseUrl: string, token: string, getLogs: () =>
   while (Date.now() < deadline) {
     try {
       const res = await fetch(`${baseUrl}/api/system`, {
-        headers: { Authorization: `Bearer ${token}`, 'RoDAQ-API-Version': '1.0' },
+        headers: { Authorization: `Bearer ${token}`, 'RoDAQ-API-Version': '2.0' },
       });
       if (res.ok) {
         const body = (await res.json()) as { data?: { server_phase?: string } };

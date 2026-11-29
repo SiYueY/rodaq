@@ -953,20 +953,20 @@ struct ServerApp::Impl {
             [this](
                 const drogon::HttpRequestPtr& req,
                 std::function<void(const drogon::HttpResponsePtr&)>&& cb,
-                const std::string& raw_art_id) {
+                const std::string& raw_data_id) {
                 auto g = guard_request(req, {});
                 if (!g.ok) {
                     cb(g.rejection);
                     return;
                 }
-                auto aid = parse_data_id(raw_art_id);
-                if (!aid.ok()) {
+                auto parsed_data_id = parse_data_id(raw_data_id);
+                if (!parsed_data_id.ok()) {
                     cb(make_error_http(
                         make_request_error(400, "invalid_data_id", "malformed data_id"),
                         g.request_id, config.http.max_json_response_bytes, g.api_version));
                     return;
                 }
-                auto info = services.data->get_data(aid.value());
+                auto info = services.data->get_data(parsed_data_id.value());
                 if (!info.ok()) {
                     cb(make_error_http(
                         map_core_status(info.status(), FailureDomain::Storage), g.request_id,
@@ -987,15 +987,15 @@ struct ServerApp::Impl {
             [this](
                 const drogon::HttpRequestPtr& req,
                 std::function<void(const drogon::HttpResponsePtr&)>&& cb,
-                const std::string& raw_art_id, const std::string& raw_file_id) {
+                const std::string& raw_data_id, const std::string& raw_file_id) {
                 auto g = guard_request(req, {});
                 if (!g.ok) {
                     cb(g.rejection);
                     return;
                 }
-                auto aid = parse_data_id(raw_art_id);
+                auto parsed_data_id = parse_data_id(raw_data_id);
                 auto fid = parse_data_file_id(raw_file_id);
-                if (!aid.ok() || !fid.ok()) {
+                if (!parsed_data_id.ok() || !fid.ok()) {
                     cb(make_error_http(
                         make_request_error(
                             400, "invalid_data_file_id", "malformed data_id or file_id"),
@@ -1003,7 +1003,7 @@ struct ServerApp::Impl {
                     return;
                 }
                 if (req->isHead()) {
-                    auto info = services.data->get_data(aid.value());
+                    auto info = services.data->get_data(parsed_data_id.value());
                     if (!info.ok()) {
                         cb(make_error_http(
                             map_core_status(info.status(), FailureDomain::Storage), g.request_id,
@@ -1052,7 +1052,8 @@ struct ServerApp::Impl {
                 // Acquire DataReadHandle on bounded download disk worker (off event loop).
                 // Capture shared ServerExecutionContext (never raw Impl*) so detached late return
                 // after shutdown timeout remains memory-safe.
-                const bool queued = downloads->submit_open([ctx = this->ctx, data_id = aid.value(),
+                const bool queued = downloads->submit_open([ctx = this->ctx,
+                                                            data_id = parsed_data_id.value(),
                                                             file_id = fid.value(), range_hdr,
                                                             if_range_hdr, conn_weak, shared_cb,
                                                             req_id = g.request_id,
