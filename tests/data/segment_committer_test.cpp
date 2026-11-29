@@ -426,6 +426,26 @@ TEST_F(SegmentCommitterTest, StartupScanCleansTmpAndDeletingSkipsCorruptAndRebui
     EXPECT_EQ(fresh_cap->snapshot().actual_bytes, 0U);
 }
 
+TEST_F(SegmentCommitterTest, RuntimeCorruptDataBlocksItsTaskResetAndRetire) {
+    auto cat = catalog();
+    ASSERT_TRUE(cat.ok());
+    auto input = handoff();
+    ASSERT_TRUE(input.ok());
+    ASSERT_TRUE(cat.value()->commit(std::move(input.value())).ok());
+    const auto task = manifest_.identity.task_id;
+    ASSERT_TRUE(cat.value()->reset_targets(task).ok());
+    ASSERT_FALSE(cat.value()->retire_eligible(task).value());
+
+    std::ofstream(final_dir() / "data.mcap", std::ios::app) << "changed";
+    const auto lease = cat.value()->acquire(rodaq::DataId{7}, rodaq::DataFileId{1});
+    ASSERT_FALSE(lease.ok());
+    EXPECT_EQ(cat.value()->snapshot().corrupt_data, 1U);
+    EXPECT_EQ(cat.value()->reset_targets(task).status().code(), StatusCode::DataLoss);
+    EXPECT_FALSE(cat.value()->retire_eligible(task).value());
+    EXPECT_TRUE(fs::exists(final_dir() / "manifest.json"));
+    EXPECT_EQ(fs::file_size(final_dir() / "data.mcap"), 10U);
+}
+
 TEST_F(SegmentCommitterTest, StartupScanExceedingMaxDataFailsClosed) {
     auto prepared = prepare();
     ASSERT_TRUE(prepared.ok());

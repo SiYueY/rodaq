@@ -8,7 +8,8 @@
 
 namespace rodaq::mcap_storage {
 
-CheckedSink::CheckedSink(Write write) : write_(std::move(write)) {
+CheckedSink::CheckedSink(std::uint64_t physical_limit, Write write)
+: physical_limit_(physical_limit), write_(std::move(write)) {
     if (!write_) {
         write_ = [](int fd, const void* bytes, std::size_t count) {
             return ::write(fd, bytes, count);
@@ -68,6 +69,12 @@ void CheckedSink::handleWrite(const std::byte* data, std::uint64_t count) {
     if (file_ < 0 || data == nullptr ||
         count > static_cast<std::uint64_t>(std::numeric_limits<ssize_t>::max())) {
         fail(StatusCode::InvalidArgument);
+        return;
+    }
+    // Reject the entire native write before any filesystem side effect.
+    // The limit covers headers, messages and close-time framing alike.
+    if (count > physical_limit_ - confirmed_) {
+        fail(StatusCode::ResourceExhausted);
         return;
     }
     ssize_t written;

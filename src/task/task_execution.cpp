@@ -99,7 +99,13 @@ void settle_pipeline_close(
         }
         auto snap = controller->snapshot();
         if (snap.ok()) {
-            if (snap.value().records.unknown != 0 || snap.value().records.unresolved_owners != 0) {
+            // Writer confirmation alone is not final Data publication.
+            // An unclosed Segment or outstanding handoff after Close cannot
+            // prove that its accepted records reached persistent Data.
+            if (snap.value().records.unknown != 0 || snap.value().records.unresolved_owners != 0 ||
+                (snap.value().records.accepted != 0 &&
+                 (!snap.value().quiescence.segment_resources_settled ||
+                  snap.value().quiescence.commit_inflight != 0))) {
                 impact = combine_impact(impact, DataImpact::PersistenceUnknown);
             } else if (snap.value().records.known_failed != 0) {
                 impact = combine_impact(impact, DataImpact::AcceptedKnownFailed);
@@ -1234,6 +1240,13 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
                         commit_sealed_segment(
                             exec_opts, pipe.controller, rotated.value(), fail, impact);
                         if (impact != DataImpact::None) {
+                            // Preserve failed rotated Data in this Instance's final
+                            // Pause/Stop settlement, not only its published Task summary.
+                            {
+                                std::lock_guard<std::mutex> lock(execution->mutex);
+                                execution->data_impact =
+                                    combine_impact(execution->data_impact, impact);
+                            }
                             std::lock_guard<std::mutex> lock(entry->control_mutex);
                             if (entry->execution == execution) {
                                 entry->last_data_impact =

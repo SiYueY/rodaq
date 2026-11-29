@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -140,6 +141,15 @@ protected:
     std::unique_ptr<rodaq::DaqRuntime> runtime_;
 };
 
+TEST_F(ResetRetireTest, RejectsReservationThatCannotCoverBackendAndManifest) {
+    auto opts = make_options(rodaq::DaqOpenMode::Initialize);
+    auto& profile = opts.profiles.front();
+    profile.segment_reservation_bytes =
+        profile.max_segment_physical_bytes + profile.max_manifest_bytes - 1;
+    auto opened = rodaq::DaqRuntime::open(std::move(opts));
+    EXPECT_EQ(opened.status().code(), StatusCode::InvalidArgument);
+}
+
 TEST_F(ResetRetireTest, ResetDeletesDataRetireFreesTaskSlotAndRestartRebuildsCatalog) {
     auto opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Initialize));
     ASSERT_TRUE(opened.ok()) << opened.status().message();
@@ -218,6 +228,107 @@ TEST_F(ResetRetireTest, ResetDeletesDataRetireFreesTaskSlotAndRestartRebuildsCat
     auto replacement =
         runtime_->tasks().create_task(make_task_config("second"), RequestIdentity{"create-2"});
     ASSERT_TRUE(replacement.ok()) << replacement.status().message();
+}
+
+TEST_F(ResetRetireTest, UnattributedCorruptDataBlocksResetAndRetireWithoutDeletion) {
+    auto opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Initialize));
+    ASSERT_TRUE(opened.ok());
+    runtime_ = std::move(opened.value());
+    auto created = runtime_->tasks().create_task(make_task_config(), {"create"});
+    ASSERT_TRUE(created.ok());
+    const auto id = created.value();
+    ASSERT_TRUE(runtime_->shutdown(std::chrono::steady_clock::now() + 5s).ok());
+    runtime_.reset();
+
+    const auto corrupt = root_ / "volume/.rodaq/data/42";
+    ASSERT_TRUE(fs::create_directory(corrupt));
+    std::ofstream(corrupt / "manifest.json") << "{corrupt";
+    std::ofstream(corrupt / "data.mcap") << "preserve";
+    opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Existing));
+    ASSERT_TRUE(opened.ok()) << opened.status().message();
+    runtime_ = std::move(opened.value());
+
+    const auto gen = runtime_->tasks().get_task(id).value().control_generation;
+    auto reset = runtime_->tasks().reset(id, {"reset"}, {true, gen});
+    ASSERT_TRUE(reset.ok());
+    EXPECT_EQ(wait_operation(id, reset.value()), OperationState::Failed);
+    EXPECT_EQ(
+        runtime_->tasks().get_operation(id, reset.value()).value().status_code,
+        StatusCode::DataLoss);
+
+    const auto next = runtime_->tasks().get_task(id).value().control_generation;
+    auto retire = runtime_->tasks().retire(id, {"retire"}, {true, next});
+    if (retire.ok()) {
+        EXPECT_EQ(wait_operation(id, retire.value()), OperationState::Failed);
+    } else {
+        EXPECT_EQ(retire.status().code(), StatusCode::Conflict);
+    }
+    EXPECT_TRUE(runtime_->tasks().get_task(id).ok());
+    EXPECT_TRUE(fs::exists(corrupt / "manifest.json"));
+    EXPECT_EQ(fs::file_size(corrupt / "data.mcap"), 8U);
+}
+
+TEST_F(ResetRetireTest, RotationCommitFailureRemainsVisibleInFinalStop) {
+    auto opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Initialize));
+    ASSERT_TRUE(opened.ok());
+    runtime_ = std::move(opened.value());
+    auto cfg = make_task_config();
+    cfg.segment_policy.max_duration = 300ms;
+    auto task = runtime_->tasks().create_task(cfg, {"create"});
+    ASSERT_TRUE(task.ok());
+    const auto id = task.value();
+    auto start = runtime_->tasks().start(id, {"start"}, {true, 1});
+    ASSERT_TRUE(start.ok());
+    ASSERT_EQ(wait_operation(id, start.value()), OperationState::Succeeded);
+
+    // Find the actual staging Segment before calling observe() to schedule
+    // rotation. An unexpected file is a real file-set verification failure.
+    const auto data_root = root_ / "volume/.rodaq/data";
+    fs::path staging;
+    const auto ready = std::chrono::steady_clock::now() + 2s;
+    while (staging.empty() && std::chrono::steady_clock::now() < ready) {
+        for (const auto& item : fs::directory_iterator(data_root)) {
+            if (item.path().extension() == ".tmp" && fs::exists(item.path() / "records.fake")) {
+                staging = item.path();
+                break;
+            }
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_FALSE(staging.empty());
+    const auto rejected = staging.stem().string();
+    std::ofstream(staging / "unexpected") << "invalid file set";
+
+    const auto deadline = std::chrono::steady_clock::now() + 3s;
+    bool failed_commit_observed = false;
+    while (std::chrono::steady_clock::now() < deadline) {
+        (void)runtime_->observe();
+        const auto snapshot = runtime_->tasks().get_task(id).value();
+        if (snapshot.data_impact == rodaq::DataImpact::PersistenceUnknown && !fs::exists(staging)) {
+            failed_commit_observed = true;
+            break;
+        }
+        std::this_thread::sleep_for(5ms);
+    }
+    ASSERT_TRUE(failed_commit_observed);
+    EXPECT_FALSE(fs::exists(data_root / rejected));
+
+    auto stop = runtime_->tasks().stop(
+        id, {"stop"}, {true, runtime_->tasks().get_task(id).value().control_generation});
+    ASSERT_TRUE(stop.ok());
+    EXPECT_EQ(wait_operation(id, stop.value()), OperationState::Failed);
+    auto terminal = runtime_->tasks().get_operation(id, stop.value());
+    ASSERT_TRUE(terminal.ok());
+    EXPECT_EQ(terminal.value().data_impact, rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_NE(terminal.value().status_code, StatusCode::Ok);
+    EXPECT_EQ(
+        runtime_->tasks().get_task(id).value().data_impact, rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_EQ(
+        runtime_->tasks().get_runtime_snapshot(id).value().data_impact,
+        rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_FALSE(fs::exists(data_root / rejected));
+    ASSERT_TRUE(runtime_->shutdown(std::chrono::steady_clock::now() + 5s).ok());
+    runtime_.reset();
 }
 
 TEST_F(ResetRetireTest, FixedRequiredOptionalPrepareBarrierAllowsOptionalFailure) {

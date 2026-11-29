@@ -17,7 +17,7 @@ class CheckedSink final : public mcap::IWritable {
 public:
     using Write = std::function<ssize_t(int, const void*, std::size_t)>;
 
-    explicit CheckedSink(Write write = {});
+    explicit CheckedSink(std::uint64_t physical_limit, Write write = {});
     CheckedSink(const CheckedSink&) = delete;
     CheckedSink& operator=(const CheckedSink&) = delete;
     ~CheckedSink() noexcept override;
@@ -33,6 +33,7 @@ private:
     void handleWrite(const std::byte* data, std::uint64_t size) override;
     void fail(StatusCode error) noexcept;
 
+    const std::uint64_t physical_limit_;
     Write write_;
     int file_{-1};
     bool created_{false};

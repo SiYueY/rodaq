@@ -236,7 +236,7 @@ Result<void> StorageBackend::open_segment(
             writer_->terminate();
             writer_.reset();
         }
-        mcap_ = std::make_unique<CheckedSink>(mcap_write_);
+        mcap_ = std::make_unique<CheckedSink>(limits_.max_segment_physical_bytes, mcap_write_);
         writer_ = std::make_unique<mcap::McapWriter>();
         mcap_name_ = std::to_string(segment.segment_id) + ".mcap";
         const auto directory_name = text(segment.staging_directory);

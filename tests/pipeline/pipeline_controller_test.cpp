@@ -141,7 +141,7 @@ protected:
         opts.limits.callback_concurrency = 2;
         opts.envelope = {
             {sizeof(rodaq::storage::PrepareConfig)}, 16, 128, 8, 8, 1000, 16384, 1000000, 2, 64};
-        opts.segment_reservation_bytes = 65536;
+        opts.segment_reservation_bytes = 1000000 + 65536;
         opts.manifest_limits.max_bytes = 65536;
         opts.max_prepared_descriptors = 16;
         opts.plugins = manager_;
@@ -150,6 +150,62 @@ protected:
         opts.capacity = capacity_;
         opts.receive_clock = &test_clock;
         return opts;
+    }
+
+    rodaq::Result<std::unique_ptr<rodaq::TaskService>> open_test_task_service(
+        const std::shared_ptr<rodaq::ExecutionLane>& control,
+        std::shared_ptr<pipeline::PipelineController>& controller) {
+        rodaq::task::ServiceOptions options;
+        options.root = root_ / "state";
+        fs::create_directory(options.root);
+        options.plugin_manager = manager_;
+        options.create_lane = lane_;
+        options.control_lane = control;
+        options.resource_profiles = {{"default", 1000000}};
+        options.output_roots = {"default"};
+        options.allowed_plugins = {
+            {"rodaq.fake.acquisition", "1.0.0", rodaq::task::AdmissionRole::Acquisition},
+            {"rodaq.fake.storage", "1.0.0", rodaq::task::AdmissionRole::Storage}};
+        auto execution = std::make_shared<rodaq::task::RunExecutionOptions>();
+        execution->preparation_lane = control;
+        execution->cleanup_lane = control;
+        execution->sample = test_clock;
+        execution->native_timeout = 2s;
+        execution->resolve = [this, &controller](
+                                 auto id, auto version, auto generation,
+                                 const auto& config) -> rodaq::Result<rodaq::task::RunInputs> {
+            auto opts = make_options(7, config.pipelines.front().pipeline_id);
+            opts.definition = config.pipelines.front();
+            opts.streams = {
+                {opts.definition.streams[0].stream_id, "first", 16},
+                {opts.definition.streams[1].stream_id, "second", 16}};
+            opts.identity.task_id = id;
+            opts.identity.control_generation = generation;
+            opts.manifest.task_id = id;
+            opts.manifest.config_version = version;
+            opts.manifest.control_generation = generation;
+            auto created = pipeline::PipelineController::create(std::move(opts));
+            if (!created.ok()) {
+                return created.status();
+            }
+            controller = created.value();
+            rodaq::task::RunInputs inputs;
+            inputs.pipelines.push_back({controller, true, {}, false});
+            return inputs;
+        };
+        execution->commit_with_ack = [this](auto& sealed, auto ack) -> rodaq::Result<void> {
+            auto committed = catalog_->commit(std::move(*sealed));
+            sealed.reset();
+            if (!committed.ok()) {
+                return committed.status();
+            }
+            ack();
+            return {};
+        };
+        execution->abort_sealed = [this](auto& sealed) { return catalog_->abort(sealed); };
+        execution->allocate_segment_id = []() -> rodaq::Result<std::uint64_t> { return 8; };
+        options.execution = execution;
+        return rodaq::daq::Composition::open_task_service(std::move(options));
     }
 
     fs::path root_;
@@ -220,6 +276,78 @@ TEST_F(PipelineControllerTest, FullPrepareOpenRotateDrainCommitAndCleanupLifecyc
     EXPECT_TRUE(catalog_->get(rodaq::DataId{8}).ok());
 }
 
+TEST_F(PipelineControllerTest, TaskStopReportsImpactWhenWrittenSegmentCannotSeal) {
+    auto control = rodaq::ExecutionLane::create(2, 8).value();
+    struct LaneGuard {
+        std::shared_ptr<rodaq::ExecutionLane> lane;
+        ~LaneGuard() { (void)lane->shutdown(std::chrono::steady_clock::now() + 2s); }
+    } control_guard{control};
+    std::shared_ptr<pipeline::PipelineController> controller;
+    auto opened = open_test_task_service(control, controller);
+    ASSERT_TRUE(opened.ok()) << opened.status().message();
+    auto service = std::move(opened.value());
+
+    rodaq::TaskConfig config;
+    config.name = "failed-seal";
+    config.segment_policy.max_duration = 60s;
+    config.pipelines = {make_options(7, 1, R"({"mode":"fail_seal"})").definition};
+    config.pipelines.front().pipeline_id = 0;
+    for (auto& stream : config.pipelines.front().streams) {
+        stream.stream_id = 0;
+    }
+    auto task = service->create_task(config, {"create"});
+    ASSERT_TRUE(task.ok()) << task.status().message();
+    const auto id = task.value();
+    const auto wait_terminal = [&](auto operation) {
+        auto result = service->get_operation(id, operation).value();
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while ((result.state == rodaq::OperationState::Accepted ||
+                result.state == rodaq::OperationState::InProgress) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            result = service->get_operation(id, operation).value();
+        }
+        return result;
+    };
+    auto start = service->start(id, {"start"}, {true, 1});
+    ASSERT_TRUE(start.ok());
+    ASSERT_EQ(wait_terminal(start.value()).state, rodaq::OperationState::Succeeded);
+    const auto wait_until = [](auto predicate) {
+        const auto end = std::chrono::steady_clock::now() + 2s;
+        while (!predicate() && std::chrono::steady_clock::now() < end) {
+            std::this_thread::sleep_for(1ms);
+        }
+        return predicate();
+    };
+    EXPECT_TRUE(wait_until([&] { return controller->snapshot().value().records.written >= 2; }));
+
+    auto stop = service->stop(id, {"stop"}, {true, 2});
+    ASSERT_TRUE(stop.ok());
+    const auto terminal = wait_terminal(stop.value());
+    const auto facts = controller->snapshot().value();
+    EXPECT_EQ(terminal.state, rodaq::OperationState::Failed);
+    EXPECT_NE(terminal.status_code, StatusCode::Ok);
+    EXPECT_EQ(terminal.data_impact, rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_EQ(service->get_task(id).value().data_impact, rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_EQ(
+        service->get_runtime_snapshot(id).value().data_impact,
+        rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_GT(facts.records.written, 0U);
+    EXPECT_EQ(facts.records.accepted, facts.records.written);
+    EXPECT_FALSE(facts.quiescence.settled);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+
+    // Failed Seal retains the staging owner; only the isolated test may
+    // remove it after both plugins are actually closed and acknowledge proof.
+    EXPECT_TRUE(facts.quiescence.storage_closed);
+    EXPECT_TRUE(facts.quiescence.source_quiesced);
+    ASSERT_NE(facts.data_work_id, 0U);
+    fs::remove_all(volume_->data_directory() / "7.tmp");
+    ASSERT_TRUE(controller->acknowledge_deleted(facts.data_work_id, 7).ok());
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+    EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
+}
+
 TEST_F(PipelineControllerTest, TaskStopSettlesBothSegmentsAfterInterruptedRotation) {
     auto control = rodaq::ExecutionLane::create(2, 8).value();
     struct LaneGuard {
@@ -227,57 +355,7 @@ TEST_F(PipelineControllerTest, TaskStopSettlesBothSegmentsAfterInterruptedRotati
         ~LaneGuard() { (void)lane->shutdown(std::chrono::steady_clock::now() + 2s); }
     } control_guard{control};
     std::shared_ptr<pipeline::PipelineController> controller;
-    rodaq::task::ServiceOptions options;
-    options.root = root_ / "state";
-    fs::create_directory(options.root);
-    options.plugin_manager = manager_;
-    options.create_lane = lane_;
-    options.control_lane = control;
-    options.resource_profiles = {{"default", 1000000}};
-    options.output_roots = {"default"};
-    options.allowed_plugins = {
-        {"rodaq.fake.acquisition", "1.0.0", rodaq::task::AdmissionRole::Acquisition},
-        {"rodaq.fake.storage", "1.0.0", rodaq::task::AdmissionRole::Storage}};
-    auto execution = std::make_shared<rodaq::task::RunExecutionOptions>();
-    execution->preparation_lane = control;
-    execution->cleanup_lane = control;
-    execution->sample = test_clock;
-    execution->native_timeout = 2s;
-    execution->resolve = [this, &controller](
-                             auto id, auto version, auto generation,
-                             const auto& config) -> rodaq::Result<rodaq::task::RunInputs> {
-        auto opts = make_options(7, config.pipelines.front().pipeline_id);
-        opts.definition = config.pipelines.front();
-        opts.streams = {
-            {opts.definition.streams[0].stream_id, "first", 16},
-            {opts.definition.streams[1].stream_id, "second", 16}};
-        opts.identity.task_id = id;
-        opts.identity.control_generation = generation;
-        opts.manifest.task_id = id;
-        opts.manifest.config_version = version;
-        opts.manifest.control_generation = generation;
-        auto created = pipeline::PipelineController::create(std::move(opts));
-        if (!created.ok()) {
-            return created.status();
-        }
-        controller = created.value();
-        rodaq::task::RunInputs inputs;
-        inputs.pipelines.push_back({controller, true, {}, false});
-        return inputs;
-    };
-    execution->commit_with_ack = [this](auto& sealed, auto ack) -> rodaq::Result<void> {
-        auto committed = catalog_->commit(std::move(*sealed));
-        sealed.reset();
-        if (!committed.ok()) {
-            return committed.status();
-        }
-        ack();
-        return {};
-    };
-    execution->abort_sealed = [this](auto& sealed) { return catalog_->abort(sealed); };
-    execution->allocate_segment_id = []() -> rodaq::Result<std::uint64_t> { return 8; };
-    options.execution = execution;
-    auto opened = rodaq::daq::Composition::open_task_service(std::move(options));
+    auto opened = open_test_task_service(control, controller);
     ASSERT_TRUE(opened.ok()) << opened.status().message();
     auto service = std::move(opened.value());
 

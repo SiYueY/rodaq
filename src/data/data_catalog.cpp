@@ -358,7 +358,8 @@ Result<bool> DataCatalog::retire_eligible(TaskId task) const {
         return false;
     }
     std::lock_guard<std::mutex> lock(state->index);
-    if (state->scanning || state->startup_health != StatusCode::Ok) {
+    if (state->scanning || state->startup_health != StatusCode::Ok ||
+        state->startup_corrupt_count != 0) {
         return false;
     }
     for (const auto& slot : state->slots) {
@@ -393,13 +394,36 @@ Result<std::vector<DataId>> DataCatalog::reset_targets(TaskId task) const {
             if (state->scanning) {
                 return Status(StatusCode::Conflict, {});
             }
+            if (state->startup_health != StatusCode::Ok) {
+                return Status(state->startup_health, {});
+            }
+            if (state->startup_corrupt_count != 0) {
+                return Status(
+                    StatusCode::DataLoss, "Unattributed corrupt Data; inspect volume offline");
+            }
             for (const auto& slot : state->slots) {
-                if (slot.segment_id == 0 || !slot.entry ||
-                    !(slot.entry->info.summary.task_id == task)) {
+                if (slot.segment_id == 0) {
                     continue;
+                }
+                if (!slot.entry) {
+                    if (!slot.frame || slot.frame->sealed.task_id == task) {
+                        return Status(StatusCode::Conflict, {});
+                    }
+                    continue;
+                }
+                if (!(slot.entry->info.summary.task_id == task)) {
+                    continue;
+                }
+                if (slot.failure != StatusCode::Ok) {
+                    return Status(slot.failure, "Task has unavailable or corrupt Data");
+                }
+                if (slot.work != CatalogWork::None || slot.frame) {
+                    return Status(StatusCode::Conflict, {});
                 }
                 if (slot.visible || slot.deleting_pending) {
                     targets.push_back(DataId{slot.segment_id});
+                } else {
+                    return Status(StatusCode::DataLoss, "Task Data ownership unresolved");
                 }
             }
         }

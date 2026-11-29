@@ -158,7 +158,10 @@ bool valid(const CompositionOptions& o) {
         }
     }
     for (auto i = o.settings.profiles.begin(); i != o.settings.profiles.end(); ++i) {
-        if (i->name.empty() || i->name.size() > 128 || i->segment_reservation_bytes == 0 ||
+        if (i->name.empty() || i->name.size() > 128 || i->storage.max_segment_physical_bytes == 0 ||
+            i->segment_reservation_bytes < i->storage.max_segment_physical_bytes ||
+            i->manifest.max_bytes >
+                i->segment_reservation_bytes - i->storage.max_segment_physical_bytes ||
             i->instance.callback_concurrency == 0 || i->instance.callback_concurrency > 4094 ||
             !data::validate_manifest_limits(i->manifest).ok() ||
             std::any_of(

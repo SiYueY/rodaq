@@ -1,5 +1,6 @@
 #include "pipeline_controller.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -90,11 +91,11 @@ Result<bool> PipelineController::rotation_due(
     if (facts.records == 0) {
         return false;
     }
-    if (policy.max_physical_bytes && facts.actual_bytes >= *policy.max_physical_bytes) {
-        return true;
-    }
-    if (facts.actual_bytes >= envelope.max_segment_physical_bytes ||
-        facts.records >= envelope.max_segment_records ||
+    const auto soft_limit =
+        envelope.max_segment_physical_bytes - envelope.max_segment_physical_bytes / 4;
+    const auto rotation_target =
+        policy.max_physical_bytes ? std::min(*policy.max_physical_bytes, soft_limit) : soft_limit;
+    if (facts.actual_bytes >= rotation_target || facts.records >= envelope.max_segment_records ||
         facts.input_bytes >= envelope.max_segment_input_bytes ||
         envelope.max_record_bytes > envelope.max_segment_input_bytes - facts.input_bytes) {
         return true;

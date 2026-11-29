@@ -118,7 +118,9 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                 facts.queued_logical_bytes = source.queue.queued_logical_bytes;
                 facts.commit_items = source.quiescence.commit_inflight;
                 if (facts.persistence_unknown_records != 0 ||
-                    source.records.unresolved_owners != 0) {
+                    source.records.unresolved_owners != 0 ||
+                    (source.failure != StatusCode::Ok && source.records.accepted != 0 &&
+                     !source.quiescence.segment_resources_settled)) {
                     facts.data_impact = DataImpact::PersistenceUnknown;
                 } else if (facts.known_failed_records != 0) {
                     facts.data_impact = DataImpact::AcceptedKnownFailed;

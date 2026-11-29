@@ -23,8 +23,9 @@ struct StartupScanReport {
 // Synchronous, bounded startup scan of <volume>/.rodaq/data/:
 // 1. Verifies volume marker and mount identity.
 // 2. Enumerates .rodaq/data/ (fail-closed if > options.max_data).
-// 3. Removes stale *.tmp and *.deleting trees with bounded depth/entry caps.
-// 4. Parses each final <id>/manifest.json and verifies flat regular-file set
+// 3. Pre-checks final Manifest versions before any cleanup.
+// 4. Removes stale *.tmp and *.deleting trees with bounded depth/entry caps.
+// 5. Parses each final <id>/manifest.json and verifies flat regular-file set
 //    and exact physical sizes. Invalid/corrupt final data remain in place
 //    for operator diagnostics and are excluded from the normal Catalog.
 Result<StartupScanReport> scan_volume(const CatalogOptions& options);

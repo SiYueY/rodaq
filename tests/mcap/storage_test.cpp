@@ -211,6 +211,62 @@ TEST_F(McapStorageTest, WritesSingleFileMcapWithPerChannelSequenceAndIndependent
     EXPECT_EQ(messages[1].sequence, 2U);
 }
 
+TEST_F(McapStorageTest, PhysicalLimitAppliesBeforeHeaderBatchAndSealWrites) {
+    format::StorageBackend reference;
+    prepare(reference);
+    open_segment(reference, 1);
+    const auto header_bytes = reference.segment_usage().value().physical_bytes;
+    auto record = make_record();
+    ASSERT_TRUE(reference.write_batch({&record, 1}, soon()).status.ok());
+    const auto pre_seal_bytes = reference.segment_usage().value().physical_bytes;
+    auto sealed = reference.seal_segment(soon());
+    ASSERT_TRUE(sealed.ok());
+    const auto final_bytes = sealed.value().total_physical_bytes;
+    ASSERT_GT(pre_seal_bytes, header_bytes);
+    ASSERT_GT(final_bytes, pre_seal_bytes);
+    const auto path = (root_ / "staging").string();
+
+    for (const auto limit :
+         {1ULL, static_cast<unsigned long long>(header_bytes),
+          static_cast<unsigned long long>(pre_seal_bytes),
+          static_cast<unsigned long long>(final_bytes)}) {
+        format::StorageBackend backend;
+        ASSERT_TRUE(backend.configure(R"({"format_version":"1.0"})").ok());
+        auto cfg = envelope();
+        cfg.max_segment_physical_bytes = limit;
+        ASSERT_TRUE(backend.prepare(cfg, soon()).ok());
+        ASSERT_TRUE(backend.prepare_descriptor(make_descriptor(), soon()).ok());
+        const auto id = limit + 100;
+        storage::SegmentSpec spec{
+            {sizeof(storage::SegmentSpec)},
+            id,
+            {path.data(), static_cast<std::uint32_t>(path.size())}};
+        auto opened = backend.open_segment(spec, soon());
+        if (limit == 1) {
+            EXPECT_EQ(opened.status().code(), StatusCode::ResourceExhausted);
+        } else {
+            ASSERT_TRUE(opened.ok());
+            const auto written = backend.write_batch({&record, 1}, soon());
+            if (limit == header_bytes) {
+                EXPECT_EQ(written.status.code(), StatusCode::ResourceExhausted);
+                EXPECT_EQ(written.batch_result.confirmed_prefix, 0U);
+            } else {
+                ASSERT_TRUE(written.status.ok());
+                const auto result = backend.seal_segment(soon());
+                if (limit == pre_seal_bytes) {
+                    EXPECT_EQ(result.status().code(), StatusCode::ResourceExhausted);
+                } else {
+                    ASSERT_TRUE(result.ok());
+                    EXPECT_EQ(result.value().total_physical_bytes, limit);
+                }
+            }
+        }
+        EXPECT_TRUE(backend.quiesce(soon()).ok());
+        EXPECT_LE(fs::file_size(root_ / "staging" / (std::to_string(id) + ".mcap")), limit);
+        EXPECT_LE(backend.segment_usage().value().physical_bytes, limit);
+    }
+}
+
 TEST_F(McapStorageTest, ExpiredDeadlineFailsClosedAcrossPrepareOpenWriteAndSeal) {
     const auto expired = plugin::Deadline::from_native({1}).value();
     format::StorageBackend backend;

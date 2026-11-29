@@ -53,8 +53,11 @@ Result<std::shared_ptr<PipelineController>> PipelineController::create(PipelineO
     if (!options.plugins || !options.writer_lane || !options.volume || !options.capacity ||
         !options.receive_clock || options.identity.pipeline_id != options.definition.pipeline_id ||
         options.definition.streams.size() != options.streams.size() ||
-        options.segment_reservation_bytes == 0 || options.max_prepared_descriptors == 0 ||
-        options.max_prepared_descriptors > 65536 ||
+        options.envelope.max_segment_physical_bytes == 0 ||
+        options.segment_reservation_bytes < options.envelope.max_segment_physical_bytes ||
+        options.manifest_limits.max_bytes >
+            options.segment_reservation_bytes - options.envelope.max_segment_physical_bytes ||
+        options.max_prepared_descriptors == 0 || options.max_prepared_descriptors > 65536 ||
         options.native_timeout <= std::chrono::nanoseconds::zero() ||
         options.native_timeout > std::chrono::hours{1}) {
         return Status(StatusCode::InvalidArgument, {});
