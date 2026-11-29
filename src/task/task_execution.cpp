@@ -70,15 +70,25 @@ void settle_pipeline_close(
         if (boundary.ok() && boundary.value().has_value()) {
             max_recording_boundary = std::max(max_recording_boundary, *boundary.value());
         }
-        auto drained = controller->drain(deadline);
-        if (!drained.ok()) {
-            if (failure == StatusCode::Ok) {
-                failure = drained.status().code();
+        // Close owns the fenced pipeline. At most the predecessor and its
+        // successor can require a handoff. Acknowledge each before draining
+        // the next, keeping the original drain deadline and first failure.
+        for (unsigned segment = 0; segment < 2; ++segment) {
+            auto drained = controller->drain(deadline);
+            if (!drained.ok()) {
+                if (failure == StatusCode::Ok) {
+                    failure = drained.status().code();
+                }
+                if (drained.status().code() == StatusCode::DataLoss) {
+                    impact = combine_impact(impact, DataImpact::PersistenceUnknown);
+                }
+                break;
             }
-            if (drained.status().code() == StatusCode::DataLoss) {
-                impact = combine_impact(impact, DataImpact::PersistenceUnknown);
+            if (!drained.value().has_value()) {
+                break;
             }
-        } else if (drained.value().has_value()) {
+            // A failed Commit can still settle the handoff by aborting it.
+            // If ownership remains outstanding, the next drain rejects it.
             commit_sealed_segment(exec_opts, controller, drained.value(), failure, impact);
         }
         auto cleaned = controller->cleanup(deadline);
@@ -1201,7 +1211,15 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
                     if (!check.ok() || !check.value()) {
                         continue;
                     }
-                    auto next_id = exec_opts.allocate_segment_id();
+                    // A post-cut retry must complete the already-reserved
+                    // successor, not allocate a different Segment identity.
+                    auto facts = pipe.controller->snapshot();
+                    if (!facts.ok()) {
+                        continue;
+                    }
+                    const auto pending = facts.value().successor_segment_id;
+                    auto next_id = pending != 0 ? Result<std::uint64_t>(pending)
+                                                : exec_opts.allocate_segment_id();
                     if (!next_id.ok()) {
                         continue;
                     }

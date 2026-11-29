@@ -393,7 +393,12 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(plugin::Dea
         return Status(StatusCode::InvalidState, {});
     }
     if (state_->successor) {
-        return state_->finish_rotation(deadline);
+        auto rotated = state_->finish_rotation(deadline);
+        if (!rotated.ok() || rotated.value().has_value()) {
+            return rotated;
+        }
+        // An empty predecessor required no handoff. Continue draining the
+        // promoted successor rather than reporting the entire drain complete.
     }
     {
         std::lock_guard<std::mutex> slots(state_->segments);

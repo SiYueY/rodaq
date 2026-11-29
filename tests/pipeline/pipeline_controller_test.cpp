@@ -13,6 +13,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <functional>
 #include <future>
 #include <memory>
 #include <string>
@@ -28,8 +29,12 @@ using rodaq::StatusCode;
 using namespace std::chrono_literals;
 
 std::atomic<std::uint64_t> mono_clock{1000};
+thread_local const std::function<void()>* clock_hook = nullptr;
 
 rodaq::Result<rodaq::time::ClockSample> test_clock() {
+    if (clock_hook) {
+        (*clock_hook)();
+    }
     const auto now = mono_clock.fetch_add(1000000);
     return rodaq::time::ClockSample{now, static_cast<std::int64_t>(1700000000000000000LL + now), 1};
 }
@@ -213,6 +218,187 @@ TEST_F(PipelineControllerTest, FullPrepareOpenRotateDrainCommitAndCleanupLifecyc
     EXPECT_EQ(catalog_->snapshot().visible, 2U);
     EXPECT_TRUE(catalog_->get(rodaq::DataId{7}).ok());
     EXPECT_TRUE(catalog_->get(rodaq::DataId{8}).ok());
+}
+
+TEST_F(PipelineControllerTest, TaskStopSettlesBothSegmentsAfterInterruptedRotation) {
+    auto control = rodaq::ExecutionLane::create(2, 8).value();
+    struct LaneGuard {
+        std::shared_ptr<rodaq::ExecutionLane> lane;
+        ~LaneGuard() { (void)lane->shutdown(std::chrono::steady_clock::now() + 2s); }
+    } control_guard{control};
+    std::shared_ptr<pipeline::PipelineController> controller;
+    rodaq::task::ServiceOptions options;
+    options.root = root_ / "state";
+    fs::create_directory(options.root);
+    options.plugin_manager = manager_;
+    options.create_lane = lane_;
+    options.control_lane = control;
+    options.resource_profiles = {{"default", 1000000}};
+    options.output_roots = {"default"};
+    options.allowed_plugins = {
+        {"rodaq.fake.acquisition", "1.0.0", rodaq::task::AdmissionRole::Acquisition},
+        {"rodaq.fake.storage", "1.0.0", rodaq::task::AdmissionRole::Storage}};
+    auto execution = std::make_shared<rodaq::task::RunExecutionOptions>();
+    execution->preparation_lane = control;
+    execution->cleanup_lane = control;
+    execution->sample = test_clock;
+    execution->native_timeout = 2s;
+    execution->resolve = [this, &controller](
+                             auto id, auto version, auto generation,
+                             const auto& config) -> rodaq::Result<rodaq::task::RunInputs> {
+        auto opts = make_options(7, config.pipelines.front().pipeline_id);
+        opts.definition = config.pipelines.front();
+        opts.streams = {
+            {opts.definition.streams[0].stream_id, "first", 16},
+            {opts.definition.streams[1].stream_id, "second", 16}};
+        opts.identity.task_id = id;
+        opts.identity.control_generation = generation;
+        opts.manifest.task_id = id;
+        opts.manifest.config_version = version;
+        opts.manifest.control_generation = generation;
+        auto created = pipeline::PipelineController::create(std::move(opts));
+        if (!created.ok()) {
+            return created.status();
+        }
+        controller = created.value();
+        rodaq::task::RunInputs inputs;
+        inputs.pipelines.push_back({controller, true, {}, false});
+        return inputs;
+    };
+    execution->commit_with_ack = [this](auto& sealed, auto ack) -> rodaq::Result<void> {
+        auto committed = catalog_->commit(std::move(*sealed));
+        sealed.reset();
+        if (!committed.ok()) {
+            return committed.status();
+        }
+        ack();
+        return {};
+    };
+    execution->abort_sealed = [this](auto& sealed) { return catalog_->abort(sealed); };
+    execution->allocate_segment_id = []() -> rodaq::Result<std::uint64_t> { return 8; };
+    options.execution = execution;
+    auto opened = rodaq::daq::Composition::open_task_service(std::move(options));
+    ASSERT_TRUE(opened.ok()) << opened.status().message();
+    auto service = std::move(opened.value());
+
+    rodaq::TaskConfig config;
+    config.name = "interrupted-rotation";
+    config.segment_policy.max_duration = 60s;
+    config.pipelines = {make_options(7, 1).definition};
+    config.pipelines.front().pipeline_id = 0;
+    for (auto& stream : config.pipelines.front().streams) {
+        stream.stream_id = 0;
+    }
+    auto task = service->create_task(config, {"create"});
+    ASSERT_TRUE(task.ok()) << task.status().message();
+    const auto id = task.value();
+    const auto wait_terminal = [&](auto operation) {
+        auto result = service->get_operation(id, operation).value();
+        const auto deadline = std::chrono::steady_clock::now() + 3s;
+        while ((result.state == rodaq::OperationState::Accepted ||
+                result.state == rodaq::OperationState::InProgress) &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(1ms);
+            result = service->get_operation(id, operation).value();
+        }
+        return result;
+    };
+    auto start = service->start(id, {"start"}, {true, 1});
+    ASSERT_TRUE(start.ok());
+    ASSERT_EQ(wait_terminal(start.value()).state, rodaq::OperationState::Succeeded);
+    const auto wait_until = [](auto predicate) {
+        const auto end = std::chrono::steady_clock::now() + 2s;
+        while (!predicate() && std::chrono::steady_clock::now() < end) {
+            std::this_thread::sleep_for(1ms);
+        }
+        return predicate();
+    };
+    EXPECT_TRUE(wait_until([&] { return controller->snapshot().value().records.written >= 2; }));
+
+    // Block the actual Writer lane after successor descriptor preparation, before
+    // the Segment cut. A producer schedules the pump behind the blocker. The
+    // real wait_idle deadline then leaves a valid post-cut successor in place.
+    struct Blocker final : rodaq::Work {
+        std::promise<void> entered;
+        std::shared_future<void> release;
+        void run() noexcept override {
+            entered.set_value();
+            release.wait();
+        }
+    };
+    std::promise<void> release;
+    auto blocker = std::make_shared<Blocker>();
+    blocker->release = release.get_future().share();
+    auto entered = blocker->entered.get_future();
+    unsigned samples = 0;
+    const std::function<void()> hook = [&] {
+        if (++samples == 2) {
+            EXPECT_TRUE(lane_->submit(blocker).ok());
+            EXPECT_EQ(entered.wait_for(1s), std::future_status::ready);
+            EXPECT_TRUE(wait_until(
+                [&] { return controller->snapshot().value().quiescence.writer_inflight != 0; }));
+        }
+    };
+    clock_hook = &hook;
+    auto rotated = controller->rotate(8, plugin::Deadline::after(250ms).value());
+    clock_hook = nullptr;
+    const auto interrupted = controller->snapshot().value();
+    release.set_value();
+    EXPECT_FALSE(rotated.ok());
+    if (!rotated.ok()) {
+        EXPECT_EQ(rotated.status().code(), StatusCode::DeadlineExceeded);
+    }
+    EXPECT_EQ(interrupted.successor_segment_id, 8ULL);
+    EXPECT_TRUE(wait_until([&] {
+        return controller->snapshot().value().records.accepted > interrupted.records.accepted;
+    }));
+    auto stop = service->stop(id, {"stop"}, {true, 2});
+    ASSERT_TRUE(stop.ok());
+    const auto terminal = wait_terminal(stop.value());
+    const auto facts = controller->snapshot().value();
+    EXPECT_EQ(terminal.state, rodaq::OperationState::Succeeded)
+        << "Stop status=" << static_cast<int>(terminal.status_code)
+        << " accepted=" << facts.records.accepted << " written=" << facts.records.written
+        << " queued=" << facts.queue.queued_records;
+    EXPECT_EQ(terminal.status_code, StatusCode::Ok);
+    EXPECT_EQ(terminal.data_impact, rodaq::DataImpact::None);
+    EXPECT_TRUE(facts.quiescence.settled);
+    EXPECT_EQ(facts.records.accepted, facts.records.written);
+    EXPECT_EQ(facts.records.known_failed, 0ULL);
+    EXPECT_EQ(facts.records.unknown, 0ULL);
+    EXPECT_EQ(catalog_->snapshot().visible, 2U);
+    std::uint64_t persisted = 0;
+    for (const auto segment : {7ULL, 8ULL}) {
+        auto data = catalog_->get(rodaq::DataId{segment});
+        EXPECT_TRUE(data.ok());
+        if (!data.ok()) {
+            continue;
+        }
+        std::uint64_t segment_records = 0;
+        for (const auto& coverage : data.value().coverage) {
+            EXPECT_EQ(coverage.accepted, coverage.written);
+            EXPECT_EQ(coverage.known_failed, 0ULL);
+            EXPECT_EQ(coverage.unknown, 0ULL);
+            segment_records += coverage.written;
+        }
+        EXPECT_GT(segment_records, 0ULL);
+        persisted += segment_records;
+    }
+    EXPECT_EQ(persisted, facts.records.accepted);
+
+    // Preserve test teardown even on the pre-fix red path.
+    if (!facts.quiescence.settled) {
+        auto remaining = controller->drain(soon());
+        if (remaining.ok() && remaining.value()) {
+            const auto work = remaining.value()->work_id;
+            const auto segment = remaining.value()->segment_id;
+            auto committed = catalog_->commit(std::move(*remaining.value()));
+            if (committed.ok()) {
+                (void)controller->acknowledge_data(work, segment);
+            }
+        }
+        (void)controller->cleanup(soon());
+    }
 }
 
 #ifdef RODAQ_PIPELINE_MCAP_PACKAGE
