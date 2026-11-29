@@ -270,7 +270,7 @@ TEST_F(PipelineControllerTest, GenericAcquisitionThroughMcapAndArtifactCommit) {
 
 TEST_F(PipelineControllerTest, StorageUnknownFailurePreventsNormalArtifactCommit) {
     auto created = pipeline::PipelineController::create(
-        make_options(11, 1, R"({"mode":"prefix_unknown","prefix":1})"));
+        make_options(11, 1, R"({"mode":"prefix_unknown","prefix":0})"));
     ASSERT_TRUE(created.ok());
     auto controller = std::move(created.value());
     auto prepared = controller->prepare(soon());
@@ -285,8 +285,9 @@ TEST_F(PipelineControllerTest, StorageUnknownFailurePreventsNormalArtifactCommit
     auth.opened_monotonic = prepared.value().prepared_monotonic;
     ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
 
+    // Trigger an unknown tail for any batch size, including one record.
     const auto until = std::chrono::steady_clock::now() + 2s;
-    while (controller->snapshot().value().gate.accepted_records < 3 &&
+    while (controller->snapshot().value().gate.accepted_records == 0 &&
            std::chrono::steady_clock::now() < until) {
         std::this_thread::sleep_for(2ms);
     }

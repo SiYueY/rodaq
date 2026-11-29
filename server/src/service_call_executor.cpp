@@ -1,6 +1,7 @@
 #include "service_call_executor.hpp"
 
 #include <algorithm>
+#include <iterator>
 #include <optional>
 #include <system_error>
 #include <utility>
@@ -29,7 +30,7 @@ struct ControlExecutor::SharedState {
     std::deque<std::shared_ptr<TaskItem>> queue;
     std::uint64_t active{0};
     ControlMetrics stats;
-    bool stopping{false};
+    std::atomic<bool> stopping{false};
     std::vector<std::thread> workers;
 };
 
@@ -214,7 +215,8 @@ void ControlExecutor::worker_loop(const std::shared_ptr<SharedState>& state) {
                         return false;
                     }
                     item->response_claimed = true;
-                    if (std::chrono::steady_clock::now() < item->deadline) {
+                    if (!state->stopping.load(std::memory_order_acquire) &&
+                        std::chrono::steady_clock::now() < item->deadline) {
                         return true;
                     }
                     item->timed_out = true;
@@ -268,15 +270,48 @@ void ControlExecutor::worker_loop(const std::shared_ptr<SharedState>& state) {
 void ControlExecutor::timer_loop() {
     std::unique_lock<std::mutex> lock(timer_mutex_);
     for (;;) {
-        if (stopping_.load(std::memory_order_acquire)) {
-            pending_timers_.clear();
-            break;
-        }
-        auto next_wake = std::chrono::steady_clock::now() + std::chrono::milliseconds{25};
-        for (const auto& item : pending_timers_) {
-            if (item->deadline < next_wake) {
-                next_wake = item->deadline;
+        const auto now = std::chrono::steady_clock::now();
+        const bool stopping = stopping_.load(std::memory_order_acquire);
+        auto next_wake = now + std::chrono::milliseconds{25};
+        std::function<void()> callback;
+        for (auto it = pending_timers_.begin(); it != pending_timers_.end();) {
+            const auto item = *it;
+            bool erase = false;
+            {
+                std::lock_guard<std::mutex> slock(item->state_mutex);
+                if (item->completed || item->response_claimed || (stopping && !item->admitted)) {
+                    erase = true;
+                } else if (item->admitted && (stopping || now >= item->deadline)) {
+                    item->timed_out = true;
+                    item->response_claimed = true;
+                    callback = std::move(item->on_timeout);
+                    erase = true;
+                } else if (item->admitted) {
+                    next_wake = std::min(next_wake, item->deadline);
+                }
             }
+            it = erase ? pending_timers_.erase(it) : std::next(it);
+            if (callback) {
+                break;
+            }
+        }
+        if (callback) {
+            // Move one observer at a time. Expiry and shutdown must not depend
+            // on allocation or call transport code under executor state locks.
+            lock.unlock();
+            {
+                std::lock_guard<std::mutex> llock(state_->mutex);
+                ++state_->stats.timed_out;
+            }
+            try {
+                callback();
+            } catch (...) {
+            }
+            lock.lock();
+            continue;
+        }
+        if (stopping) {
+            break;
         }
         if (pending_timers_.empty()) {
             timer_cv_.wait(lock, [&] {
@@ -285,47 +320,6 @@ void ControlExecutor::timer_loop() {
         } else {
             timer_cv_.wait_until(lock, next_wake);
         }
-        if (stopping_.load(std::memory_order_acquire)) {
-            pending_timers_.clear();
-            break;
-        }
-
-        const auto now = std::chrono::steady_clock::now();
-        std::vector<std::function<void()>> expired_callbacks;
-        for (auto it = pending_timers_.begin(); it != pending_timers_.end();) {
-            auto& item = *it;
-            bool erase = false;
-            {
-                std::lock_guard<std::mutex> slock(item->state_mutex);
-                if (item->completed || item->response_claimed) {
-                    erase = true;
-                } else if (item->admitted && now >= item->deadline) {
-                    item->timed_out = true;
-                    item->response_claimed = true;
-                    if (item->on_timeout) {
-                        expired_callbacks.push_back(std::move(item->on_timeout));
-                    }
-                    erase = true;
-                }
-            }
-            if (erase) {
-                it = pending_timers_.erase(it);
-            } else {
-                ++it;
-            }
-        }
-        lock.unlock();
-        for (auto& cb : expired_callbacks) {
-            {
-                std::lock_guard<std::mutex> llock(state_->mutex);
-                ++state_->stats.timed_out;
-            }
-            try {
-                cb();
-            } catch (...) {
-            }
-        }
-        lock.lock();
     }
 }
 

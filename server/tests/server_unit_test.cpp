@@ -286,6 +286,7 @@ TEST(
         bool entered{false};
         bool release{false};
         bool done{false};
+        std::atomic<unsigned> observer_completions{0};
         std::uint64_t magic{0x524f444151ULL};
     };
     auto backing = std::make_shared<SharedBacking>();
@@ -308,11 +309,11 @@ TEST(
             backing->cv.wait(lk, [&] { return backing->release; });
             // Access shared backing after ControlExecutor owner has been destroyed.
             EXPECT_EQ(backing->magic, 0x524f444151ULL);
-            (void)try_claim();
+            EXPECT_FALSE(try_claim());
             backing->done = true;
             backing->cv.notify_all();
         },
-        [] {});
+        [backing] { backing->observer_completions.fetch_add(1); });
     ASSERT_TRUE(sub.admitted);
 
     {
@@ -322,6 +323,7 @@ TEST(
 
     const auto sd = exec.value()->shutdown(std::chrono::steady_clock::now() + 20ms);
     EXPECT_EQ(sd.status().code(), rodaq::StatusCode::DeadlineExceeded);
+    EXPECT_EQ(backing->observer_completions.load(), 1u);
 
     // Destroy owner completely while detached worker is still blocked.
     exec.value().reset();
