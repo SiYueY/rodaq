@@ -245,6 +245,8 @@ Result<std::shared_ptr<const PublishedTask>> make_task_publication(
                 pub->runtime = std::move(rt.value());
                 snap.data_impact = combine(snap.data_impact, pub->runtime.data_impact);
                 snap.freshness = pub->runtime.freshness;
+            } else if (!previous) {
+                return rt.status();
             }
         }
         project_runtime_rates(*pub, previous);

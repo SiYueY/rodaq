@@ -164,6 +164,18 @@ TEST(BoundedJsonCodecTest, EnforcesSizeDepthUint64AndRfc3339) {
     EXPECT_EQ(format_rfc3339_utc(rodaq::WallTime::min()), "1677-09-21T00:12:43.145224192Z");
     EXPECT_EQ(format_rfc3339_utc(rodaq::WallTime{}), "1970-01-01T00:00:00Z");
     EXPECT_FALSE(parse_rfc3339_utc("2026-11-27 12:34:56Z").has_value());
+    for (const auto invalid :
+         {"2026-02-29T00:00:00Z", "2026-02-31T00:00:00Z", "2026-04-31T00:00:00Z",
+          "2100-02-29T00:00:00Z", "1969-12-31T23:59:59Z", "2262-04-11T23:47:16.854775808Z"}) {
+        EXPECT_FALSE(parse_rfc3339_utc(invalid).has_value()) << invalid;
+    }
+    for (const auto valid :
+         {"1970-01-01T00:00:00Z", "2000-02-29T00:00:00Z", "2024-02-29T00:00:00Z",
+          "2262-04-11T23:47:16.854775807Z"}) {
+        const auto ts = parse_rfc3339_utc(valid);
+        ASSERT_TRUE(ts.has_value()) << valid;
+        EXPECT_EQ(format_rfc3339_utc(*ts), valid);
+    }
 }
 
 TEST(BearerAuthenticatorTest, EnforcesFilePermissionsAndConstantTimeMatch) {

@@ -40,7 +40,7 @@ bool is_terminal(OperationState state) noexcept;
 // Bounded process-local Operation Registry for one Task.
 class OperationRegistry {
 public:
-    explicit OperationRegistry(HistoryPolicy policy = {}) noexcept;
+    explicit OperationRegistry(HistoryPolicy policy = {});
 
     // Lookup by request_key before checking current control_generation.
     // Returns NotFound if absent, Conflict if key exists with different
@@ -70,12 +70,17 @@ private:
 // Bounded process-local Create idempotency cache (cleared on restart).
 class CreateRegistry {
 public:
-    explicit CreateRegistry(HistoryPolicy policy = {}) noexcept;
+    explicit CreateRegistry(HistoryPolicy policy = {});
+    CreateRegistry(const CreateRegistry&) = delete;
+    CreateRegistry& operator=(const CreateRegistry&) = delete;
+    CreateRegistry(CreateRegistry&&) noexcept = default;
+    CreateRegistry& operator=(CreateRegistry&&) noexcept = default;
 
     // Returns NotFound if absent, Conflict if key exists with different config,
     // or the original TaskId if identical config.
     Result<TaskId> find(std::string_view request_key, const TaskConfig& config, WallTime now);
-    Result<void> record(std::string request_key, TaskConfig config, TaskId task_id, WallTime now);
+    // Slots are reserved at construction; move owned request inputs after durable Create.
+    void record(std::string request_key, TaskConfig config, TaskId task_id, WallTime now) noexcept;
 
 private:
     struct Entry {
@@ -87,7 +92,7 @@ private:
     void prune(WallTime now) noexcept;
 
     HistoryPolicy policy_;
-    std::deque<Entry> entries_;
+    std::vector<Entry> entries_;
 };
 
 }  // namespace rodaq::task

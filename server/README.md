@@ -104,7 +104,11 @@ build, uses an offline npm cache for the locked Web dependencies, and refuses
 to overwrite existing release evidence. Use a fresh output directory per attempt.
 The archive may be tested in a separate sourced runtime environment without a
 source or build tree by passing `--runtime-only /path/to/archive.tar.gz` with
-the matching `--ros-distro` and a dedicated `--domain-id`.
+the matching `--ros-distro` and a dedicated `--domain-id`. Use only trusted RoDAQ
+release archives, after checking their separately supplied SHA-256. The verifier
+rejects unsafe archive entries and mismatched file inventories; it is not a
+sandbox for executing untrusted binaries. Run Python without `-O` or
+`PYTHONOPTIMIZE`.
 
 This is an engineering release candidate, not a declaration of industrial
 production qualification. ARM64, full load, long-duration and physical power-loss

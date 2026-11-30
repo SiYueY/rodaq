@@ -101,10 +101,22 @@ TEST(CreateRegistry, SuppressesDuplicatesAndRejectsConflictingConfig) {
     rodaq::TaskConfig cfg2;
     cfg2.name = "b";
     const auto id = task_id();
-    ASSERT_TRUE(reg.record("create-1", cfg1, id, WallTime{1s}).ok());
+    reg.record("create-1", cfg1, id, WallTime{1s});
     EXPECT_EQ(reg.find("create-1", cfg1, WallTime{2s}).value(), id);
     EXPECT_EQ(reg.find("create-1", cfg2, WallTime{2s}).status().code(), StatusCode::Conflict);
     EXPECT_EQ(reg.find("missing", cfg1, WallTime{2s}).status().code(), StatusCode::NotFound);
+}
+
+TEST(CreateRegistry, EvictsOnlyAfterSuccessfulRecordAndKeepsBoundedHistory) {
+    task::CreateRegistry reg({1, 1h});
+    rodaq::TaskConfig cfg;
+    cfg.name = "a";
+    const auto id = task_id();
+    reg.record("first", cfg, id, WallTime{1s});
+    EXPECT_EQ(reg.find("first", cfg, WallTime{2s}).value(), id);
+    reg.record("second", cfg, id, WallTime{2s});
+    EXPECT_EQ(reg.find("first", cfg, WallTime{3s}).status().code(), StatusCode::NotFound);
+    EXPECT_EQ(reg.find("second", cfg, WallTime{3s}).value(), id);
 }
 
 }  // namespace

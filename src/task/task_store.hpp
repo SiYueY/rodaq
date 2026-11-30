@@ -50,9 +50,11 @@ public:
     // Cleans stale *.tmp directories and loads all valid Tasks at startup.
     Result<std::vector<LoadedTask>> load_all();
 
-    // Assigns Task/Pipeline/Stream IDs, generates UUIDv4 config_version,
-    // writes immutable config + meta.json inside <task-id>.tmp, and atomically
-    // publishes <task-id>.tmp -> <task-id>.
+    // Prepare identities without I/O; the service prepares its initial snapshot
+    // before publishing the immutable config and meta.json via atomic rename.
+    // publish_create is serialized by the owning store lane/mutex.
+    Result<LoadedTask> prepare_create(TaskId task_id, const TaskConfig& input) const;
+    Result<void> publish_create(const TaskMetadata& meta, const TaskConfig& config);
     Result<LoadedTask> create_task(TaskId task_id, const TaskConfig& input);
 
     // Validates stream_id stability, assigns new IDs as needed, writes immutable
@@ -70,6 +72,7 @@ private:
     std::filesystem::path root_;
     TaskStorePolicy policy_;
     persistence::FileFaultHook faults_;
+    bool create_blocked_{false};
 };
 
 }  // namespace rodaq::task

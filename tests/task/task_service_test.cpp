@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cerrno>
 #include <cstdlib>
 #include <filesystem>
 #include <future>
@@ -164,6 +165,74 @@ TEST_F(TaskServiceTest, CreateAssignsStableIdsAndSurvivesRestartAsStoppedWithEmp
     auto ops_page = service_->list_operations(task_id, {"", 10});
     ASSERT_TRUE(ops_page.ok());
     EXPECT_TRUE(ops_page.value().items.empty());
+}
+
+TEST_F(TaskServiceTest, CreateSyncFailureRollsBackAndPreservesPreviousRequestIdentity) {
+    using rodaq::persistence::FileStep;
+    int syncs = 0;
+    bool fail = false;
+    options_.max_tasks = 2;
+    options_.store.history.max_entries = 1;
+    options_.file_faults = [&](FileStep step) {
+        if (fail && step == FileStep::SyncDirectory && ++syncs == 3) {
+            return EIO;
+        }
+        return 0;
+    };
+    open_service();
+    ASSERT_TRUE(service_);
+    auto first = service_->create_task(config_, {"first"});
+    ASSERT_TRUE(first.ok());
+    fail = true;
+    auto rejected = service_->create_task(config_, {"second"});
+    EXPECT_EQ(rejected.status().code(), StatusCode::Unavailable);
+    EXPECT_EQ(syncs, 4);
+    fail = false;
+    EXPECT_EQ(service_->create_task(config_, {"first"}).value(), first.value());
+    auto page = service_->list_tasks({"", 10});
+    ASSERT_TRUE(page.ok());
+    EXPECT_EQ(page.value().items.size(), 1U);
+    EXPECT_EQ(
+        std::distance(fs::directory_iterator(root_ / "state/tasks"), fs::directory_iterator{}), 1);
+    auto retry = service_->create_task(config_, {"second"});
+    ASSERT_TRUE(retry.ok());
+    EXPECT_TRUE(service_->get_task(retry.value()).ok());
+    EXPECT_TRUE(service_->get_runtime_snapshot(retry.value()).ok());
+    EXPECT_EQ(service_->create_task(config_, {"second"}).value(), retry.value());
+    restart();
+    auto restored = service_->list_tasks({"", 10});
+    ASSERT_TRUE(restored.ok());
+    EXPECT_EQ(restored.value().items.size(), 2U);
+    EXPECT_TRUE(service_->get_task(first.value()).ok());
+    EXPECT_TRUE(service_->get_task(retry.value()).ok());
+}
+
+TEST_F(TaskServiceTest, UncertainCreateRollbackBlocksFurtherCreatesUntilRestart) {
+    using rodaq::persistence::FileStep;
+    int syncs = 0;
+    bool fail = false;
+    options_.file_faults = [&](FileStep step) {
+        return fail && step == FileStep::SyncDirectory && ++syncs >= 3 ? EIO : 0;
+    };
+    open_service();
+    ASSERT_TRUE(service_);
+    fail = true;
+    auto rejected = service_->create_task(config_, {"uncertain"});
+    EXPECT_EQ(rejected.status().code(), StatusCode::Unavailable);
+    EXPECT_EQ(syncs, 4);
+    fail = false;
+    EXPECT_EQ(
+        service_->create_task(config_, {"uncertain"}).status().code(), StatusCode::Unavailable);
+    EXPECT_EQ(
+        service_->create_task(config_, {"different"}).status().code(), StatusCode::Unavailable);
+    auto page = service_->list_tasks({"", 10});
+    ASSERT_TRUE(page.ok());
+    EXPECT_TRUE(page.value().items.empty());
+    restart();
+    auto restored = service_->list_tasks({"", 10});
+    ASSERT_TRUE(restored.ok());
+    EXPECT_TRUE(restored.value().items.empty());
+    EXPECT_TRUE(service_->create_task(config_, {"uncertain"}).ok());
 }
 
 TEST_F(TaskServiceTest, MaxTasksLimitAndAdmissionValidationRejectInvalidConfigs) {

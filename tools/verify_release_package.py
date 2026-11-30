@@ -49,6 +49,37 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def extract_release(tarball: Path, destination: Path) -> None:
+    """Extract only a trusted RoDAQ archive with its single expected root."""
+    if not re.fullmatch(r"rodaq-[0-9.]+-linux-amd64-(humble|jazzy)", RELEASE_NAME):
+        raise RuntimeError("Invalid release archive name")
+    with tarfile.open(tarball, "r:gz") as tf:
+        members = tf.getmembers()
+        names = set()
+        for member in members:
+            parts = member.name.split("/")
+            if (parts[0] != RELEASE_NAME or any(part in ("", ".", "..") for part in parts)
+                    or member.name in names
+                    or member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE)
+                    or member.mode & 0o7000 or "\\" in member.name):
+                raise RuntimeError(f"Invalid release archive entry: {member.name!r}")
+            names.add(member.name)
+        if RELEASE_NAME not in names or f"{RELEASE_NAME}/RELEASE.json" not in names:
+            raise RuntimeError("Missing release root or manifest")
+        # Destination is a fresh private temporary directory. No links or
+        # special files are permitted, including on Python 3.10.
+        tf.extractall(destination, members=members)
+    prefix = destination / RELEASE_NAME
+    manifest = json.loads((prefix / "RELEASE.json").read_text())
+    inventory = manifest["installed_file_sha256"]
+    actual = {p.relative_to(prefix).as_posix() for p in prefix.rglob("*") if p.is_file()}
+    if actual != set(inventory) | {"RELEASE.json"} or "RELEASE.json" in inventory:
+        raise RuntimeError("Release file inventory mismatch")
+    for rel, digest in inventory.items():
+        if sha256_file(prefix / rel) != digest:
+            raise RuntimeError(f"Release file hash mismatch: {rel}")
+
+
 def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -398,8 +429,7 @@ def replay_out_of_tree_sdk(tarball: Path) -> dict:
     print("[REL-2] Running out-of-tree C11/C++17 SDK & isolated official plugin replay from relocated release tarball...")
     tmp = Path(tempfile.mkdtemp(prefix="rodaq-rel-oot-"))
     try:
-        with tarfile.open(tarball, "r:gz") as tf:
-            tf.extractall(tmp)
+        extract_release(tarball, tmp)
         relocated_prefix = tmp / RELEASE_NAME
 
         src = tmp / "oot_project"
@@ -652,13 +682,10 @@ def run_installed_ros2_mcap_workload_and_restart_check(tarball: Path) -> dict:
     daemon: subprocess.Popen | None = None
     ros_pub: subprocess.Popen | None = None
     try:
-        with tarfile.open(tarball, "r:gz") as tf:
-            tf.extractall(tmp)
+        extract_release(tarball, tmp)
         prefix = tmp / RELEASE_NAME
         release = json.loads((prefix / "RELEASE.json").read_text())
         assert release["ros_distro"] == ROS_DISTRO and platform.machine() == "x86_64"
-        for rel, digest in release["installed_file_sha256"].items():
-            assert sha256_file(prefix / rel) == digest, rel
         plugins = prefix / "lib/rodaq/plugins"
 
         state_dir = tmp / "state"
@@ -1174,6 +1201,8 @@ finally:
 
 
 def main() -> int:
+    if not __debug__:
+        raise RuntimeError("Release verification requires Python without optimization")
     global BUILD_DIR, RELEASE_NAME, ROS_DISTRO, ROS_DOMAIN_ID, OUT_DIR, BUILD_JOBS, DROGON_SOURCE, JSON_LICENSE, DROGON_BUILD_DIR, EXTERNAL_PUBLISHER, EXPORT_MCAP
     parser = argparse.ArgumentParser()
     parser.add_argument("--build-dir", default=str(BUILD_DIR))

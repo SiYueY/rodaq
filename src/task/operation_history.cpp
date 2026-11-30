@@ -5,6 +5,7 @@
 #include <new>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <utility>
 
 #include "../persistence/decimal.hpp"
@@ -31,7 +32,7 @@ bool RequestSignature::matches(const RequestSignature& other) const noexcept {
     return !config || equal_task_config(*config, *other.config);
 }
 
-OperationRegistry::OperationRegistry(HistoryPolicy policy) noexcept : policy_(policy) {
+OperationRegistry::OperationRegistry(HistoryPolicy policy) : policy_(policy) {
     if (policy_.max_entries == 0) {
         policy_.max_entries = 64;
     }
@@ -221,10 +222,11 @@ Result<OperationPage> OperationRegistry::list(
     }
 }
 
-CreateRegistry::CreateRegistry(HistoryPolicy policy) noexcept : policy_(policy) {
+CreateRegistry::CreateRegistry(HistoryPolicy policy) : policy_(policy) {
     if (policy_.max_entries == 0) {
         policy_.max_entries = 64;
     }
+    entries_.reserve(policy_.max_entries);
 }
 
 void CreateRegistry::prune(WallTime now) noexcept {
@@ -234,11 +236,11 @@ void CreateRegistry::prune(WallTime now) noexcept {
             if (now <= front.accepted_at || (now - front.accepted_at) < policy_.ttl) {
                 break;
             }
-            entries_.pop_front();
+            entries_.erase(entries_.begin());
         }
     }
     while (entries_.size() > policy_.max_entries) {
-        entries_.pop_front();
+        entries_.erase(entries_.begin());
     }
 }
 
@@ -258,18 +260,15 @@ Result<TaskId> CreateRegistry::find(
     return Status(StatusCode::NotFound, {});
 }
 
-Result<void> CreateRegistry::record(
-    std::string request_key, TaskConfig config, TaskId task_id, WallTime now) {
-    try {
-        prune(now);
-        if (entries_.size() >= policy_.max_entries) {
-            entries_.pop_front();
-        }
-        entries_.push_back(Entry{std::move(request_key), std::move(config), task_id, now});
-        return {};
-    } catch (const std::bad_alloc&) {
-        return Status(StatusCode::ResourceExhausted, {});
+void CreateRegistry::record(
+    std::string request_key, TaskConfig config, TaskId task_id, WallTime now) noexcept {
+    static_assert(std::is_nothrow_move_constructible_v<Entry>);
+    static_assert(std::is_nothrow_move_assignable_v<Entry>);
+    prune(now);
+    if (entries_.size() >= policy_.max_entries) {
+        entries_.erase(entries_.begin());
     }
+    entries_.push_back(Entry{std::move(request_key), std::move(config), task_id, now});
 }
 
 }  // namespace rodaq::task

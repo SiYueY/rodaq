@@ -302,6 +302,8 @@ add_test(NAME rodaq_abi_manifest_comparator
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/abi_manifest_test.py)
 add_test(NAME rodaq_plugin_metadata
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/plugin_metadata_test.py)
+add_test(NAME rodaq_release_package_guard
+    COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/release_package_guard_test.py)
 add_test(NAME rodaq_counter_binary_matrix
     COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/plugin/abi/run_counter_matrix.py
         --source ${PROJECT_SOURCE_DIR} --build ${PROJECT_BINARY_DIR}

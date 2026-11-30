@@ -127,6 +127,11 @@ std::optional<WallTime> parse_rfc3339_utc(std::string_view text) noexcept {
     if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
         return std::nullopt;
     }
+    constexpr int kMonthDays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    if (day > kMonthDays[month - 1] + (month == 2 && leap ? 1 : 0)) {
+        return std::nullopt;
+    }
     std::int64_t frac_ns = 0;
     if (text.size() > 20) {
         if (text[19] != '.') {

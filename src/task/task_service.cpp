@@ -23,8 +23,9 @@ namespace {
 
 bool valid_options(const task::ServiceOptions& options) {
     return !options.root.empty() && options.plugin_manager && options.create_lane &&
-           options.control_lane && options.max_tasks > 0 && options.max_tasks <= 64 &&
-           options.max_requests > 0 && options.max_requests <= 1024 &&
+           options.control_lane && options.create_lane->snapshot().worker_count == 1 &&
+           options.max_tasks > 0 && options.max_tasks <= 64 && options.max_requests > 0 &&
+           options.max_requests <= 1024 &&
            options.request_wait > std::chrono::nanoseconds::zero() &&
            options.runtime_snapshot_max_age > std::chrono::nanoseconds::zero();
 }
@@ -182,7 +183,12 @@ Result<std::unique_ptr<TaskService>> TaskService::open(task::ServiceOptions opti
             entry->config = std::make_shared<const TaskConfig>(std::move(item.active_config));
             entry->desired_state = DesiredState::Stopped;
             entry->control_generation = 1;
-            state->publish_locked(*entry);
+            auto publication =
+                task::make_task_publication(*entry, entry->config, entry->snapshot_sequence++);
+            if (!publication.ok()) {
+                return publication.status();
+            }
+            entry->published = std::move(publication).value();
             state->entries.push_back(std::move(entry));
         }
         return std::unique_ptr<TaskService>(new TaskService(std::move(state)));
@@ -252,41 +258,43 @@ Result<TaskId> TaskService::create_task(const TaskConfig& config, const RequestI
                     reply->complete(id.status());
                     return;
                 }
-                Result<task::LoadedTask> persisted(Status(StatusCode::Internal, {}));
-                {
-                    std::lock_guard<std::mutex> slock(owner->store_mutex);
-                    persisted = owner->store->create_task(id.value(), config);
-                }
-                if (!persisted.ok()) {
-                    reply->complete(persisted.status());
+                // Prepare the complete initial authority before any durable publication.
+                auto prepared = owner->store->prepare_create(id.value(), config);
+                if (!prepared.ok()) {
+                    reply->complete(prepared.status());
                     return;
                 }
                 auto entry = std::make_shared<task::TaskEntry>(owner->options->store.history);
-                entry->id = persisted.value().metadata.task_id;
-                entry->metadata = std::move(persisted.value().metadata);
+                entry->id = prepared.value().metadata.task_id;
+                entry->metadata = std::move(prepared.value().metadata);
                 entry->config =
-                    std::make_shared<const TaskConfig>(std::move(persisted.value().active_config));
-                entry->desired_state = DesiredState::Stopped;
-                entry->control_generation = 1;
-                owner->publish_locked(*entry);
-                bool published = false;
+                    std::make_shared<const TaskConfig>(std::move(prepared.value().active_config));
+                auto publication =
+                    task::make_task_publication(*entry, entry->config, entry->snapshot_sequence++);
+                if (!publication.ok()) {
+                    reply->complete(publication.status());
+                    return;
+                }
+                entry->published = std::move(publication).value();
                 {
-                    std::lock_guard<std::mutex> lock(owner->catalog_mutex);
-                    if (owner->entries.size() < owner->options->max_tasks) {
-                        owner->entries.push_back(entry);
-                        published = true;
+                    std::lock_guard<std::mutex> slock(owner->store_mutex);
+                    auto persisted = owner->store->publish_create(entry->metadata, *entry->config);
+                    if (!persisted.ok()) {
+                        reply->complete(persisted.status());
+                        return;
                     }
                 }
-                if (!published) {
-                    std::lock_guard<std::mutex> slock(owner->store_mutex);
-                    (void)owner->store->remove_task(entry->id);
-                    reply->complete(Status(StatusCode::ResourceExhausted, "Task limit reached"));
-                    return;
+                // The single Create lane is the only Catalog inserter; Retire only removes.
+                // Both vectors are reserved at open, and the request payload is already owned.
+                {
+                    std::lock_guard<std::mutex> lock(owner->catalog_mutex);
+                    owner->entries.push_back(entry);
                 }
                 {
                     std::lock_guard<std::mutex> lock(owner->create_mutex);
-                    (void)owner->create_registry.record(
-                        request.request_key, config, entry->id, run_now);
+                    owner->create_registry.record(
+                        std::move(request.request_key), std::move(config), entry->id,
+                        task::control_wall_now());
                 }
                 reply->complete(entry->id);
             } catch (const std::bad_alloc&) {

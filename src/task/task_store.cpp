@@ -361,7 +361,7 @@ Result<std::vector<LoadedTask>> TaskConfigStore::load_all() {
     }
 }
 
-Result<LoadedTask> TaskConfigStore::create_task(TaskId task_id, const TaskConfig& input) {
+Result<LoadedTask> TaskConfigStore::prepare_create(TaskId task_id, const TaskConfig& input) const {
     if (!uuid::nonzero(task_id.value)) {
         return Status(StatusCode::InvalidArgument, {});
     }
@@ -377,7 +377,18 @@ Result<LoadedTask> TaskConfigStore::create_task(TaskId task_id, const TaskConfig
             return version.status();
         }
         meta.active_config_version = std::move(version.value());
-        auto encoded_cfg = export_task_config(materialized.value(), policy_.config);
+        return LoadedTask{std::move(meta), std::move(materialized.value())};
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+}
+
+Result<void> TaskConfigStore::publish_create(const TaskMetadata& meta, const TaskConfig& config) {
+    if (create_blocked_) {
+        return Status(StatusCode::Unavailable, "Uncertain Task publication; restart required");
+    }
+    try {
+        auto encoded_cfg = export_task_config(config, policy_.config);
         if (!encoded_cfg.ok()) {
             return encoded_cfg.status();
         }
@@ -386,7 +397,7 @@ Result<LoadedTask> TaskConfigStore::create_task(TaskId task_id, const TaskConfig
             return encoded_meta.status();
         }
 
-        const std::string final_name = to_string(task_id);
+        const std::string final_name = to_string(meta.task_id);
         const std::string tmp_name = final_name + ".tmp";
         const auto tmp_dir = root_ / tmp_name;
         const auto configs_dir = tmp_dir / "configs";
@@ -437,13 +448,37 @@ Result<LoadedTask> TaskConfigStore::create_task(TaskId task_id, const TaskConfig
             cleanup_tmp();
             return Status(err == EEXIST ? StatusCode::Conflict : StatusCode::Unavailable, {});
         }
-        if (::fsync(parent.get()) != 0) {
-            return Status(StatusCode::Unavailable, {});
+        auto synced = persistence::sync_directory(root_, faults_);
+        if (!synced.ok()) {
+            // The final name already exists. Undo publication before allowing a retry.
+            // If rollback cannot be proven durable, stop further Creates until restart.
+            create_blocked_ = true;
+            if (rename_noreplace(parent.get(), final_name.c_str(), tmp_name.c_str()) == 0 &&
+                persistence::sync_directory(root_, faults_).ok()) {
+                cleanup_tmp();
+                create_blocked_ = false;
+            }
+            return Status(
+                StatusCode::Unavailable, create_blocked_
+                                             ? "Uncertain Task publication; restart required"
+                                             : "Task publication rolled back after sync failure");
         }
-        return LoadedTask{std::move(meta), std::move(materialized.value())};
+        return {};
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
     }
+}
+
+Result<LoadedTask> TaskConfigStore::create_task(TaskId task_id, const TaskConfig& input) {
+    auto prepared = prepare_create(task_id, input);
+    if (!prepared.ok()) {
+        return prepared.status();
+    }
+    auto published = publish_create(prepared.value().metadata, prepared.value().active_config);
+    if (!published.ok()) {
+        return published.status();
+    }
+    return std::move(prepared).value();
 }
 
 Result<LoadedTask> TaskConfigStore::update_config(
