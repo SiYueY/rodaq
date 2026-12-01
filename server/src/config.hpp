@@ -44,11 +44,6 @@ struct ExecutionConfig {
     std::uint32_t control_queue{64};
 };
 
-struct SecurityConfig {
-    std::filesystem::path bearer_token_file{"/etc/rodaq/server.token"};
-    bool enforce_file_permissions{true};
-};
-
 struct DownloadConfig {
     std::uint32_t workers{2};
     std::uint32_t max_concurrent{4};
@@ -65,7 +60,6 @@ struct TimeoutConfig {
 struct ServerConfig {
     HttpConfig http;
     ExecutionConfig execution;
-    SecurityConfig security;
     DownloadConfig download;
     TimeoutConfig timeouts;
     std::optional<std::filesystem::path> static_assets_root;
@@ -94,6 +88,12 @@ Result<void> validate_server_config(ServerConfig& config);
 Result<ServerConfig> parse_server_config_json(std::string_view json_text);
 
 Result<DeploymentConfig> load_deployment_config(const std::filesystem::path& path);
+
+// Defaults for the installed single-user application. Core remains responsible
+// for validating and opening existing deployment/volume authority.
+Result<DeploymentConfig> make_local_deployment(
+    const std::filesystem::path& prefix, const std::filesystem::path& data_root,
+    std::uint16_t port = 8080);
 
 Result<WebManifest> load_web_manifest(const std::filesystem::path& assets_root);
 

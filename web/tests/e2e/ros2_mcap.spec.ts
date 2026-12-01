@@ -10,7 +10,6 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
 const BUILD_DIR = path.join(REPO_ROOT, 'build/s1');
 const WEB_DIST = path.resolve(HERE, '../../dist');
-const BEARER_TOKEN = 'rodaq-ros2-mcap-e2e-bearer-0123456789abcd';
 const ROS_DOMAIN_ID = 47;
 
 function getFreePort(): Promise<number> {
@@ -57,12 +56,12 @@ function chmodRecursiveWritable(dir: string): void {
   }
 }
 
-async function waitForServerReady(baseUrl: string, token: string, getLogs: () => string): Promise<void> {
+async function waitForServerReady(baseUrl: string, getLogs: () => string): Promise<void> {
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     try {
       const res = await fetch(`${baseUrl}/api/system`, {
-        headers: { Authorization: `Bearer ${token}`, 'RoDAQ-API-Version': '2.0' },
+        headers: { 'RoDAQ-API-Version': '2.0' },
       });
       if (res.ok) {
         const body = (await res.json()) as { data?: { server_phase?: string } };
@@ -110,10 +109,6 @@ test.beforeAll(async () => {
   );
   chmodRecursiveReadOnly(pkgRoot);
 
-  const tokenFile = path.join(tmpRoot, 'server.token');
-  fs.writeFileSync(tokenFile, `${BEARER_TOKEN}\n`);
-  fs.chmodSync(tokenFile, 0o600);
-
   const port = await getFreePort();
   baseUrl = `http://127.0.0.1:${port}`;
   const depFile = path.join(tmpRoot, 'deployment.json');
@@ -126,8 +121,7 @@ test.beforeAll(async () => {
         server: {
           format_version: '1.0',
           http: { listen_address: '127.0.0.1', port, worker_threads: 2 },
-          security: { bearer_token_file: tokenFile },
-        },
+          },
         daq: {
           state_root: path.join(tmpRoot, 'state'),
           volume_root: path.join(tmpRoot, 'volume'),
@@ -223,7 +217,7 @@ test.beforeAll(async () => {
     { stdio: 'ignore' },
   );
 
-  await waitForServerReady(baseUrl, BEARER_TOKEN, () => daemonLogs);
+  await waitForServerReady(baseUrl, () => daemonLogs);
 });
 
 test.afterAll(async () => {
@@ -259,9 +253,7 @@ test('Installed rodaq + share/rodaq/web + ROS 2 Humble -> single-file MCAP real 
   const pageErrors: string[] = [];
   page.on('pageerror', (err) => pageErrors.push(err.message));
 
-  await page.goto(`${baseUrl}/login`);
-  await page.fill('input[type="password"]', BEARER_TOKEN);
-  await page.click('button[type="submit"]');
+  await page.goto(baseUrl);
   await expect(page).toHaveURL(`${baseUrl}/`);
 
   await page.click('nav a[href="/system"]');

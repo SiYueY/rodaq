@@ -13,7 +13,6 @@ const SERVER_BIN = process.env.RODAQ_SERVER_BIN ?? path.join(REPO_ROOT, 'build/s
 const FAKE_STO_PKG = path.join(REPO_ROOT, 'build/s1/plugins/fake_storage/rodaq-plugins/rodaq.fake.storage');
 const FAKE_ACQ_PKG = path.join(REPO_ROOT, 'build/s1/plugins/fake_acquisition/rodaq-plugins/rodaq.fake.acquisition');
 
-const BEARER_TOKEN = 'rodaq-e2e-local-bearer-secret-0123456789abcdef';
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -59,15 +58,12 @@ function chmodRecursiveWritable(dir: string): void {
   }
 }
 
-async function waitForServerReady(baseUrl: string, token: string): Promise<void> {
+async function waitForServerReady(baseUrl: string): Promise<void> {
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     try {
       const res = await fetch(`${baseUrl}/api/system`, {
-        headers: {
-          Authorization: `Bearer ${token}`,
-          'RoDAQ-API-Version': '2.0',
-        },
+        headers: { 'RoDAQ-API-Version': '2.0' },
       });
       if (res.ok) {
         const body = (await res.json()) as { data?: { server_phase?: string } };
@@ -104,10 +100,6 @@ test.beforeAll(async () => {
   fs.cpSync(FAKE_ACQ_PKG, path.join(pkgRoot, 'rodaq.fake.acquisition'), { recursive: true });
   chmodRecursiveReadOnly(pkgRoot);
 
-  const tokenFile = path.join(tmpRoot, 'server.token');
-  fs.writeFileSync(tokenFile, `${BEARER_TOKEN}\n`);
-  fs.chmodSync(tokenFile, 0o600);
-
   const port = await getFreePort();
   baseUrl = `http://127.0.0.1:${port}`;
   const depFile = path.join(tmpRoot, 'deployment.json');
@@ -120,7 +112,6 @@ test.beforeAll(async () => {
         server: {
           format_version: '1.0',
           http: { listen_address: '127.0.0.1', port, worker_threads: 2 },
-          security: { bearer_token_file: tokenFile },
         },
         daq: {
           state_root: path.join(tmpRoot, 'state'),
@@ -177,7 +168,7 @@ test.beforeAll(async () => {
     daemonLogs += d.toString();
   });
 
-  await waitForServerReady(baseUrl, BEARER_TOKEN);
+  await waitForServerReady(baseUrl);
 });
 
 test.afterAll(async () => {
@@ -202,7 +193,7 @@ test.afterAll(async () => {
   }
 });
 
-test('RoDAQ Web Console end-to-end operator workflow with memory-only Bearer (WEB-E2E-001..011)', async ({ page }) => {
+test('RoDAQ local Web Console opens directly without login (WEB-E2E-001..011)', async ({ page }) => {
   const pageErrors: string[] = [];
   const consoleErrors: string[] = [];
   page.on('pageerror', (err) => {
@@ -213,7 +204,6 @@ test('RoDAQ Web Console end-to-end operator workflow with memory-only Bearer (WE
       const text = msg.text();
       if (
         !text.includes('status of 400') &&
-        !text.includes('status of 401') &&
         !text.includes('status of 404')
       ) {
         consoleErrors.push(text);
@@ -221,35 +211,35 @@ test('RoDAQ Web Console end-to-end operator workflow with memory-only Bearer (WE
     }
   });
 
-  // 1. Deep-link redirect when unauthenticated -> /login?next=%2Ftasks
+  // 1. Direct deep-link access, no login route, no stored or transmitted credentials.
+  const apiRequestHeaders: Record<string, string>[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.startsWith('/api/')) {
+      apiRequestHeaders.push(request.headers());
+    }
+  });
   await page.goto(`${baseUrl}/tasks`);
-  await expect(page).toHaveURL(/\/login\?next=(?:%2F|\/)tasks/);
-
-  // 2. Wrong Bearer token fails closed with 401
-  await page.fill('input[type="password"]', 'wrong-bearer-token-0123456789abcdef012345');
-  await page.click('button[type="submit"]');
-  await expect(page.locator('[role="alert"]')).toContainText('401');
-
-  // 3. Valid Bearer token -> redirects back to /tasks; ZERO cookie/localStorage/sessionStorage leakage
-  await page.fill('input[type="password"]', BEARER_TOKEN);
-  await page.click('button[type="submit"]');
   await expect(page).toHaveURL(`${baseUrl}/tasks`);
+  await expect(page.locator('main')).toContainText('Tasks');
 
   const storageSnapshot = await page.evaluate(() => ({
     local: JSON.stringify(window.localStorage),
     session: JSON.stringify(window.sessionStorage),
     cookies: document.cookie,
   }));
-  expect(storageSnapshot.local).not.toContain(BEARER_TOKEN);
-  expect(storageSnapshot.session).not.toContain(BEARER_TOKEN);
+  expect(storageSnapshot.local).not.toContain('Authorization');
+  expect(storageSnapshot.session).not.toContain('Authorization');
   expect(storageSnapshot.cookies).toBe('');
 
-  // 4. Reload (F5) clears memory-only Bearer and returns to /login (WEB-E2E-001)
+  // Reload keeps direct application access and never prompts for credentials.
   await page.reload();
-  await expect(page).toHaveURL(/\/login/);
-  await page.fill('input[type="password"]', BEARER_TOKEN);
-  await page.click('button[type="submit"]');
   await expect(page).toHaveURL(`${baseUrl}/tasks`);
+  await expect(page.locator('main')).toContainText('Tasks');
+  expect(apiRequestHeaders.length).toBeGreaterThan(0);
+  for (const headers of apiRequestHeaders) {
+    expect(headers.authorization).toBeUndefined();
+    expect(headers.cookie).toBeUndefined();
+  }
 
   // 5. Overview zero-task healthy state & System Capabilities matrix
   await page.click('nav a[href="/"]');
@@ -306,7 +296,7 @@ test('RoDAQ Web Console end-to-end operator workflow with memory-only Bearer (WE
   await page.click('button:has-text("Lookup")');
   await expect(page.locator('main')).toContainText('Not found or expired');
 
-  // 9. Data page -> Detail -> Bearer authenticated download
+  // 9. Data page -> Detail -> same-origin download without credentials
   await page.click('nav a[href="/data"]');
   await expect(page).toHaveURL(`${baseUrl}/data`);
   await expect(page.locator('table tbody tr').first()).toContainText('fake', { timeout: 10_000 });
@@ -342,11 +332,11 @@ test('RoDAQ Web Console end-to-end operator workflow with memory-only Bearer (WE
   await page.locator('[role="dialog"] button:has-text("Reset Task")').click();
   await expect(page.locator('main')).toContainText('reset', { timeout: 10_000 });
 
-  // 12. Sign Out clears memory Bearer -> returns to /login
-  await page.click('button:has-text("Sign Out")');
-  await expect(page).toHaveURL(/\/login/);
+  // 12. No login route exists; the local application remains directly accessible.
+  await page.goto(`${baseUrl}/login`);
+  await expect(page.locator('main')).toContainText('Page Not Found');
   await page.goto(`${baseUrl}/tasks`);
-  await expect(page).toHaveURL(/\/login\?next=(?:%2F|\/)tasks/);
+  await expect(page).toHaveURL(`${baseUrl}/tasks`);
 
   expect(pageErrors, `Unexpected uncaught page errors: ${pageErrors.join('; ')}`).toEqual([]);
   expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join('; ')}`).toEqual([]);

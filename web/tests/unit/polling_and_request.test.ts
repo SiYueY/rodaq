@@ -135,28 +135,28 @@ describe('usePolling scheduler and generation isolation (WEB-E2E-007)', () => {
     vi.useRealTimers();
   });
 
-  it('stops polling immediately on 401 unauthenticated', async () => {
+  it('stops polling immediately when the local request boundary rejects the Origin', async () => {
     vi.useFakeTimers();
     let calls = 0;
     const handle = usePolling<string>({
-      resourceKey: 'auth-check',
+      resourceKey: 'origin-check',
       enabled: () => true,
       fetcher: async () => {
         calls += 1;
         throw new ApiFailure({
-          message: 'Unauthorized',
-          httpStatus: 401,
-          requestId: 'req-401',
+          message: 'Forbidden origin',
+          httpStatus: 403,
+          requestId: 'req-403',
           retryAfterMs: null,
           apiError: {
-            code: 'unauthenticated',
-            message: 'login required',
+            code: 'forbidden',
+            message: 'origin not allowed',
             retryability: 'never',
             failure_domain: 'request',
             data_impact: 'none',
             details: [],
           },
-          kind: 'unauthenticated',
+          kind: 'forbidden',
         });
       },
       foregroundMs: 500,

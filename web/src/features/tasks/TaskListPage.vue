@@ -5,14 +5,14 @@ import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { PageData, TaskSummaryData } from '../../api/generated';
 import { ApiFailure } from '../../api/errors';
 import { usePolling } from '../../composables/usePolling';
-import { useSessionStore } from '../../composables/useSession';
+import { useAppStore } from '../../composables/useApp';
 import { useTaskMutation } from './useTaskMutation';
 import StatusBadge from '../../components/StatusBadge.vue';
 import FreshnessBadge from '../../components/FreshnessBadge.vue';
 import ErrorPanel from '../../components/ErrorPanel.vue';
 import DataTable, { type TableColumn } from '../../components/DataTable.vue';
 
-const session = useSessionStore();
+const app = useAppStore();
 const router = useRouter();
 const mutation = useTaskMutation();
 
@@ -28,9 +28,9 @@ let clockTimer: ReturnType<typeof globalThis.setInterval> | null = null;
 
 const tasksPoll = usePolling<PageData<TaskSummaryData>>({
   resourceKey: 'tasks.list',
-  enabled: () => session.lifecycle === 'AuthenticatedReady',
+  enabled: () => app.lifecycle === 'Ready',
   fetcher: (signal) =>
-    session.api.request<PageData<TaskSummaryData>>({
+    app.api.request<PageData<TaskSummaryData>>({
       method: 'GET',
       path: '/api/tasks',
       query: { cursor: currentCursor.value, limit: '50' },
@@ -40,7 +40,7 @@ const tasksPoll = usePolling<PageData<TaskSummaryData>>({
   foregroundMs: 2_000,
   hiddenMs: 10_000,
   maxBackoffMs: 15_000,
-  getFloorMs: () => session.pollingFloorMs,
+  getFloorMs: () => app.pollingFloorMs,
 });
 
 const columns: TableColumn[] = [

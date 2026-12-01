@@ -131,7 +131,7 @@ export function usePolling<T>(options: PollingOptions<T>): PollingHandle<T> {
       state.error = failure;
       state.phase = state.data !== null ? 'stale' : 'error';
 
-      if (failure.kind === 'unauthenticated' || failure.kind === 'api_incompatible') {
+      if (failure.kind === 'forbidden' || failure.kind === 'api_incompatible') {
         stop();
         return;
       }

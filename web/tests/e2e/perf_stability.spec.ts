@@ -15,7 +15,6 @@ const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
 const BUILD_DIR = path.join(REPO_ROOT, 'build/s1');
 const WEB_DIST = path.resolve(HERE, '../../dist');
-const BEARER_TOKEN = 'rodaq-perf-e2e-bearer-secret-0123456789abcd';
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -61,12 +60,12 @@ function chmodRecursiveWritable(dir: string): void {
   }
 }
 
-async function waitForServerReady(baseUrl: string, token: string): Promise<void> {
+async function waitForServerReady(baseUrl: string): Promise<void> {
   const deadline = Date.now() + 15_000;
   while (Date.now() < deadline) {
     try {
       const res = await fetch(`${baseUrl}/api/system`, {
-        headers: { Authorization: `Bearer ${token}`, 'RoDAQ-API-Version': '2.0' },
+        headers: { 'RoDAQ-API-Version': '2.0' },
       });
       if (res.ok) {
         const body = (await res.json()) as { data?: { server_phase?: string } };
@@ -106,10 +105,6 @@ test.beforeAll(async () => {
   );
   chmodRecursiveReadOnly(pkgRoot);
 
-  const tokenFile = path.join(tmpRoot, 'server.token');
-  fs.writeFileSync(tokenFile, `${BEARER_TOKEN}\n`);
-  fs.chmodSync(tokenFile, 0o600);
-
   const port = await getFreePort();
   baseUrl = `http://127.0.0.1:${port}`;
   const depFile = path.join(tmpRoot, 'deployment.json');
@@ -121,7 +116,6 @@ test.beforeAll(async () => {
       server: {
         format_version: '1.0',
         http: { listen_address: '127.0.0.1', port, worker_threads: 2 },
-        security: { bearer_token_file: tokenFile },
       },
       daq: {
         state_root: path.join(tmpRoot, 'state'),
@@ -173,7 +167,7 @@ test.beforeAll(async () => {
     ],
     { stdio: 'ignore' },
   );
-  await waitForServerReady(baseUrl, BEARER_TOKEN);
+  await waitForServerReady(baseUrl);
 });
 
 test.afterAll(async () => {
@@ -196,7 +190,6 @@ test('1280x720 sustained 1 Hz multi-stream runtime polling keeps bounded DOM and
   const createRes = await fetch(`${baseUrl}/api/tasks`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${BEARER_TOKEN}`,
       'RoDAQ-API-Version': '2.0',
       'Content-Type': 'application/json',
       'Idempotency-Key': 'perf-create-1',
@@ -236,7 +229,6 @@ test('1280x720 sustained 1 Hz multi-stream runtime polling keeps bounded DOM and
   const startRes = await fetch(`${baseUrl}/api/tasks/${created.task_id}/operations`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${BEARER_TOKEN}`,
       'RoDAQ-API-Version': '2.0',
       'Content-Type': 'application/json',
       'Idempotency-Key': 'perf-start-1',
@@ -245,9 +237,7 @@ test('1280x720 sustained 1 Hz multi-stream runtime polling keeps bounded DOM and
   });
   expect(startRes.status).toBe(202);
 
-  await page.goto(`${baseUrl}/login`);
-  await page.fill('input[type="password"]', BEARER_TOKEN);
-  await page.click('button[type="submit"]');
+  await page.goto(baseUrl);
   await expect(page).toHaveURL(`${baseUrl}/`);
 
   await page.click('nav a[href="/tasks"]');

@@ -56,9 +56,6 @@ export function classifyFailureKind(
   if (apiError?.code === 'unsupported_api_version') {
     return 'api_incompatible';
   }
-  if (httpStatus === 401) {
-    return 'unauthenticated';
-  }
   if (httpStatus === 403) {
     return 'forbidden';
   }

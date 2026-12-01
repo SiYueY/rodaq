@@ -3,7 +3,7 @@ import { mount } from '@vue/test-utils';
 import { defineComponent, h } from 'vue';
 import { expect, it, vi } from 'vitest';
 import type { DataFileInfo } from '../../src/api/generated';
-import { SESSION_STORE_KEY, type SessionStore } from '../../src/composables/useSession';
+import { APP_STORE_KEY, type AppStore } from '../../src/composables/useApp';
 import { useDataDownload } from '../../src/features/data/useDataDownload';
 
 const file: DataFileInfo = {
@@ -12,8 +12,8 @@ const file: DataFileInfo = {
 };
 
 function setup() {
-  const head = vi.fn<SessionStore['api']['head']>();
-  const request = vi.fn<SessionStore['api']['download']>();
+  const head = vi.fn<AppStore['api']['head']>();
+  const request = vi.fn<AppStore['api']['download']>();
   let download!: ReturnType<typeof useDataDownload>;
   const wrapper = mount(defineComponent({
     setup() {
@@ -21,8 +21,8 @@ function setup() {
       return () => h('div');
     },
   }), {
-    global: { provide: { [SESSION_STORE_KEY as symbol]: {
-      authenticated: true, api: { head, download: request },
+    global: { provide: { [APP_STORE_KEY as symbol]: {
+      lifecycle: 'Ready', api: { head, download: request },
     } } },
   });
   return { download, head, request, wrapper };

@@ -2,13 +2,13 @@ import { createApp } from 'vue';
 import './styles/tokens.css';
 import './styles/app.css';
 import App from './App.vue';
-import { createSessionStore, SESSION_STORE_KEY } from './composables/useSession';
+import { createAppStore, APP_STORE_KEY } from './composables/useApp';
 import { createAppRouter } from './router';
 
-const session = createSessionStore();
-const router = createAppRouter(session);
+const appStore = createAppStore();
+const router = createAppRouter();
 
-const app = createApp(App);
-app.provide(SESSION_STORE_KEY, session);
-app.use(router);
-app.mount('#app');
+const vueApp = createApp(App);
+vueApp.provide(APP_STORE_KEY, appStore);
+vueApp.use(router);
+vueApp.mount('#app');

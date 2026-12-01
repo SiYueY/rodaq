@@ -12,7 +12,7 @@ import type {
 import { isTerminalOperationState } from '../../api/types';
 import { usePolling } from '../../composables/usePolling';
 import { useRequest } from '../../composables/useRequest';
-import { useSessionStore } from '../../composables/useSession';
+import { useAppStore } from '../../composables/useApp';
 import { formatTimestampUtc } from '../../format/time';
 import { useTaskMutation } from './useTaskMutation';
 import StatusBadge from '../../components/StatusBadge.vue';
@@ -28,7 +28,7 @@ type TabKey = 'overview' | 'streams' | 'operations' | 'configuration' | 'data';
 
 const route = useRoute();
 const router = useRouter();
-const session = useSessionStore();
+const app = useAppStore();
 const mutation = useTaskMutation();
 
 const taskId = computed(() => String(route.params.taskId ?? ''));
@@ -49,9 +49,9 @@ let clockTimer: ReturnType<typeof globalThis.setInterval> | null = null;
 
 const taskPoll = usePolling<TaskData>({
   resourceKey: 'task.detail',
-  enabled: () => session.lifecycle === 'AuthenticatedReady' && taskId.value.length > 0,
+  enabled: () => app.lifecycle === 'Ready' && taskId.value.length > 0,
   fetcher: (signal) =>
-    session.api.request<TaskData>({
+    app.api.request<TaskData>({
       method: 'GET',
       path: `/api/tasks/${encodeURIComponent(taskId.value)}`,
       timeoutMs: CLIENT_TIMEOUTS.query,
@@ -60,14 +60,14 @@ const taskPoll = usePolling<TaskData>({
   foregroundMs: 1_000,
   hiddenMs: 5_000,
   maxBackoffMs: 10_000,
-  getFloorMs: () => session.pollingFloorMs,
+  getFloorMs: () => app.pollingFloorMs,
 });
 
 const runtimePoll = usePolling<TaskRuntimeData>({
   resourceKey: 'task.runtime',
-  enabled: () => session.lifecycle === 'AuthenticatedReady' && taskId.value.length > 0,
+  enabled: () => app.lifecycle === 'Ready' && taskId.value.length > 0,
   fetcher: (signal) =>
-    session.api.request<TaskRuntimeData>({
+    app.api.request<TaskRuntimeData>({
       method: 'GET',
       path: `/api/tasks/${encodeURIComponent(taskId.value)}/runtime`,
       timeoutMs: CLIENT_TIMEOUTS.query,
@@ -76,7 +76,7 @@ const runtimePoll = usePolling<TaskRuntimeData>({
   foregroundMs: 1_000,
   hiddenMs: 5_000,
   maxBackoffMs: 10_000,
-  getFloorMs: () => session.pollingFloorMs,
+  getFloorMs: () => app.pollingFloorMs,
 });
 
 // Strictly match current route taskId so route A -> B transitions NEVER expose A's stale snapshot
@@ -95,11 +95,11 @@ const trackedOpId = computed(() => activePendingOpId.value ?? task.value?.curren
 const currentOpPoll = usePolling<OperationData>({
   resourceKey: 'task.current_op',
   enabled: () =>
-    session.lifecycle === 'AuthenticatedReady' && task.value !== null && trackedOpId.value !== null,
+    app.lifecycle === 'Ready' && task.value !== null && trackedOpId.value !== null,
   fetcher: async (signal) => {
     const targetTaskId = taskId.value;
     const isCurrent = mutation.captureScope();
-    const op = await session.api.request<OperationData>({
+    const op = await app.api.request<OperationData>({
       method: 'GET',
       path: `/api/tasks/${encodeURIComponent(targetTaskId)}/operations/${encodeURIComponent(trackedOpId.value!)}`,
       timeoutMs: CLIENT_TIMEOUTS.query,
@@ -120,11 +120,11 @@ const currentOpPoll = usePolling<OperationData>({
   foregroundMs: 500,
   hiddenMs: 5_000,
   maxBackoffMs: 10_000,
-  getFloorMs: () => session.pollingFloorMs,
+  getFloorMs: () => app.pollingFloorMs,
 });
 
 const opsReq = useRequest<OperationPageData>((signal) =>
-  session.api.request<OperationPageData>({
+  app.api.request<OperationPageData>({
     method: 'GET',
     path: `/api/tasks/${encodeURIComponent(taskId.value)}/operations`,
     query: { cursor: opCursor.value, limit: '50' },
@@ -134,7 +134,7 @@ const opsReq = useRequest<OperationPageData>((signal) =>
 );
 
 const configReq = useRequest((signal) =>
-  session.api.requestRawConfig(`/api/tasks/${encodeURIComponent(taskId.value)}/config`, signal),
+  app.api.requestRawConfig(`/api/tasks/${encodeURIComponent(taskId.value)}/config`, signal),
 );
 
 const isTaskNotFound = computed(

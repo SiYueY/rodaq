@@ -1,6 +1,5 @@
 #include "api/json_codec.hpp"
 #include "config.hpp"
-#include "security/auth.hpp"
 #include "server_app.hpp"
 
 #include <arpa/inet.h>
@@ -247,13 +246,6 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
             << R"({"web_build_id":"test-1","api_major":2,"api_minor_min":0})";
     }
 
-    const std::string bearer_tok = "rodaq_local_bearer_secret_with_256bit_entropy_0001";
-    const fs::path token_file = root / "server.token";
-    {
-        std::ofstream(token_file) << bearer_tok << "\n";
-        ASSERT_EQ(::chmod(token_file.c_str(), 0600), 0);
-    }
-
     // 1. Open real DaqRuntime synchronously BEFORE ServerApp starts Ready.
     rodaq::DaqOpenOptions daq_opts;
     daq_opts.state_root = root / "state";
@@ -309,7 +301,6 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
     srv_cfg.http.listen_address = "127.0.0.1";
     srv_cfg.http.port = port;
     srv_cfg.http.worker_threads = 2;
-    srv_cfg.security.bearer_token_file = token_file;
     srv_cfg.download.chunk_bytes = 65536;
     srv_cfg.download.max_bytes_in_flight = 131072;
     srv_cfg.static_assets_root = root / "web";
@@ -339,29 +330,29 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
         }
     } shutdown_guard{&server, runtime.value().get(), false};
 
-    const std::vector<std::pair<std::string, std::string>> hdrs = {
-        {"Authorization", "Bearer " + bearer_tok}, {"RoDAQ-API-Version", "2.0"}};
+    const std::vector<std::pair<std::string, std::string>> hdrs = {{"RoDAQ-API-Version", "2.0"}};
 
-    // 2. Host, Origin, API version, Bearer auth, and absence of /api/session.
+    // 2. Host, Origin, API version, direct local access, and absence of /api/session.
     EXPECT_EQ(
         send_http_request(port, "GET", "/api/system", {{"Host", "evil.example:8080"}}, "", true)
             .status,
         403);
+    EXPECT_EQ(send_http_request(port, "GET", "/api/system").status, 400);
     EXPECT_EQ(
-        send_http_request(port, "GET", "/api/system", {{"Authorization", "Bearer " + bearer_tok}})
-            .status,
-        400);
+        send_http_request(port, "GET", "/api/system", {{"RoDAQ-API-Version", "1.0"}}).status, 400);
+    const auto no_auth =
+        send_http_request(port, "GET", "/api/system", {{"RoDAQ-API-Version", "2.0"}});
+    EXPECT_EQ(no_auth.status, 200);
+    EXPECT_TRUE(nlohmann::json::parse(no_auth.body).contains("data"));
     EXPECT_EQ(
         send_http_request(
             port, "GET", "/api/system",
-            {{"Authorization", "Bearer " + bearer_tok}, {"RoDAQ-API-Version", "1.0"}})
+            {{"RoDAQ-API-Version", "2.0"}, {"Origin", "http://evil.example"}})
             .status,
-        400);
-    EXPECT_EQ(
-        send_http_request(port, "GET", "/api/system", {{"RoDAQ-API-Version", "2.0"}}).status, 401);
+        403);
     EXPECT_EQ(send_http_request(port, "POST", "/api/session", hdrs).status, 404);
 
-    // Mismatched Origin rejected 403 even with valid Bearer.
+    // Mismatched Origin rejected 403 without authentication.
     auto bad_origin = hdrs;
     bad_origin.push_back({"Origin", "http://evil.example"});
     bad_origin.push_back({"Content-Type", "application/json"});
@@ -376,6 +367,7 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
     ASSERT_EQ(sys_resp.status, 200);
     EXPECT_EQ(sys_resp.header("rodaq-api-version"), "2.0");
     EXPECT_FALSE(sys_resp.header("rodaq-request-id").empty());
+    EXPECT_TRUE(sys_resp.header("access-control-allow-origin").empty());
     const auto sys_data = nlohmann::json::parse(sys_resp.body)["data"];
     EXPECT_EQ(sys_data["server_phase"], "ready");
     EXPECT_FALSE(sys_data.contains("recovery"));
@@ -544,7 +536,6 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
         ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
         const std::string raw_req = "GET " + download_url +
                                     " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
-                                    "\r\nAuthorization: Bearer " + bearer_tok +
                                     "\r\nRoDAQ-API-Version: 2.0\r\nConnection: close\r\n\r\n";
         (void)::send(fd, raw_req.data(), raw_req.size(), 0);
         char tiny[32];
@@ -624,13 +615,6 @@ TEST(
             << R"({"web_build_id":"daemon-1","api_major":2,"api_minor_min":0})";
     }
 
-    const std::string bearer_tok = "rodaq-daemon-bearer-secret-0123456789abcdef";
-    const fs::path token_file = root / "server.token";
-    {
-        std::ofstream(token_file) << bearer_tok << "\n";
-        ::chmod(token_file.c_str(), 0600);
-    }
-
     const std::uint16_t port = pick_free_loopback_port();
     const fs::path dep_file = root / "deployment.json";
     auto write_deployment = [&](const std::string& open_mode) {
@@ -639,8 +623,7 @@ TEST(
             {"static_assets_root", (root / "web").string()},
             {"server",
              {{"format_version", "1.0"},
-              {"http", {{"listen_address", "127.0.0.1"}, {"port", port}, {"worker_threads", 2}}},
-              {"security", {{"bearer_token_file", token_file.string()}}}}},
+              {"http", {{"listen_address", "127.0.0.1"}, {"port", port}, {"worker_threads", 2}}}}},
             {"daq",
              {{"state_root", (root / "state").string()},
               {"volume_root", (root / "volume").string()},
@@ -674,8 +657,7 @@ TEST(
                   "qualified"}}}}}}}.dump(2);
     };
 
-    const std::vector<std::pair<std::string, std::string>> hdrs = {
-        {"Authorization", "Bearer " + bearer_tok}, {"RoDAQ-API-Version", "2.0"}};
+    const std::vector<std::pair<std::string, std::string>> hdrs = {{"RoDAQ-API-Version", "2.0"}};
 
     auto spawn_daemon = [&]() -> pid_t {
         const pid_t pid = ::fork();

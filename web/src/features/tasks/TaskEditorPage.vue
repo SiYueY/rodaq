@@ -4,7 +4,7 @@ import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { PortablePipelineConfig, PortableTaskConfig, TaskData } from '../../api/generated';
 import { ApiFailure } from '../../api/errors';
-import { useSessionStore } from '../../composables/useSession';
+import { useAppStore } from '../../composables/useApp';
 import {
   buildDefaultRos2Config,
   buildQualifiedMcapConfig,
@@ -23,7 +23,7 @@ import ErrorPanel from '../../components/ErrorPanel.vue';
 
 const route = useRoute();
 const router = useRouter();
-const session = useSessionStore();
+const app = useAppStore();
 const mutation = useTaskMutation();
 
 const taskId = computed(() => (route.params.taskId ? String(route.params.taskId) : null));
@@ -32,7 +32,7 @@ const mode = computed<'create' | 'configure'>(() => (taskId.value ? 'configure' 
 const originalConfig = ref<PortableTaskConfig | null>(null);
 const baseConfigVersion = ref<string | null>(null);
 const baseControlGeneration = ref<string | null>(null);
-const draft = ref<PortableTaskConfig>(createDefaultTaskDraft(session.capabilities));
+const draft = ref<PortableTaskConfig>(createDefaultTaskDraft(app.capabilities));
 const dirty = ref(false);
 const loading = ref(false);
 const loadError = ref<ApiFailure | null>(null);
@@ -44,8 +44,8 @@ const acqRawJson = ref<Record<number, string>>({});
 const stoRawJson = ref<Record<number, string>>({});
 const rawJsonParseErrors = ref<Record<string, string>>({});
 
-const acqBackends = computed(() => eligibleBackendsForRole(session.capabilities, 'acquisition'));
-const stoBackends = computed(() => eligibleBackendsForRole(session.capabilities, 'storage'));
+const acqBackends = computed(() => eligibleBackendsForRole(app.capabilities, 'acquisition'));
+const stoBackends = computed(() => eligibleBackendsForRole(app.capabilities, 'storage'));
 const diffSummary = computed(() => computeIdentityDiff(originalConfig.value, draft.value));
 
 function parseOptionalPositiveInt(raw: string): number | null {
@@ -110,7 +110,7 @@ function onPluginChange(pIdx: number, role: 'acquisition' | 'storage'): void {
 
 function addPipeline(): void {
   dirty.value = true;
-  const template = createDefaultTaskDraft(session.capabilities).pipelines[0];
+  const template = createDefaultTaskDraft(app.capabilities).pipelines[0];
   draft.value.pipelines.push(template);
   syncRawBuffersFromDraft();
 }
@@ -254,12 +254,12 @@ async function loadExistingForConfigure(): Promise<void> {
   conflictError.value = null;
   try {
     const [taskSnap, cfgExport] = await Promise.all([
-      session.api.request<TaskData>({
+      app.api.request<TaskData>({
         method: 'GET',
         path: `/api/tasks/${encodeURIComponent(taskId.value)}`,
         timeoutMs: CLIENT_TIMEOUTS.query,
       }),
-      session.api.requestRawConfig(`/api/tasks/${encodeURIComponent(taskId.value)}/config`),
+      app.api.requestRawConfig(`/api/tasks/${encodeURIComponent(taskId.value)}/config`),
     ]);
     baseConfigVersion.value = taskSnap.config_version;
     baseControlGeneration.value = taskSnap.control_generation;
@@ -282,7 +282,7 @@ async function submit(): Promise<void> {
   if (!parseRawPluginConfigs()) {
     return;
   }
-  validationIssues.value = validateTaskDraft(draft.value, session.capabilities);
+  validationIssues.value = validateTaskDraft(draft.value, app.capabilities);
   if (validationIssues.value.length > 0) {
     return;
   }
@@ -334,13 +334,13 @@ onBeforeRouteLeave(() => {
 
 onMounted(async () => {
   window.addEventListener('beforeunload', handleBeforeUnload);
-  if (!session.capabilities && session.lifecycle === 'AuthenticatedReady') {
-    await session.refreshCapabilities();
+  if (!app.capabilities && app.lifecycle === 'Ready') {
+    await app.refreshCapabilities();
   }
   if (mode.value === 'configure') {
     await loadExistingForConfigure();
   } else {
-    draft.value = createDefaultTaskDraft(session.capabilities);
+    draft.value = createDefaultTaskDraft(app.capabilities);
     syncRawBuffersFromDraft();
   }
 });
@@ -510,7 +510,7 @@ onBeforeUnmount(() => {
             <label :for="`profile-${pIdx}`">Resource Profile</label>
             <select :id="`profile-${pIdx}`" v-model="p.resource_profile">
               <option
-                v-for="prof in session.capabilities?.resource_profiles ?? [{ name: p.resource_profile }]"
+                v-for="prof in app.capabilities?.resource_profiles ?? [{ name: p.resource_profile }]"
                 :key="prof.name"
                 :value="prof.name"
               >
@@ -522,7 +522,7 @@ onBeforeUnmount(() => {
             <label :for="`root-${pIdx}`">Output Root</label>
             <select :id="`root-${pIdx}`" v-model="p.output_root">
               <option
-                v-for="r in session.capabilities?.output_roots ?? [{ name: p.output_root }]"
+                v-for="r in app.capabilities?.output_roots ?? [{ name: p.output_root }]"
                 :key="r.name"
                 :value="r.name"
               >

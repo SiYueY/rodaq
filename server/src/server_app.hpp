@@ -63,7 +63,7 @@ struct ServerServices {
     std::shared_ptr<void> lifetime_pin;
 };
 
-// Owns Drogon HTTP listener, BearerAuthenticator, ControlExecutor,
+// Owns Drogon HTTP listener, ControlExecutor,
 // DownloadRegistry, StaticAssetService, and ordered shutdown.
 class ServerApp {
 public:

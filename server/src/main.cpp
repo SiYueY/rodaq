@@ -3,6 +3,8 @@
 
 #include <atomic>
 #include <chrono>
+#include <charconv>
+#include <sys/stat.h>
 #include <csignal>
 #include <cstdlib>
 #include <filesystem>
@@ -21,7 +23,8 @@ std::atomic<bool> g_stop_requested{false};
 void handle_signal(int) noexcept { g_stop_requested.store(true, std::memory_order_release); }
 
 void print_usage() {
-    std::cerr << "Usage: rodaq --config /absolute/path/to/deployment.json [--assets "
+    std::cerr << "Usage: rodaq [--data-root /absolute/path] [--port 8080]\n"
+                 "       rodaq --config /absolute/path/to/deployment.json [--assets "
                  "/absolute/path/to/web]\n";
 }
 
@@ -30,12 +33,28 @@ void print_usage() {
 int main(int argc, char** argv) {
     std::filesystem::path config_path;
     std::filesystem::path assets_override;
+    std::filesystem::path data_root;
+    std::uint16_t port = 8080;
+    bool port_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if ((arg == "--config" || arg == "--deployment") && i + 1 < argc) {
             config_path = argv[++i];
         } else if (arg == "--assets" && i + 1 < argc) {
             assets_override = argv[++i];
+        } else if (arg == "--data-root" && i + 1 < argc) {
+            data_root = argv[++i];
+        } else if (arg == "--port" && i + 1 < argc) {
+            const std::string raw = argv[++i];
+            unsigned value = 0;
+            const auto parsed = std::from_chars(raw.data(), raw.data() + raw.size(), value);
+            if (parsed.ec != std::errc{} || parsed.ptr != raw.data() + raw.size() || value == 0 ||
+                value > 65535) {
+                std::cerr << "Invalid HTTP port\n";
+                return 2;
+            }
+            port = static_cast<std::uint16_t>(value);
+            port_set = true;
         } else if (arg == "--help" || arg == "-h") {
             print_usage();
             return 0;
@@ -45,7 +64,8 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
-    if (config_path.empty()) {
+    if ((!config_path.empty() && (!data_root.empty() || port_set)) ||
+        (config_path.empty() && !assets_override.empty())) {
         print_usage();
         return 2;
     }
@@ -60,7 +80,28 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    auto dep = rodaq::server::load_deployment_config(config_path);
+    auto dep = [&]() -> rodaq::Result<rodaq::server::DeploymentConfig> {
+        if (!config_path.empty()) {
+            return rodaq::server::load_deployment_config(config_path);
+        }
+        if (data_root.empty()) {
+            const char* home = std::getenv("HOME");
+            if (!home || !*home) {
+                return rodaq::Status(
+                    rodaq::StatusCode::InvalidArgument, "HOME is not set; specify --data-root");
+            }
+            data_root = std::filesystem::path(home) / ".local/share/rodaq";
+        }
+        std::error_code ec;
+        const auto executable = std::filesystem::read_symlink("/proc/self/exe", ec);
+        if (ec) {
+            return rodaq::Status(
+                rodaq::StatusCode::Unavailable, "cannot locate installed executable");
+        }
+        ::umask(0077);
+        return rodaq::server::make_local_deployment(
+            executable.parent_path().parent_path(), data_root, port);
+    }();
     if (!dep.ok()) {
         RODAQ_LOG_ERROR("deployment config error: {}", dep.status().message());
         (void)rodaq::logging::shutdown();
@@ -96,6 +137,7 @@ int main(int argc, char** argv) {
     services.lifetime_pin = runtime;
 
     const auto shutdown_budget = dep.value().server.timeouts.shutdown;
+    const auto http = dep.value().server.http;
     auto ensure_server_quiescent_or_exit = [&](const char* phase_label,
                                                std::chrono::steady_clock::time_point deadline) {
         auto srv_sd = server.shutdown(deadline);
@@ -118,6 +160,10 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    const auto address = http.listen_address.find(':') != std::string::npos
+                             ? "[" + http.listen_address + "]"
+                             : http.listen_address;
+    std::cout << "RoDAQ: http://" << address << ":" << http.port << std::endl;
     std::atomic<bool> stop_observe{false};
     std::thread observe_thread([&] {
         while (!stop_observe.load(std::memory_order_acquire)) {

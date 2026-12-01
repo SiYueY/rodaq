@@ -4,7 +4,7 @@ import { RouterLink } from 'vue-router';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { PageData, SystemData, TaskSummaryData } from '../../api/generated';
 import { usePolling } from '../../composables/usePolling';
-import { useSessionStore } from '../../composables/useSession';
+import { useAppStore } from '../../composables/useApp';
 import { formatIecBytes, formatRatePerSec } from '../../format/decimal';
 import { formatDurationMs } from '../../format/time';
 import StatusBadge from '../../components/StatusBadge.vue';
@@ -12,7 +12,7 @@ import FreshnessBadge from '../../components/FreshnessBadge.vue';
 import ErrorPanel from '../../components/ErrorPanel.vue';
 import DataTable, { type TableColumn } from '../../components/DataTable.vue';
 
-const session = useSessionStore();
+const app = useAppStore();
 const nowMs = ref(Date.now());
 const cursorStack = ref<(string | undefined)[]>([undefined]);
 const currentCursor = computed(() => cursorStack.value[cursorStack.value.length - 1]);
@@ -21,28 +21,28 @@ let clockTimer: ReturnType<typeof globalThis.setInterval> | null = null;
 
 const systemPoll = usePolling<SystemData>({
   resourceKey: 'overview.system',
-  enabled: () => session.lifecycle === 'AuthenticatedReady',
+  enabled: () => app.lifecycle === 'Ready',
   fetcher: async (signal) => {
-    const sys = await session.api.request<SystemData>({
+    const sys = await app.api.request<SystemData>({
       method: 'GET',
       path: '/api/system',
-      timeoutMs: CLIENT_TIMEOUTS.sessionOrSystem,
+      timeoutMs: CLIENT_TIMEOUTS.system,
       signal,
     });
-    session.updateServerPhaseFromSystem(sys);
+    app.updateServerPhaseFromSystem(sys);
     return sys;
   },
   foregroundMs: 2_000,
   hiddenMs: 10_000,
   maxBackoffMs: 15_000,
-  getFloorMs: () => session.pollingFloorMs,
+  getFloorMs: () => app.pollingFloorMs,
 });
 
 const tasksPoll = usePolling<PageData<TaskSummaryData>>({
   resourceKey: 'overview.tasks',
-  enabled: () => session.lifecycle === 'AuthenticatedReady',
+  enabled: () => app.lifecycle === 'Ready',
   fetcher: (signal) =>
-    session.api.request<PageData<TaskSummaryData>>({
+    app.api.request<PageData<TaskSummaryData>>({
       method: 'GET',
       path: '/api/tasks',
       query: { cursor: currentCursor.value, limit: '50' },
@@ -52,7 +52,7 @@ const tasksPoll = usePolling<PageData<TaskSummaryData>>({
   foregroundMs: 1_000,
   hiddenMs: 5_000,
   maxBackoffMs: 10_000,
-  getFloorMs: () => session.pollingFloorMs,
+  getFloorMs: () => app.pollingFloorMs,
 });
 
 const taskColumns: TableColumn[] = [
@@ -68,7 +68,7 @@ const taskColumns: TableColumn[] = [
 ];
 
 const tasks = computed(() => tasksPoll.state.data?.items ?? []);
-const system = computed(() => systemPoll.state.data ?? session.systemSnapshot);
+const system = computed(() => systemPoll.state.data ?? app.systemSnapshot);
 
 const issues = computed(() => {
   const list: { tone: 'warning' | 'danger'; text: string }[] = [];

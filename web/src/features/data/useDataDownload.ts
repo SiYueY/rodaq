@@ -1,7 +1,7 @@
 import { onScopeDispose, ref, watch } from 'vue';
 import type { DataFileInfo } from '../../api/generated';
 import { ApiFailure } from '../../api/errors';
-import { useSessionStore } from '../../composables/useSession';
+import { useAppStore } from '../../composables/useApp';
 
 const MAX_BUFFERED_BYTES = 8 * 1024 * 1024;
 
@@ -32,7 +32,7 @@ function saveSmallFile(blob: Blob, name: string): void {
 }
 
 export function useDataDownload() {
-  const session = useSessionStore();
+  const app = useAppStore();
   const busyFileId = ref<string | null>(null);
   const error = ref<ApiFailure | null>(null);
   const notice = ref<string | null>(null);
@@ -45,8 +45,8 @@ export function useDataDownload() {
     previous?.abort();
   }
 
-  watch(() => session.authenticated, (authenticated) => {
-    if (!authenticated) abortPreflight();
+  watch(() => app.lifecycle, (lifecycle) => {
+    if (lifecycle !== 'Ready') abortPreflight();
   }, { flush: 'sync' });
   onScopeDispose(abortPreflight);
 
@@ -74,7 +74,7 @@ export function useDataDownload() {
         ? await picker?.call(window, { suggestedName: file.display_name })
         : undefined;
       signal.throwIfAborted();
-      const head = await session.api.head(file.download_url, signal);
+      const head = await app.api.head(file.download_url, signal);
       signal.throwIfAborted();
       const length = head.contentLength === null ? NaN : Number(head.contentLength);
       if (!Number.isSafeInteger(length) || length < 0 || length !== file.size || head.etag !== `"${file.etag}"`) {
@@ -84,7 +84,7 @@ export function useDataDownload() {
         throw downloadFailure('Large downloads require browser support for saving directly to a file.');
       }
 
-      const response = await session.api.download(file.download_url, signal);
+      const response = await app.api.download(file.download_url, signal);
       body = response.body;
       signal.throwIfAborted();
       if (response.headers.get('ETag') !== head.etag || !body) {

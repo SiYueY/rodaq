@@ -7,13 +7,7 @@ info:
 servers:
   - url: http://127.0.0.1:8080
     description: Local loopback daemon
-security:
-  - bearerAuth: []
 components:
-  securitySchemes:
-    bearerAuth:
-      type: http
-      scheme: bearer
   parameters:
     ApiVersionHeader:
       name: RoDAQ-API-Version
@@ -807,8 +801,6 @@ paths:
       responses:
         '200':
           description: SystemData envelope
-        '401':
-          description: Unauthenticated
   /api/capabilities:
     get:
       summary: Query installed/allowed/qualified backends, output roots, resource profiles, and API limits

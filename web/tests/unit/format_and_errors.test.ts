@@ -76,7 +76,7 @@ describe('error classification and header parsers', () => {
   });
 
   it('classifies API failures and parses RoDAQ-API-Version', () => {
-    expect(classifyFailureKind(401, null)).toBe('unauthenticated');
+    expect(classifyFailureKind(401, null)).toBe('server_error');
     expect(classifyFailureKind(403, null)).toBe('forbidden');
     expect(classifyFailureKind(409, null)).toBe('validation');
     expect(classifyFailureKind(504, null)).toBe('timeout');

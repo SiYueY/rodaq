@@ -3,7 +3,7 @@ import { ref } from 'vue';
 import { CLIENT_TIMEOUTS } from '../../../api/client';
 import type { OperationData, OperationPageData } from '../../../api/generated';
 import { ApiFailure } from '../../../api/errors';
-import { useSessionStore } from '../../../composables/useSession';
+import { useAppStore } from '../../../composables/useApp';
 import { formatTimestampUtc } from '../../../format/time';
 import StatusBadge from '../../../components/StatusBadge.vue';
 import ErrorPanel from '../../../components/ErrorPanel.vue';
@@ -21,7 +21,7 @@ const emit = defineEmits<{
   refresh: [];
 }>();
 
-const session = useSessionStore();
+const app = useAppStore();
 const lookupId = ref('');
 const lookupResult = ref<OperationData | null>(null);
 const lookupNotFound = ref(false);
@@ -45,7 +45,7 @@ async function runLookup(): Promise<void> {
   lookupNotFound.value = false;
   lookupError.value = null;
   try {
-    lookupResult.value = await session.api.request<OperationData>({
+    lookupResult.value = await app.api.request<OperationData>({
       method: 'GET',
       path: `/api/tasks/${encodeURIComponent(props.taskId)}/operations/${encodeURIComponent(id)}`,
       timeoutMs: CLIENT_TIMEOUTS.query,
@@ -126,7 +126,7 @@ async function runLookup(): Promise<void> {
         </thead>
         <tbody>
           <tr v-if="!page || page.items.length === 0">
-            <td colspan="9" class="muted">No operations recorded in this daemon session.</td>
+            <td colspan="9" class="muted">No operations recorded in this daemon app.</td>
           </tr>
           <template v-for="op in page?.items ?? []" :key="op.operation_id">
             <tr>

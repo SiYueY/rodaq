@@ -34,7 +34,6 @@ ROS_DISTRO = "humble"
 ARCH = ""
 HOST_ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
 ELF_MACHINES = {"amd64": "Advanced Micro Devices X86-64", "arm64": "AArch64"}
-BEARER_TOKEN = "rodaq_release_qual_bearer_secret_256bit_0123456789abcdef"
 ROS_DOMAIN_ID = 53
 BUILD_JOBS = 2
 DROGON_SOURCE: Path | None = None
@@ -147,10 +146,7 @@ def http_json(
     body: dict | None = None,
     idem_key: str | None = None,
 ) -> tuple[int, dict, float]:
-    headers = {
-        "Authorization": f"Bearer {BEARER_TOKEN}",
-        "RoDAQ-API-Version": "2.0",
-    }
+    headers = {"RoDAQ-API-Version": "2.0"}
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -171,10 +167,7 @@ def http_json(
 
 
 def http_bytes(base_url: str, path: str, byte_range: str | None = None) -> tuple[int, bytes, dict]:
-    headers = {
-        "Authorization": f"Bearer {BEARER_TOKEN}",
-        "RoDAQ-API-Version": "2.0",
-    }
+    headers = {"RoDAQ-API-Version": "2.0"}
     if byte_range:
         headers["Range"] = byte_range
     req = urllib.request.Request(f"{base_url}{path}", headers=headers, method="GET")
@@ -329,7 +322,13 @@ def stage_release_package() -> tuple[Path, Path, str]:
             chmod_tree_rw(fp)
             shutil.rmtree(fp)
 
+    launcher = (REPO_ROOT / "server/rodaq.sh.in").read_text(encoding="utf-8")
+    launcher_path = stage_dir / "rodaq.sh"
+    launcher_path.write_text(launcher.replace("@ROS_DISTRO@", ROS_DISTRO), encoding="utf-8")
+    launcher_path.chmod(0o755)
+
     required_files = [
+        "rodaq.sh",
         "bin/rodaq",
         "include/rodaq/data/data_service.hpp",
         "lib/librodaq_plugin.so",
@@ -735,10 +734,6 @@ def run_installed_ros2_mcap_workload_and_restart_check(tarball: Path) -> dict:
         state_dir.mkdir()
         vol_dir.mkdir()
 
-        token_file = tmp / "server.token"
-        token_file.write_text(f"{BEARER_TOKEN}\n", encoding="utf-8")
-        token_file.chmod(0o600)
-
         port = pick_free_port()
         base_url = f"http://127.0.0.1:{port}"
         dep_file = tmp / "deployment.json"
@@ -752,7 +747,6 @@ def run_installed_ros2_mcap_workload_and_restart_check(tarball: Path) -> dict:
                         "server": {
                             "format_version": "1.0",
                             "http": {"listen_address": "127.0.0.1", "port": port, "worker_threads": 2},
-                            "security": {"bearer_token_file": str(token_file)},
                         },
                         "daq": {
                             "state_root": str(state_dir),
@@ -1072,8 +1066,9 @@ finally:
                 assert detail["data"]["coverage"]["complete"], detail
                 files = {}
                 for file in detail["data"]["files"]:
-                    req = urllib.request.Request(base_url + file["download_url"], headers={
-                        "Authorization": f"Bearer {BEARER_TOKEN}", "RoDAQ-API-Version": "2.0"})
+                    req = urllib.request.Request(
+                        base_url + file["download_url"],
+                        headers={"RoDAQ-API-Version": "2.0"})
                     digest = hashlib.sha256()
                     size = 0
                     with urllib.request.urlopen(req, timeout=15) as response:
@@ -1155,7 +1150,6 @@ finally:
         raw_req = (
             f"GET {mcap_file['download_url']} HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{port}\r\n"
-            f"Authorization: Bearer {BEARER_TOKEN}\r\n"
             f"RoDAQ-API-Version: 2.0\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
@@ -1188,6 +1182,66 @@ finally:
         rc = daemon.wait(timeout=10)
         assert rc == 0, f"Expected exit code 0 on SIGTERM, got {rc}"
         daemon = None
+
+        # Exercise the actual no-config launcher and default data root. Reuse the
+        # existing publisher and TaskConfig; verify a committed recording after
+        # moving the installed application, without touching its writable roots.
+        local_home = tmp / "local-home"
+        local_home.mkdir()
+        local_root = local_home / ".local/share/rodaq"
+        base_url = f"http://127.0.0.1:{pick_free_port()}"
+        local_port = base_url.rsplit(":", 1)[1]
+        local_env = dict(os.environ, HOME=str(local_home))
+        local_snapshot = {}
+        local_task_id = None
+        for launch in range(2):
+            if launch:
+                relocated = tmp / "relocated application"
+                prefix.rename(relocated)
+                prefix = relocated
+            daemon = subprocess.Popen(
+                [str(prefix / "rodaq.sh"), "--port", local_port],
+                cwd=tmp, env=local_env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if daemon.poll() is not None:
+                    raise RuntimeError(f"Default launcher exited: {daemon.stdout.read()}")
+                try:
+                    code, data, _ = http_json(base_url, "GET", "/api/system")
+                    if code == 200 and data.get("data", {}).get("server_phase") == "ready":
+                        break
+                except (OSError, ValueError):
+                    pass
+                time.sleep(0.1)
+            else:
+                raise RuntimeError("Default launcher did not become ready")
+            assert http_bytes(base_url, "/")[0] == 200
+            assert local_root.is_dir()
+            if launch == 0:
+                code, created, _ = http_json(base_url, "POST", "/api/tasks", task_cfg,
+                                             idem_key="local-create")
+                assert code == 201, created
+                local_task_id = created["data"]["task_id"]
+                code, op, _ = http_json(base_url, "POST", f"/api/tasks/{local_task_id}/operations",
+                                        {"kind": "start", "parameters": {}}, idem_key="local-start")
+                assert code == 202 and wait_op(op["data"]["operation_id"], local_task_id)["state"] == "succeeded"
+                # Short recording, reusing the REL-3 publisher.
+                time.sleep(1.2)
+                code, op, _ = http_json(base_url, "POST", f"/api/tasks/{local_task_id}/operations",
+                                        {"kind": "stop", "parameters": {}}, idem_key="local-stop")
+                assert code == 202 and wait_op(op["data"]["operation_id"], local_task_id)["state"] == "succeeded"
+                local_snapshot = committed_snapshot()
+                assert local_snapshot, "Default launcher did not record data"
+            else:
+                code, task, _ = http_json(base_url, "GET", f"/api/tasks/{local_task_id}")
+                assert code == 200 and task["data"]["desired_state"] == "stopped"
+                assert committed_snapshot() == local_snapshot
+            daemon.terminate()
+            output, _ = daemon.communicate(timeout=35)
+            assert daemon.returncode == 0, output
+            daemon = None
 
         api_latencies_ms.sort()
         p50 = statistics.median(api_latencies_ms)
@@ -1225,6 +1279,7 @@ finally:
                 "threads_max": max(thread_samples),
             },
             "sigterm_clean_exit_code": 0,
+            "local_launcher_default_recording_and_relocated_restart": True,
         }
         print(f"  Installed ROS 2 -> MCAP workload, ros2 bag info & restart check PASSED: {json.dumps(result)}")
         return result

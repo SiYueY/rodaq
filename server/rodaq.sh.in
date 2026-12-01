@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Portable launcher: no installer, configuration generator or credentials.
+set -eo pipefail
+prefix="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+ros_distro="@ROS_DISTRO@"
+if [[ -n "${ROS_DISTRO:-}" && "$ROS_DISTRO" != "$ros_distro" ]]; then
+    echo "RoDAQ requires ROS 2 $ros_distro; use a fresh terminal." >&2
+    exit 1
+fi
+if [[ ! -r "/opt/ros/$ros_distro/setup.bash" ]]; then
+    echo "RoDAQ requires ROS 2 $ros_distro at /opt/ros/$ros_distro." >&2
+    exit 1
+fi
+source "/opt/ros/$ros_distro/setup.bash"
+export RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+export LD_LIBRARY_PATH="$prefix/lib:${LD_LIBRARY_PATH:-}"
+exec "$prefix/bin/rodaq" "$@"

@@ -5,10 +5,10 @@
 #include "api/json_codec.hpp"
 #include "api/http_response.hpp"
 #include "download/download_session.hpp"
-#include "security/auth.hpp"
 #include "static_assets.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <condition_variable>
@@ -20,7 +20,9 @@
 #include <thread>
 #include <utility>
 
+#include <openssl/rand.h>
 #include <drogon/drogon.h>
+
 #include <rodaq/logging.hpp>
 
 namespace rodaq::server {
@@ -48,14 +50,6 @@ std::optional<ApiVersion> parse_api_version_header(std::string_view raw) noexcep
     return ApiVersion{static_cast<std::uint32_t>(*maj), static_cast<std::uint32_t>(*min)};
 }
 
-std::optional<std::string_view> extract_bearer_token(std::string_view auth_header) noexcept {
-    constexpr std::string_view kPrefix = "Bearer ";
-    if (auth_header.size() <= kPrefix.size() || auth_header.substr(0, kPrefix.size()) != kPrefix) {
-        return std::nullopt;
-    }
-    return auth_header.substr(kPrefix.size());
-}
-
 bool is_json_content_type(std::string_view ct) {
     const auto semi = ct.find(';');
     std::string media = to_lower_ascii(semi == std::string_view::npos ? ct : ct.substr(0, semi));
@@ -77,16 +71,23 @@ std::size_t estimate_header_bytes(const drogon::HttpRequestPtr& req) {
 }
 
 std::string new_request_id() {
+    static constexpr char kHex[] = "0123456789abcdef";
     static std::atomic<std::uint64_t> fallback_seq{1};
-    auto rand = generate_random_hex(12);
-    if (rand.ok()) {
-        return "req-" + rand.value();
+    std::array<std::uint8_t, 12> random_bytes{};
+    if (RAND_bytes(random_bytes.data(), static_cast<int>(random_bytes.size())) == 1) {
+        std::string id;
+        id.reserve(4 + random_bytes.size() * 2);
+        id = "req-";
+        for (const auto byte : random_bytes) {
+            id.push_back(kHex[(byte >> 4U) & 0x0FU]);
+            id.push_back(kHex[byte & 0x0FU]);
+        }
+        return id;
     }
     return "req-" + std::to_string(fallback_seq.fetch_add(1, std::memory_order_relaxed));
 }
 
 struct GuardOptions {
-    bool is_mutation{false};
     bool expect_json_body{false};
     bool allow_in_draining{false};
 };
@@ -119,7 +120,6 @@ struct ServerApp::Impl {
     std::atomic<bool> stopped{false};
     std::atomic<bool> quiescent{true};
     std::shared_ptr<ServerStartupLatch> drogon_latch;
-    std::unique_ptr<BearerAuthenticator> auth;
     std::unique_ptr<ControlExecutor> executor;
     std::shared_ptr<DownloadRegistry> downloads;
     StaticAssetService static_assets;
@@ -198,17 +198,7 @@ struct ServerApp::Impl {
         }
         res.api_version = *parsed_ver;
 
-        // 4. Bearer token authentication (constant-time).
-        const auto bearer = extract_bearer_token(req->getHeader("authorization"));
-        if (!bearer || !auth->authenticate(*bearer)) {
-            RODAQ_LOG_WARNING("server auth_failure request_id={}", res.request_id);
-            res.rejection = make_error_http(
-                make_request_error(401, "unauthenticated", "valid Bearer token required"),
-                res.request_id, max_resp, res.api_version);
-            return res;
-        }
-
-        // 5. Origin check: reject any non-matching Origin header (and always check on mutations).
+        // 4. Origin check: reject any supplied Origin that does not match this listener.
         const std::string origin = req->getHeader("origin");
         if (!origin.empty() &&
             config.allowed_origins.find(origin) == config.allowed_origins.end()) {
@@ -219,7 +209,7 @@ struct ServerApp::Impl {
             return res;
         }
 
-        // 6. Server lifecycle phase check.
+        // 5. Server lifecycle phase check.
         const ServerPhase cur = phase.load(std::memory_order_acquire);
         if (cur == ServerPhase::Draining && !opts.allow_in_draining) {
             res.rejection = make_error_http(
@@ -234,7 +224,6 @@ struct ServerApp::Impl {
             return res;
         }
 
-        (void)opts.is_mutation;
         res.ok = true;
         return res;
     }
@@ -407,7 +396,6 @@ struct ServerApp::Impl {
                 const drogon::HttpRequestPtr& req,
                 std::function<void(const drogon::HttpResponsePtr&)>&& cb) {
                 GuardOptions opts;
-                opts.is_mutation = true;
                 opts.expect_json_body = true;
                 auto g = guard_request(req, opts);
                 if (!g.ok) {
@@ -563,7 +551,6 @@ struct ServerApp::Impl {
                 std::function<void(const drogon::HttpResponsePtr&)>&& cb,
                 const std::string& raw_task_id) {
                 GuardOptions opts;
-                opts.is_mutation = true;
                 opts.expect_json_body = true;
                 auto g = guard_request(req, opts);
                 if (!g.ok) {
@@ -640,7 +627,6 @@ struct ServerApp::Impl {
                 std::function<void(const drogon::HttpResponsePtr&)>&& cb,
                 const std::string& raw_task_id) {
                 GuardOptions opts;
-                opts.is_mutation = true;
                 opts.expect_json_body = true;
                 auto g = guard_request(req, opts);
                 if (!g.ok) {
@@ -1268,10 +1254,6 @@ Result<void> ServerApp::start(ServerConfig config, ServerServices services) {
     if (!valid.ok()) {
         return valid.status();
     }
-    auto auth = BearerAuthenticator::create(config.security);
-    if (!auth.ok()) {
-        return auth.status();
-    }
     auto exec = ControlExecutor::create(config.execution);
     if (!exec.ok()) {
         return exec.status();
@@ -1283,7 +1265,6 @@ Result<void> ServerApp::start(ServerConfig config, ServerServices services) {
 
     impl_->config = std::move(config);
     impl_->services = services;
-    impl_->auth = std::move(auth.value());
     impl_->executor = std::move(exec.value());
     impl_->downloads = std::shared_ptr<DownloadRegistry>(std::move(dl.value()));
     impl_->ctx = std::make_shared<ServerExecutionContext>(

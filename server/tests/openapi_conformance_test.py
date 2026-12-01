@@ -108,9 +108,18 @@ def main() -> int:
 
     assert doc["info"]["version"] == "2.0.0"
     paths = doc.get("paths", {})
+    assert "security" not in doc, "V1 local API must not define global authentication"
+    assert "securitySchemes" not in doc.get("components", {}), (
+        "V1 local API must not publish credential schemes"
+    )
     assert "/api/session" not in paths, "/api/session must not exist in V1 simplified contract"
-    for p in paths:
+    for p, path_item in paths.items():
         assert not p.startswith("/api/v1/"), f"forbidden /api/v1/ route: {p}"
+        for method, operation in path_item.items():
+            if method.lower() in {"get", "post", "put", "delete", "head", "patch"}:
+                assert "401" not in operation.get("responses", {}), (
+                    f"V1 unauthenticated local API must not define 401: {method.upper()} {p}"
+                )
     assert set(paths.keys()) == set(REQUIRED_PATHS.keys()), (
         f"path set mismatch: {set(paths.keys()) ^ set(REQUIRED_PATHS.keys())}"
     )

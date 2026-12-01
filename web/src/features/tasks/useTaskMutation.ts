@@ -7,7 +7,7 @@ import type {
   TaskCreateData,
 } from '../../api/generated';
 import { ApiFailure } from '../../api/errors';
-import { useSessionStore } from '../../composables/useSession';
+import { useAppStore } from '../../composables/useApp';
 
 export type MutationPhase = 'idle' | 'submitting' | 'accepted' | 'error' | 'unknown';
 
@@ -29,7 +29,7 @@ function isOutcomeUnknown(err: ApiFailure): boolean {
  * - Network/timeout/504 errors enter `unknown` phase so the UI refreshes authoritative Server state.
  */
 export function useTaskMutation() {
-  const session = useSessionStore();
+  const app = useAppStore();
   const phase = ref<MutationPhase>('idle');
   const submitting = ref(false);
   const lastError = ref<ApiFailure | null>(null);
@@ -52,7 +52,7 @@ export function useTaskMutation() {
     outcomeUnknownMessage.value = null;
   }
 
-  watch(() => session.lifecycle, reset, { flush: 'sync' });
+  watch(() => app.lifecycle, reset, { flush: 'sync' });
   onScopeDispose(reset);
 
   function recordFailure(err: unknown): void {
@@ -75,16 +75,6 @@ export function useTaskMutation() {
   }
 
   async function submitCreateTask(rawJsonBody: string): Promise<TaskCreateData> {
-    if (!session.authenticated) {
-      throw new ApiFailure({
-        message: 'Not authenticated',
-        httpStatus: 401,
-        requestId: null,
-        retryAfterMs: null,
-        apiError: null,
-        kind: 'unauthenticated',
-      });
-    }
     const isCurrent = captureScope();
     const key = generateIdempotencyKey();
     phase.value = 'submitting';
@@ -92,7 +82,7 @@ export function useTaskMutation() {
     lastError.value = null;
     outcomeUnknownMessage.value = null;
     try {
-      const created = await session.api.request<TaskCreateData>({
+      const created = await app.api.request<TaskCreateData>({
         method: 'POST',
         path: '/api/tasks',
         rawJsonBody,
@@ -120,9 +110,6 @@ export function useTaskMutation() {
     rawJsonBody: string,
     controlGeneration: DecimalString | null,
   ): Promise<MutationAcceptedData> {
-    if (!session.authenticated) {
-      throw new Error('Not authenticated');
-    }
     const isCurrent = captureScope();
     const key = generateIdempotencyKey();
     const path = `/api/tasks/${encodeURIComponent(taskId)}/config`;
@@ -131,7 +118,7 @@ export function useTaskMutation() {
     lastError.value = null;
     outcomeUnknownMessage.value = null;
     try {
-      const accepted = await session.api.request<MutationAcceptedData>({
+      const accepted = await app.api.request<MutationAcceptedData>({
         method: 'PUT',
         path,
         rawJsonBody,
@@ -161,9 +148,6 @@ export function useTaskMutation() {
     kind: OperationKind,
     controlGeneration: DecimalString | null,
   ): Promise<MutationAcceptedData> {
-    if (!session.authenticated) {
-      throw new Error('Not authenticated');
-    }
     const isCurrent = captureScope();
     const key = generateIdempotencyKey();
     const path = `/api/tasks/${encodeURIComponent(taskId)}/operations`;
@@ -173,7 +157,7 @@ export function useTaskMutation() {
     lastError.value = null;
     outcomeUnknownMessage.value = null;
     try {
-      const accepted = await session.api.request<MutationAcceptedData>({
+      const accepted = await app.api.request<MutationAcceptedData>({
         method: 'POST',
         path,
         rawJsonBody: bodyUtf8,

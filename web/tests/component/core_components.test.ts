@@ -16,7 +16,7 @@ import StreamRuntimeTable, {
   formatZeroHzLabel,
 } from '../../src/features/tasks/runtime/StreamRuntimeTable.vue';
 import OperationTable from '../../src/features/tasks/operations/OperationTable.vue';
-import { createSessionStore, SESSION_STORE_KEY } from '../../src/composables/useSession';
+import { createAppStore, APP_STORE_KEY } from '../../src/composables/useApp';
 
 function makeRouter() {
   return createRouter({
@@ -236,8 +236,8 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
       return new Response('{}', { status: 404 });
     });
 
-    const store = createSessionStore(mockFetch);
-    await store.login('memory-only-bearer-token-0123456789abcdef');
+    const store = createAppStore(mockFetch);
+    await store.bootstrap();
     const router = makeRouter();
     await router.push('/tasks/task-A');
     await router.isReady();
@@ -245,7 +245,7 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
     const wrapper = mount(TaskDetailPage, {
       global: {
         plugins: [router],
-        provide: { [SESSION_STORE_KEY as symbol]: store },
+        provide: { [APP_STORE_KEY as symbol]: store },
       },
     });
     await flushPromises();
@@ -395,7 +395,7 @@ describe('OperationTable truncation notice', () => {
       has_more: false,
     };
     const wrapper = mount(OperationTable, {
-      global: { provide: { [SESSION_STORE_KEY as symbol]: createSessionStore() } },
+      global: { provide: { [APP_STORE_KEY as symbol]: createAppStore() } },
       props: { taskId: 't-1', page, hasPrev: false, error: null },
     });
     expect(wrapper.text()).toContain('Older operation history exceeds');
@@ -489,13 +489,13 @@ describe('Task mutation resource ownership', () => {
     });
 
 
-    const store = createSessionStore(mockFetch);
-    await store.login('memory-only-bearer-token-0123456789abcdef');
+    const store = createAppStore(mockFetch);
+    await store.bootstrap();
     const router = makeRouter();
     await router.push('/tasks/task-A');
     await router.isReady();
     const wrapper = mount(TaskDetailPage, {
-      global: { plugins: [router], provide: { [SESSION_STORE_KEY as symbol]: store } },
+      global: { plugins: [router], provide: { [APP_STORE_KEY as symbol]: store } },
     });
     await flushPromises();
     wrapper.findComponent(TaskControlPanel).vm.$emit('operate', 'start');

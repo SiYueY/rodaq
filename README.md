@@ -25,6 +25,16 @@ ctest --preset dev
 
 ## 便携式应用发行
 
+下载匹配平台的发行包、校验并解压后，在应用目录执行：
+
+```bash
+./rodaq.sh
+```
+
+浏览器打开 http://127.0.0.1:8080，直接进入管理界面，无需登录或管理凭证。
+默认运行数据存放在 `$HOME/.local/share/rodaq`，与程序目录分离；
+可通过 `--data-root` 指定绝对目录，或使用 `--config` 显式部署配置。
+
 [RoDAQ Release](https://github.com/SiYueY/rodaq/actions/workflows/release.yml)
 独立于质量 CI，为 Ubuntu 22.04 / ROS 2 Humble 和 Ubuntu 24.04 / ROS 2 Jazzy
 分别生成 amd64、arm64 原生 Release 发行候选包（四平台矩阵）。发行工作流或验证器变更时自动构建；
@@ -48,7 +58,7 @@ Run ID 和 Run Attempt 记录在验证报告中。本地打包不覆盖既有产
 修复后提升版本号。当前工作流仅生成候选包，不自动发布正式 Tag。
 
 下载后先校验，再解压并按包内 README 或 [Server 部署说明](server/README.md)
-配置对应 ROS 2 环境、独立状态目录与录制卷。
+准备对应 ROS 2 运行依赖；默认启动由应用完成初始化及目录选择。
 CI 候选包不是 GitHub Releases 正式版本，也不代表真实机器人部署或完整生产资格。
 
 ## SDK 与插件

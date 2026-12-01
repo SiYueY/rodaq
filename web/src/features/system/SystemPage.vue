@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { SystemData } from '../../api/generated';
 import { usePolling } from '../../composables/usePolling';
-import { useSessionStore } from '../../composables/useSession';
+import { useAppStore } from '../../composables/useApp';
 import { formatIecBytes } from '../../format/decimal';
 import { formatDurationMs, formatTimestampUtc } from '../../format/time';
 import StatusBadge from '../../components/StatusBadge.vue';
@@ -11,31 +11,31 @@ import FreshnessBadge from '../../components/FreshnessBadge.vue';
 import ErrorPanel from '../../components/ErrorPanel.vue';
 import DataTable, { type TableColumn } from '../../components/DataTable.vue';
 
-const session = useSessionStore();
+const app = useAppStore();
 const nowMs = ref(Date.now());
 let clockTimer: ReturnType<typeof globalThis.setInterval> | null = null;
 
 const systemPoll = usePolling<SystemData>({
   resourceKey: 'system.runtime',
-  enabled: () => session.lifecycle === 'AuthenticatedReady',
+  enabled: () => app.lifecycle === 'Ready',
   fetcher: async (signal) => {
-    const sys = await session.api.request<SystemData>({
+    const sys = await app.api.request<SystemData>({
       method: 'GET',
       path: '/api/system',
-      timeoutMs: CLIENT_TIMEOUTS.sessionOrSystem,
+      timeoutMs: CLIENT_TIMEOUTS.system,
       signal,
     });
-    session.updateServerPhaseFromSystem(sys);
+    app.updateServerPhaseFromSystem(sys);
     return sys;
   },
   foregroundMs: 2_000,
   hiddenMs: 10_000,
   maxBackoffMs: 15_000,
-  getFloorMs: () => session.pollingFloorMs,
+  getFloorMs: () => app.pollingFloorMs,
 });
 
-const system = computed(() => systemPoll.state.data ?? session.systemSnapshot);
-const caps = computed(() => session.capabilities);
+const system = computed(() => systemPoll.state.data ?? app.systemSnapshot);
+const caps = computed(() => app.capabilities);
 
 const volumeCols: TableColumn[] = [
   { key: 'name', label: 'Volume' },
@@ -62,8 +62,8 @@ const profileCols: TableColumn[] = [
 
 onMounted(() => {
   systemPoll.start();
-  if (session.lifecycle === 'AuthenticatedReady' && !session.capabilities) {
-    void session.refreshCapabilities();
+  if (app.lifecycle === 'Ready' && !app.capabilities) {
+    void app.refreshCapabilities();
   }
   clockTimer = globalThis.setInterval(() => {
     nowMs.value = Date.now();
@@ -87,8 +87,8 @@ onBeforeUnmount(() => {
         <button
           type="button"
           class="btn"
-          :disabled="session.lifecycle !== 'AuthenticatedReady'"
-          @click="session.refreshCapabilities()"
+          :disabled="app.lifecycle !== 'Ready'"
+          @click="app.refreshCapabilities()"
         >
           Refresh Capabilities
         </button>

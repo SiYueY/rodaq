@@ -8,10 +8,8 @@ import type {
 
 export type AppLifecycleState =
   | 'Bootstrapping'
+  | 'Ready'
   | 'ServerUnavailable'
-  | 'Unauthenticated'
-  | 'Authenticating'
-  | 'AuthenticatedReady'
   | 'ApiIncompatible';
 
 export type ClientRequestPhase = 'idle' | 'loading' | 'success' | 'stale' | 'error';
@@ -19,7 +17,6 @@ export type ClientRequestPhase = 'idle' | 'loading' | 'success' | 'stale' | 'err
 export type ApiFailureKind =
   | 'network'
   | 'timeout'
-  | 'unauthenticated'
   | 'forbidden'
   | 'api_incompatible'
   | 'server_error'

@@ -30,21 +30,34 @@ The optional independent playback test also requires rosbag2-storage-mcap.
 See `DEPENDENCIES.txt`, `RELEASE.json`
 and `share/licenses/RoDAQ/` in the archive. Node.js is not a runtime dependency.
 
-Extract the archive, set `PREFIX` to its absolute directory, and load the
-matching ROS environment. Keep the writable state, recording volume and token
-outside the install directory. For a new local deployment:
+Extract the archive and run from its root:
 
 ```bash
-ROS_DISTRO=humble  # use jazzy on Ubuntu 24.04
-source "/opt/ros/$ROS_DISTRO/setup.bash"
-export PREFIX=/absolute/path/to/extracted/rodaq
-export LD_LIBRARY_PATH="$PREFIX/lib:${LD_LIBRARY_PATH:-}"
-export DATA_ROOT="$HOME/rodaq-local"
-mkdir -p "$DATA_ROOT/state" "$DATA_ROOT/volume"
-umask 077
-test -e "$DATA_ROOT/server.token" || openssl rand -hex 32 > "$DATA_ROOT/server.token"
+./rodaq.sh
 ```
 
+Open http://127.0.0.1:8080. No login, API token, installer or deployment JSON
+is required. The launcher loads the matching ROS 2 environment and packaged
+libraries. The application locates its own Web assets and plugins and uses
+`$HOME/.local/share/rodaq/state` and `$HOME/.local/share/rodaq/volume` by default.
+It initializes empty roots once and reopens existing roots on subsequent runs.
+It refuses incomplete deployments instead of resetting data. To choose another
+absolute data root or HTTP port:
+
+```bash
+./rodaq.sh --data-root "$HOME/rodaq-local" --port 8080
+```
+
+The server stays in the foreground; stop tasks first, then press Ctrl+C.
+Upgrades may be extracted to a new directory without changing the data root.
+Existing custom deployments are not automatically migrated; use the explicit
+configuration mode below (remove the obsolete server.security object).
+
+### Advanced explicit deployment
+
+For an administrator-managed configuration, keep writable roots outside the
+install directory, create the two empty roots for a new deployment, and use
+`./rodaq.sh --config /absolute/path/to/deployment.json`.
 Create a deployment JSON with the absolute paths substituted:
 
 ```json
@@ -53,8 +66,7 @@ Create a deployment JSON with the absolute paths substituted:
   "static_assets_root": "/absolute/path/to/extracted/rodaq/share/rodaq/web",
   "server": {
     "format_version": "1.0",
-    "http": {"listen_address": "127.0.0.1", "port": 8080, "worker_threads": 2},
-    "security": {"bearer_token_file": "/absolute/path/to/rodaq-local/server.token"}
+    "http": {"listen_address": "127.0.0.1", "port": 8080, "worker_threads": 2}
   },
   "daq": {
     "state_root": "/absolute/path/to/rodaq-local/state",
@@ -74,17 +86,19 @@ Create a deployment JSON with the absolute paths substituted:
 }
 ```
 
-Save it as `$DATA_ROOT/deployment.json` and launch:
+Save it at the chosen absolute configuration path and launch using the explicit
+configuration command above.
 
-```bash
-"$PREFIX/bin/rodaq" --deployment "$DATA_ROOT/deployment.json"
-```
-
-Open `http://127.0.0.1:8080` and authenticate with the token file contents.
+Open http://127.0.0.1:8080; the local application opens directly without a login or API token.
+The Server accepts only loopback connections, validates Host and any supplied Origin,
+and does not enable CORS. This V1 trust model assumes a trusted local OS user/process
+environment: other local processes that can reach the loopback listener can also call
+the API. Use an SSH tunnel for remote access; do not expose the listener to a LAN or
+untrusted network.
 Use the matching ROS 2 domain ID when configuring an acquisition Task.
-For subsequent starts, set `daq.mode` to `existing`. Stop tasks before
+In explicit configuration mode only, set `daq.mode` to `existing` for subsequent starts. Stop tasks before
 shutting down the daemon with SIGTERM. Removing the extracted package does not
-require deleting the separate state, volume or token. Preserve those directories
+require deleting the separate state or volume. Preserve those directories
 unless an explicit user-approved data removal is intended.
 
 For developers, the existing release verifier can stage and exercise a prepared

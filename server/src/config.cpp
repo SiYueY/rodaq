@@ -137,7 +137,7 @@ bool canonicalize_loopback(std::string_view input, std::string& out_addr, bool& 
 
 Result<ServerConfig> parse_server_object(const nlohmann::json& root) {
     if (!check_allowed_keys(
-            root, {"format_version", "http", "execution", "security", "download", "timeouts",
+            root, {"format_version", "http", "execution", "download", "timeouts",
                    "static_assets_root"})) {
         return Status(StatusCode::InvalidArgument, "unexpected key in server config");
     }
@@ -182,28 +182,6 @@ Result<ServerConfig> parse_server_object(const nlohmann::json& root) {
         if (!read_opt_int(e, "control_workers", cfg.execution.control_workers) ||
             !read_opt_int(e, "control_queue", cfg.execution.control_queue)) {
             return Status(StatusCode::InvalidArgument, "invalid server.execution setting");
-        }
-    }
-
-    if (root.contains("security")) {
-        const auto& s = root["security"];
-        if (!check_allowed_keys(s, {"bearer_token_file", "enforce_file_permissions"})) {
-            return Status(StatusCode::InvalidArgument, "unexpected key in server.security");
-        }
-        if (s.contains("bearer_token_file")) {
-            if (!s["bearer_token_file"].is_string()) {
-                return Status(
-                    StatusCode::InvalidArgument, "security.bearer_token_file must be string");
-            }
-            cfg.security.bearer_token_file = s["bearer_token_file"].get<std::string>();
-        }
-        if (s.contains("enforce_file_permissions")) {
-            if (!s["enforce_file_permissions"].is_boolean()) {
-                return Status(
-                    StatusCode::InvalidArgument,
-                    "security.enforce_file_permissions must be boolean");
-            }
-            cfg.security.enforce_file_permissions = s["enforce_file_permissions"].get<bool>();
         }
     }
 
@@ -556,12 +534,6 @@ Result<void> validate_server_config(ServerConfig& config) {
         return Status(StatusCode::InvalidArgument, "server.execution value out of range");
     }
 
-    const auto& s = config.security;
-    if (s.bearer_token_file.empty() || !s.bearer_token_file.is_absolute()) {
-        return Status(
-            StatusCode::InvalidArgument, "server.security.bearer_token_file must be absolute");
-    }
-
     const auto& d = config.download;
     if (d.workers == 0 || d.workers > 16 || d.max_concurrent == 0 || d.max_concurrent > 64 ||
         d.chunk_bytes < 65536 || d.chunk_bytes > 4194304 || d.max_bytes_in_flight < d.chunk_bytes ||
@@ -658,6 +630,74 @@ Result<DeploymentConfig> load_deployment_config(const std::filesystem::path& pat
     result.server = std::move(server.value());
     result.daq = std::move(daq.value());
     return result;
+}
+
+Result<DeploymentConfig> make_local_deployment(
+    const std::filesystem::path& prefix, const std::filesystem::path& data_root,
+    std::uint16_t port) {
+    namespace fs = std::filesystem;
+    if (!prefix.is_absolute() || !data_root.is_absolute()) {
+        return Status(StatusCode::InvalidArgument, "local application paths must be absolute");
+    }
+    try {
+        DeploymentConfig dep;
+        dep.server.http.port = port;
+        dep.server.static_assets_root = prefix / "share/rodaq/web";
+        dep.daq.plugin_search_paths = {prefix / "lib/rodaq/plugins"};
+        auto valid = validate_server_config(dep.server);
+        if (!valid.ok()) {
+            return valid.status();
+        }
+        auto web = load_web_manifest(*dep.server.static_assets_root);
+        if (!web.ok() || web.value().api_major != kApiMajor ||
+            web.value().api_minor_min > kApiMinor ||
+            !fs::is_regular_file(*dep.server.static_assets_root / "index.html")) {
+            return Status(StatusCode::Unavailable, "installed Web assets missing or incompatible");
+        }
+        if (!fs::is_directory(dep.daq.plugin_search_paths.front())) {
+            return Status(StatusCode::Unavailable, "installed plugin directory missing");
+        }
+        dep.daq.state_root = data_root / "state";
+        dep.daq.volume_root = data_root / "volume";
+        const auto state_kind = fs::symlink_status(dep.daq.state_root).type();
+        const auto volume_kind = fs::symlink_status(dep.daq.volume_root).type();
+        const auto usable = [](fs::file_type kind) {
+            return kind == fs::file_type::not_found || kind == fs::file_type::directory;
+        };
+        if (!usable(state_kind) || !usable(volume_kind)) {
+            return Status(StatusCode::InvalidArgument, "invalid local state or volume directory");
+        }
+        const bool state_empty =
+            state_kind == fs::file_type::not_found || fs::is_empty(dep.daq.state_root);
+        const bool volume_empty =
+            volume_kind == fs::file_type::not_found || fs::is_empty(dep.daq.volume_root);
+        if (state_empty && volume_empty) {
+            fs::create_directories(dep.daq.state_root);
+            fs::create_directories(dep.daq.volume_root);
+            dep.daq.mode = DaqOpenMode::Initialize;
+        } else if (!state_empty && !volume_empty) {
+            dep.daq.mode = DaqOpenMode::Existing;
+        } else {
+            return Status(
+                StatusCode::Unavailable,
+                "incomplete local deployment; retain data and inspect both directories");
+        }
+        dep.daq.qualified_runtime_profile_id = "local";
+        DaqResourceProfile profile;
+        profile.name = "default";
+        dep.daq.profiles.push_back(std::move(profile));
+        dep.daq.allowed_backends = {
+            {"com.rodaq.acquisition.ros2", "1.0.0", BackendRole::Acquisition, "",
+             SupportStatus::Required, QualificationStatus::Qualified},
+            {"com.rodaq.storage.mcap", "1.0.0", BackendRole::Storage, "mcap",
+             SupportStatus::Required, QualificationStatus::Qualified},
+        };
+        return dep;
+    } catch (const fs::filesystem_error&) {
+        return Status(StatusCode::Unavailable, "cannot access local application directories");
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
 }
 
 Result<WebManifest> load_web_manifest(const std::filesystem::path& assets_root) {

@@ -8,7 +8,6 @@ add_library(rodaq_server_lib STATIC
     src/api/http_response.cpp
     src/api/dto.cpp
     src/config.cpp
-    src/security/auth.cpp
     src/service_call_executor.cpp
     src/download/download_session.cpp
     src/download/download_registry.cpp

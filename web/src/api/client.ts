@@ -12,7 +12,7 @@ export const CLIENT_API_MAJOR = 2;
 export const CLIENT_API_VERSION_HEADER = '2.0';
 
 export const CLIENT_TIMEOUTS = {
-  sessionOrSystem: 5_000,
+  system: 5_000,
   query: 10_000,
   mutation: 15_000,
   headPreflight: 10_000,
@@ -28,14 +28,10 @@ export interface RequestOptions<TBody = never> {
   signal?: AbortSignal;
   idempotencyKey?: string;
   controlGeneration?: DecimalString | null;
-  bearerToken?: string;
-  suppressAuthHook?: boolean;
 }
 
 export interface ApiClientHooks {
-  getBearerToken: () => string | null;
-  getSessionGeneration?: () => number;
-  onUnauthenticated: () => void;
+  getRequestGeneration?: () => number;
   onApiIncompatible: (reason: string) => void;
 }
 
@@ -100,8 +96,8 @@ export function createApiClient(
   fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis),
 ): ApiClient {
   function currentRequest(signal?: AbortSignal): () => boolean {
-    const generation = hooks.getSessionGeneration?.();
-    return () => !signal?.aborted && generation === hooks.getSessionGeneration?.();
+    const generation = hooks.getRequestGeneration?.();
+    return () => !signal?.aborted && generation === hooks.getRequestGeneration?.();
   }
 
   async function executeRaw(options: RequestOptions<unknown>, isCurrent: () => boolean, redirect?: RequestRedirect): Promise<Response> {
@@ -109,11 +105,6 @@ export function createApiClient(
     const headers: Record<string, string> = {
       'RoDAQ-API-Version': CLIENT_API_VERSION_HEADER,
     };
-
-    const token = options.bearerToken ?? hooks.getBearerToken();
-    if (token) {
-      headers['Authorization'] = `Bearer ${token}`;
-    }
 
     if (options.idempotencyKey) {
       headers['Idempotency-Key'] = options.idempotencyKey;
@@ -145,7 +136,7 @@ export function createApiClient(
       const verHeader = parseApiVersionHeader(resp.headers.get('RoDAQ-API-Version'));
       if (verHeader && verHeader.major !== CLIENT_API_MAJOR) {
         const msg = `Server API major ${verHeader.major} is incompatible with Web major ${CLIENT_API_MAJOR}`;
-        if (isCurrent() && !options.suppressAuthHook) hooks.onApiIncompatible(msg);
+        if (isCurrent()) hooks.onApiIncompatible(msg);
         throw new ApiFailure({
           message: msg,
           httpStatus: resp.status,
@@ -187,7 +178,7 @@ export function createApiClient(
     }
   }
 
-  async function handleErrorResponse(resp: Response, isCurrent: () => boolean, suppressAuthHook = false): Promise<never> {
+  async function handleErrorResponse(resp: Response, isCurrent: () => boolean): Promise<never> {
     const requestId = resp.headers.get('RoDAQ-Request-ID');
     const retryAfterMs = parseRetryAfterMs(resp.headers.get('Retry-After'));
     let apiError: ApiErrorBody | null = null;
@@ -204,10 +195,7 @@ export function createApiClient(
     }
 
     const kind = classifyFailureKind(resp.status, apiError);
-    if (kind === 'unauthenticated' && !suppressAuthHook && isCurrent()) {
-      hooks.onUnauthenticated();
-    }
-    if (kind === 'api_incompatible' && !suppressAuthHook && isCurrent()) {
+    if (kind === 'api_incompatible' && isCurrent()) {
       hooks.onApiIncompatible(apiError?.message ?? 'Unsupported API version');
     }
 
@@ -226,7 +214,7 @@ export function createApiClient(
       const isCurrent = currentRequest(options.signal);
       const resp = await executeRaw(options as RequestOptions<unknown>, isCurrent);
       if (!resp.ok) {
-        await handleErrorResponse(resp, isCurrent, Boolean(options.suppressAuthHook));
+        await handleErrorResponse(resp, isCurrent);
       }
       if (resp.status === 204 || options.method === 'HEAD') {
         return undefined as unknown as TResponse;
@@ -234,7 +222,7 @@ export function createApiClient(
       const env = (await resp.json()) as SuccessEnvelope<TResponse>;
       if (env.api_version && env.api_version.major !== CLIENT_API_MAJOR) {
         const msg = `Response envelope API major ${env.api_version.major} incompatible`;
-        if (isCurrent() && !options.suppressAuthHook) hooks.onApiIncompatible(msg);
+        if (isCurrent()) hooks.onApiIncompatible(msg);
         throw new ApiFailure({
           message: msg,
           httpStatus: resp.status,

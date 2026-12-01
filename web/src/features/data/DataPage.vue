@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { DataInfo, DataSummary, PageData } from '../../api/generated';
 import { useRequest } from '../../composables/useRequest';
-import { useSessionStore } from '../../composables/useSession';
+import { useAppStore } from '../../composables/useApp';
 import { formatIecBytes } from '../../format/decimal';
 import { formatDurationMs, formatTimestampUtc } from '../../format/time';
 import StatusBadge from '../../components/StatusBadge.vue';
@@ -15,7 +15,7 @@ const props = defineProps<{
   fixedTaskId?: string;
 }>();
 
-const session = useSessionStore();
+const app = useAppStore();
 
 const taskIdFilter = ref(props.fixedTaskId ?? '');
 const pipelineIdFilter = ref('');
@@ -43,7 +43,7 @@ const listReq = useRequest<PageData<DataSummary>>((signal) => {
     query.recording_begin = fromFilter.value.trim() || undefined;
     query.recording_end = toFilter.value.trim() || undefined;
   }
-  return session.api.request<PageData<DataSummary>>({
+  return app.api.request<PageData<DataSummary>>({
     method: 'GET',
     path: '/api/data',
     query,
@@ -56,7 +56,7 @@ const detailReq = useRequest<DataInfo>((signal) => {
   if (!selectedDataId.value) {
     return Promise.reject(new Error('No data selected'));
   }
-  return session.api.request<DataInfo>({
+  return app.api.request<DataInfo>({
     method: 'GET',
     path: `/api/data/${encodeURIComponent(selectedDataId.value)}`,
     timeoutMs: CLIENT_TIMEOUTS.query,

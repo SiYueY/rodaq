@@ -5,7 +5,6 @@
 #include "config.hpp"
 #include "download/download_registry.hpp"
 #include "download/download_session.hpp"
-#include "security/auth.hpp"
 #include "server_app.hpp"
 #include "service_call_executor.hpp"
 #include "static_assets.hpp"
@@ -20,7 +19,6 @@
 #include <stdexcept>
 #include <mutex>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
 
 #include <gtest/gtest.h>
@@ -30,6 +28,16 @@ namespace {
 using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 using namespace rodaq::server;
+
+void write_file(const fs::path& path, const std::string& content) {
+    fs::create_directories(path.parent_path());
+    std::ofstream file(path, std::ios::binary);
+    file << content;
+    file.close();
+    if (!file) {
+        throw std::runtime_error("failed to write test fixture");
+    }
+}
 
 struct TempDir {
     fs::path path;
@@ -47,20 +55,11 @@ struct TempDir {
     }
 };
 
-void write_file_mode(const fs::path& p, const std::string& content, mode_t mode) {
-    fs::create_directories(p.parent_path());
-    std::ofstream f(p, std::ios::binary);
-    f << content;
-    f.close();
-    ASSERT_EQ(::chmod(p.c_str(), mode), 0);
-}
-
 TEST(ServerConfigTest, ParsesDefaultsAndRejectsNonLoopbackOrUnknownFields) {
     const std::string valid_json = R"({
         "format_version": "1.0",
         "http": { "listen_address": "127.0.0.1", "port": 18080, "recommended_polling_floor_ms": 500 },
         "execution": { "control_workers": 2, "control_queue": 32 },
-        "security": { "bearer_token_file": "/tmp/rodaq_server.token" },
         "timeouts": { "query_ms": 2000, "mutation_acceptance_ms": 4000, "shutdown_ms": 15000 }
     })";
     auto cfg = parse_server_config_json(valid_json);
@@ -84,6 +83,12 @@ TEST(ServerConfigTest, ParsesDefaultsAndRejectsNonLoopbackOrUnknownFields) {
     })");
     EXPECT_FALSE(unknown.ok());
 
+    const auto retired_security = parse_server_config_json(R"({
+        "format_version": "1.0",
+        "security": { "bearer_token_file": "/tmp/obsolete.token" }
+    })");
+    EXPECT_FALSE(retired_security.ok());
+
     const auto bad_timeout = parse_server_config_json(R"({
         "format_version": "1.0",
         "timeouts": {
@@ -94,14 +99,39 @@ TEST(ServerConfigTest, ParsesDefaultsAndRejectsNonLoopbackOrUnknownFields) {
     EXPECT_FALSE(bad_timeout.ok());
 }
 
+TEST(ServerConfigTest, LocalDefaultsInitializeOrReuseWithoutResettingPartialData) {
+    TempDir tmp("local");
+    const auto prefix = tmp.path / "package";
+    const auto data = tmp.path / "data";
+    write_file(prefix / "share/rodaq/web/index.html", "<html></html>");
+    write_file(
+        prefix / "share/rodaq/web/web_manifest.json",
+        R"({"web_build_id":"test","api_major":2,"api_minor_min":0})");
+    fs::create_directories(prefix / "lib/rodaq/plugins");
+    auto initial = make_local_deployment(prefix, data, 18080);
+    ASSERT_TRUE(initial.ok()) << initial.status().message();
+    EXPECT_EQ(initial.value().daq.mode, rodaq::DaqOpenMode::Initialize);
+    EXPECT_EQ(initial.value().server.http.listen_address, "127.0.0.1");
+    EXPECT_EQ(initial.value().server.http.port, 18080);
+    EXPECT_EQ(initial.value().daq.allowed_backends.size(), 2U);
+    write_file(data / "volume/preserved", "recording");
+    EXPECT_FALSE(make_local_deployment(prefix, data).ok());
+    EXPECT_TRUE(fs::exists(data / "volume/preserved"));
+    write_file(data / "state/preserved", "state");
+    auto existing = make_local_deployment(prefix, data);
+    ASSERT_TRUE(existing.ok());
+    EXPECT_EQ(existing.value().daq.mode, rodaq::DaqOpenMode::Existing);
+    EXPECT_TRUE(fs::exists(data / "volume/preserved"));
+    EXPECT_FALSE(make_local_deployment(prefix / "missing", data).ok());
+}
+
 TEST(ServerConfigTest, DerivesReservationFromFullManifestBudgetWithoutOverflow) {
     TempDir dir("deployment-capacity");
     const auto path = dir.path / "deployment.json";
     auto doc = nlohmann::json::parse(R"({
         "format_version": "1.0",
         "server": {
-            "format_version": "1.0",
-            "security": {"bearer_token_file": "/tmp/rodaq_server.token"}
+            "format_version": "1.0"
         },
         "daq": {
             "state_root": "/tmp/rodaq-state",
@@ -110,7 +140,7 @@ TEST(ServerConfigTest, DerivesReservationFromFullManifestBudgetWithoutOverflow) 
         }
     })");
     const auto load = [&] {
-        write_file_mode(path, doc.dump(), 0600);
+        std::ofstream(path, std::ios::binary) << doc.dump();
         return load_deployment_config(path);
     };
     auto defaults = load();
@@ -176,29 +206,6 @@ TEST(BoundedJsonCodecTest, EnforcesSizeDepthUint64AndRfc3339) {
         ASSERT_TRUE(ts.has_value()) << valid;
         EXPECT_EQ(format_rfc3339_utc(*ts), valid);
     }
-}
-
-TEST(BearerAuthenticatorTest, EnforcesFilePermissionsAndConstantTimeMatch) {
-    TempDir dir("auth");
-    const std::string secret = "0123456789abcdef0123456789abcdef_local_token";
-    const fs::path token_path = dir.path / "server.token";
-
-    // Group-readable file (0640) must be rejected when enforce_file_permissions=true.
-    write_file_mode(token_path, secret + "\n", 0640);
-    SecurityConfig sec;
-    sec.bearer_token_file = token_path;
-    sec.enforce_file_permissions = true;
-    EXPECT_FALSE(BearerAuthenticator::create(sec).ok());
-
-    // Owner-only file (0600) succeeds.
-    ASSERT_EQ(::chmod(token_path.c_str(), 0600), 0);
-    auto auth = BearerAuthenticator::create(sec);
-    ASSERT_TRUE(auth.ok()) << auth.status().message();
-
-    EXPECT_TRUE(auth.value()->authenticate(secret));
-    EXPECT_FALSE(auth.value()->authenticate("wrong_secret_with_at_least_32_bytes_here"));
-    EXPECT_FALSE(auth.value()->authenticate("too-short"));
-    EXPECT_EQ(auth.value()->failure_count(), 2u);
 }
 
 TEST(RangeAndDispositionTest, ParsesRfc9110SingleRangeIfRangeAndSanitizesFilename) {
@@ -536,11 +543,11 @@ TEST(DownloadRegistryTest, NoexceptIfRangeAndDiskReadAdmissionFailureSettleOnce)
 
 TEST(StaticAssetServiceTest, EnforcesManifestMajorCachePolicyAndNeverFallbacksApi) {
     TempDir dir("web");
-    write_file_mode(dir.path / "index.html", "<html><body>RoDAQ</body></html>", 0644);
-    write_file_mode(dir.path / "assets/app.abc123.js", "console.log('ok');", 0644);
-    write_file_mode(
+    write_file(dir.path / "index.html", "<html><body>RoDAQ</body></html>");
+    write_file(dir.path / "assets/app.abc123.js", "console.log('ok');");
+    write_file(
         dir.path / "web_manifest.json",
-        R"({"web_build_id":"build-1","api_major":2,"api_minor_min":0})", 0644);
+        R"({"web_build_id":"build-1","api_major":2,"api_minor_min":0})");
 
     const auto svc = StaticAssetService::create(dir.path, kApiMajor);
     EXPECT_TRUE(svc.usable());
@@ -561,9 +568,9 @@ TEST(StaticAssetServiceTest, EnforcesManifestMajorCachePolicyAndNeverFallbacksAp
     EXPECT_FALSE(svc.resolve("/api/unknown").found);
     EXPECT_FALSE(svc.resolve("/../etc/passwd").found);
 
-    write_file_mode(
+    write_file(
         dir.path / "web_manifest.json",
-        R"({"web_build_id":"old-build","api_major":1,"api_minor_min":0})", 0644);
+        R"({"web_build_id":"old-build","api_major":1,"api_minor_min":0})");
     const auto bad = StaticAssetService::create(dir.path, kApiMajor);
     EXPECT_FALSE(bad.usable());
     ASSERT_TRUE(bad.deployment_error().has_value());
