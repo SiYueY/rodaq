@@ -23,6 +23,19 @@ ctest --preset dev
 
 可用 `ctest --test-dir build/dev -N` 查看已配置的测试，再用 `-R` 运行受修改影响的用例。ASan/UBSan 和 TSan 使用独立的 `asan-ubsan`、`tsan` presets。
 
+## 便携式应用发行
+
+[RoDAQ Release](https://github.com/SiYueY/rodaq/actions/workflows/release.yml)
+独立于质量 CI，为 Ubuntu 22.04 / ROS 2 Humble 和 Ubuntu 24.04 / ROS 2 Jazzy
+生成 amd64 Release 发行候选包。发行工作流或验证器变更时自动构建；
+默认分支包含该工作流后也可在 Actions 中手动运行，不随普通提交重复打包。
+
+每个通过 REL-1～REL-3 的平台在对应成功运行的 Artifacts 中提供
+tar.gz、SHA-256 校验和及 JSON 验证报告（保留 30 天）。
+下载后先校验，再解压并按包内 README 或 [Server 部署说明](server/README.md)
+配置对应 ROS 2 环境、独立状态目录与录制卷。
+CI 候选包不是 GitHub Releases 正式版本，也不代表 ARM64 或完整生产资格。
+
 ## SDK 与插件
 
 - [安装和使用 SDK、开发插件](plugins/README.md)

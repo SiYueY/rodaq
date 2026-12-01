@@ -1,0 +1,167 @@
+name: RoDAQ Release
+
+# Development packages on demand, plus validation of release tooling.
+# Formal tagged publication is intentionally separate.
+on:
+  workflow_dispatch:
+  push:
+    branches: [next, main]
+    paths:
+      - '.github/workflows/release.yml'
+      - 'tools/verify_release_package.py'
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: release-${{ matrix.ros }}-amd64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ros: humble
+            runner: ubuntu-22.04
+            codename: jammy
+            gcc: '11'
+          - ros: jazzy
+            runner: ubuntu-24.04
+            codename: noble
+            gcc: '13'
+    env:
+      ROS_DISTRO: ${{ matrix.ros }}
+      CC: gcc-${{ matrix.gcc }}
+      CXX: g++-${{ matrix.gcc }}
+      CMAKE_BUILD_PARALLEL_LEVEL: '2'
+      ROS_LOCALHOST_ONLY: '1'
+      RMW_IMPLEMENTATION: rmw_fastrtps_cpp
+      LC_ALL: C.UTF-8
+      CCACHE_MAXSIZE: 300M
+    steps:
+      - name: Set dependency paths
+        run: |
+          echo "DEPS_ROOT=$RUNNER_TEMP/rodaq-release-deps" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$RUNNER_TEMP/rodaq-release-ccache" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        env:
+          GIT_LFS_SKIP_SMUDGE: '1'
+        with:
+          submodules: recursive
+          lfs: false
+          persist-credentials: false
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '26'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install target OS and ROS 2 build dependencies
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ccache curl ca-certificates \
+            "$CC" "$CXX" libssl-dev libjsoncpp-dev uuid-dev zlib1g-dev \
+            libbrotli-dev libc-ares-dev python3-yaml
+          # Use the ROS project-managed APT source/key package.
+          source_version=1.3.0
+          curl --fail --location --retry 3 \
+            "https://github.com/ros-infrastructure/ros-apt-source/releases/download/$source_version/ros2-apt-source_$source_version.${{ matrix.codename }}_all.deb" \
+            --output "$RUNNER_TEMP/ros2-apt-source.deb"
+          sudo dpkg -i "$RUNNER_TEMP/ros2-apt-source.deb"
+          sudo apt-get update
+          sudo apt-get install -y \
+            "ros-$ROS_DISTRO-rclcpp" "ros-$ROS_DISTRO-rclpy" \
+            "ros-$ROS_DISTRO-std-msgs" "ros-$ROS_DISTRO-rmw-fastrtps-cpp" \
+            "ros-$ROS_DISTRO-ros2bag" "ros-$ROS_DISTRO-rosbag2-storage-mcap"
+
+      - name: Cache compiled dependency objects
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: release-deps-${{ matrix.runner }}-gcc${{ matrix.gcc }}-${{ hashFiles('.github/workflows/release.yml') }}
+
+      - name: Prepare pinned Release dependencies
+        shell: bash
+        run: |
+          mkdir -p "$DEPS_ROOT"
+          git clone --depth 1 --branch v3.10.5 \
+            https://github.com/nlohmann/json.git "$DEPS_ROOT/json-src"
+          test "$(git -C "$DEPS_ROOT/json-src" rev-parse HEAD)" = 4f8fba14066156b73f1189a2b8bd568bde5284c5
+          cmake -S "$DEPS_ROOT/json-src" -B "$DEPS_ROOT/json-build" \
+            -DCMAKE_BUILD_TYPE=Release -DJSON_BuildTests=OFF -DJSON_Install=ON \
+            -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_PREFIX="$DEPS_ROOT/json"
+          cmake --install "$DEPS_ROOT/json-build"
+
+          git clone --depth 1 --branch v1.9.14 --recurse-submodules \
+            https://github.com/drogonframework/drogon.git "$DEPS_ROOT/drogon-src"
+          test "$(git -C "$DEPS_ROOT/drogon-src" rev-parse HEAD)" = 3aae769cc405cf5abb9d477675c6430924f02c7c
+          test "$(git -C "$DEPS_ROOT/drogon-src/trantor" rev-parse HEAD)" = 78e480f5e138acdc05f76c55a2716718cd846364
+          cmake -S "$DEPS_ROOT/drogon-src" -B "$DEPS_ROOT/drogon-build" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_INSTALL_PREFIX="$DEPS_ROOT/drogon" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+            -DBUILD_SHARED_LIBS=OFF -DBUILD_TESTING=OFF -DBUILD_EXAMPLES=OFF \
+            -DBUILD_CTL=OFF -DBUILD_DOC=OFF -DBUILD_ORM=OFF -DBUILD_REDIS=OFF \
+            -DBUILD_YAML_CONFIG=OFF -DUSE_COROUTINE=OFF
+          cmake --build "$DEPS_ROOT/drogon-build" -j2
+          cmake --install "$DEPS_ROOT/drogon-build"
+
+      - name: Populate locked npm cache
+        working-directory: web
+        run: npm ci --no-audit --no-fund
+
+      - name: Configure and verify portable Release package
+        shell: bash
+        run: |
+          source "/opt/ros/$ROS_DISTRO/setup.bash"
+          export CMAKE_PREFIX_PATH="$DEPS_ROOT/json:$DEPS_ROOT/drogon:$CMAKE_PREFIX_PATH"
+          # ROS Python modules must use the target OS interpreter.
+          export PATH="$(dirname "$(command -v node)"):/usr/bin:$PATH"
+          mkdir -p build/release-ci
+          cmake -S . -B build/release-ci-build -G "Unix Makefiles" \
+            -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+            -Dnlohmann_json_DIR="$DEPS_ROOT/json/lib/cmake/nlohmann_json" \
+            -DDrogon_DIR="$DEPS_ROOT/drogon/lib/cmake/Drogon" \
+            -DTrantor_DIR="$DEPS_ROOT/drogon/lib/cmake/Trantor" \
+            -DRODAQ_WARNINGS_AS_ERRORS=ON -DBUILD_TESTING=OFF \
+            -DRODAQ_BUILD_BEHAVIORAL_FAKES=OFF \
+            -DRODAQ_BUILD_MCAP_STORAGE=ON -DRODAQ_BUILD_ROS2_ACQUISITION=ON \
+            -DRODAQ_BUILD_SERVER=ON 2>&1 | tee build/release-ci/configure.log
+          python3 -u tools/verify_release_package.py \
+            --build-dir build/release-ci-build --ros-distro "$ROS_DISTRO" \
+            --jobs 2 --domain-id 53 \
+            --drogon-source "$DEPS_ROOT/drogon-src" \
+            --drogon-build-dir "$DEPS_ROOT/drogon-build" \
+            --json-license "$DEPS_ROOT/json-src/LICENSE.MIT" \
+            --output-dir build/release-ci/output 2>&1 | tee build/release-ci/verify.log
+          cd build/release-ci/output
+          sha256sum -c -- *.tar.gz.sha256
+          python3 -c 'import json, os, pathlib; p = pathlib.Path("release-verification-" + os.environ["ROS_DISTRO"] + ".json"); r = json.loads(p.read_text()); assert r["source_commit"] == os.environ["GITHUB_SHA"]; assert r["out_of_tree_sdk_replay"]["status"] == r["installed_ros2_mcap_qualification"]["status"] == "passed"'
+
+      - name: Upload verified portable application
+        uses: actions/upload-artifact@v4
+        with:
+          name: rodaq-linux-amd64-${{ matrix.ros }}-attempt-${{ github.run_attempt }}
+          path: |
+            build/release-ci/output/*.tar.gz
+            build/release-ci/output/*.tar.gz.sha256
+            build/release-ci/output/release-verification-*.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+      - name: Upload release diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-diagnostics-${{ matrix.ros }}-attempt-${{ github.run_attempt }}
+          path: |
+            build/release-ci/*.log
+            build/release-ci-build/CMakeCache.txt
+          if-no-files-found: ignore
+          retention-days: 7
