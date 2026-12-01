@@ -53,6 +53,13 @@ jobs:
           lfs: false
           persist-credentials: false
 
+      - name: Resolve canonical release name
+        id: package
+        shell: bash
+        run: |
+          name=$(/usr/bin/python3 tools/verify_release_package.py --ros-distro "$ROS_DISTRO" --print-release-name)
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
       - uses: actions/setup-node@v4
         with:
           node-version: '26'
@@ -115,6 +122,8 @@ jobs:
         run: npm ci --no-audit --no-fund
 
       - name: Configure and verify portable Release package
+        env:
+          RELEASE_NAME: ${{ steps.package.outputs.name }}
         shell: bash
         run: |
           source "/opt/ros/$ROS_DISTRO/setup.bash"
@@ -140,17 +149,35 @@ jobs:
             --json-license "$DEPS_ROOT/json-src/LICENSE.MIT" \
             --output-dir build/release-ci/output 2>&1 | tee build/release-ci/verify.log
           cd build/release-ci/output
-          sha256sum -c -- *.tar.gz.sha256
-          python3 -c 'import json, os, pathlib; p = pathlib.Path("release-verification-" + os.environ["ROS_DISTRO"] + ".json"); r = json.loads(p.read_text()); assert r["source_commit"] == os.environ["GITHUB_SHA"]; assert r["out_of_tree_sdk_replay"]["status"] == r["installed_ros2_mcap_qualification"]["status"] == "passed"'
+          sha256sum -c -- "$RELEASE_NAME.tar.gz.sha256"
+          python3 - <<'PY'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          name = os.environ["RELEASE_NAME"]
+          report = json.loads(Path(f"{name}.verification.json").read_text())
+          archive = Path(f"{name}.tar.gz")
+          assert report["release_name"] == name
+          assert report["ros_distro"] == os.environ["ROS_DISTRO"]
+          assert report["source_commit"] == os.environ["GITHUB_SHA"]
+          assert report["tarball_sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
+          assert report["out_of_tree_sdk_replay"]["status"] == "passed"
+          assert report["installed_ros2_mcap_qualification"]["status"] == "passed"
+          assert report["ci"] == {"run_id": os.environ["GITHUB_RUN_ID"],
+                                  "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"]}
+          PY
 
       - name: Upload verified portable application
         uses: actions/upload-artifact@v4
         with:
-          name: rodaq-linux-amd64-${{ matrix.ros }}-attempt-${{ github.run_attempt }}
+          name: ${{ steps.package.outputs.name }}
           path: |
-            build/release-ci/output/*.tar.gz
-            build/release-ci/output/*.tar.gz.sha256
-            build/release-ci/output/release-verification-*.json
+            build/release-ci/output/${{ steps.package.outputs.name }}.tar.gz
+            build/release-ci/output/${{ steps.package.outputs.name }}.tar.gz.sha256
+            build/release-ci/output/${{ steps.package.outputs.name }}.verification.json
+          overwrite: true
           if-no-files-found: error
           compression-level: 0
           retention-days: 30
@@ -159,7 +186,8 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: release-diagnostics-${{ matrix.ros }}-attempt-${{ github.run_attempt }}
+          name: release-diagnostics-${{ matrix.ros }}-amd64
+          overwrite: true
           path: |
             build/release-ci/*.log
             build/release-ci-build/CMakeCache.txt

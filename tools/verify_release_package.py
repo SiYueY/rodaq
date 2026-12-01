@@ -27,7 +27,9 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 BUILD_DIR = REPO_ROOT / "build" / "s1"
 WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
 OUT_DIR = REPO_ROOT / "build" / "s7-qualification"
-RELEASE_NAME = "rodaq-0.1.0-linux-amd64-humble"
+RELEASE_NAME = ""
+VERSION_PATTERN = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+RELEASE_NAME_PATTERN = rf"rodaq-(?P<version>{VERSION_PATTERN})-linux-amd64-(?P<ros>humble|jazzy)"
 ROS_DISTRO = "humble"
 BEARER_TOKEN = "rodaq_release_qual_bearer_secret_256bit_0123456789abcdef"
 ROS_DOMAIN_ID = 53
@@ -41,6 +43,17 @@ EXPORT_MCAP: Path | None = None
 BUILD_EVIDENCE: dict = {}
 
 
+def project_release_name(ros_distro: str, source: Path = REPO_ROOT / "CMakeLists.txt") -> str:
+    """The CMake project declaration is the sole version authority."""
+    version = re.search(
+        rf"^\s*project\(RoDAQ\s+VERSION\s+({VERSION_PATTERN})(?=\s|\))",
+        source.read_text(encoding="utf-8"), re.MULTILINE,
+    )
+    if version is None or ros_distro not in ("humble", "jazzy"):
+        raise RuntimeError("Cannot determine a valid RoDAQ release name")
+    return f"rodaq-{version.group(1)}-linux-amd64-{ros_distro}"
+
+
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -51,7 +64,7 @@ def sha256_file(path: Path) -> str:
 
 def extract_release(tarball: Path, destination: Path) -> None:
     """Extract only a trusted RoDAQ archive with its single expected root."""
-    if not re.fullmatch(r"rodaq-[0-9.]+-linux-amd64-(humble|jazzy)", RELEASE_NAME):
+    if not re.fullmatch(RELEASE_NAME_PATTERN, RELEASE_NAME):
         raise RuntimeError("Invalid release archive name")
     with tarfile.open(tarball, "r:gz") as tf:
         members = tf.getmembers()
@@ -228,6 +241,9 @@ def prepare_release_build() -> None:
         targets += ["rodaq_fake_acquisition", "rodaq_fake_storage"]
     run_checked(["cmake", "--build", str(BUILD_DIR), "-j", str(BUILD_JOBS), "--target", *targets])
     cache = cache_values(BUILD_DIR)
+    expected_version = re.fullmatch(RELEASE_NAME_PATTERN, RELEASE_NAME).group("version")
+    if cache.get("CMAKE_PROJECT_VERSION") != expected_version:
+        raise RuntimeError("Configured CMake project version does not match release name")
     link = shlex.split((BUILD_DIR / "server/CMakeFiles/rodaq.dir/link.txt").read_text())
     linked_paths = {(BUILD_DIR / "server" / arg).resolve() for arg in link if arg.endswith(".a")}
     linked_archives = {}
@@ -1213,7 +1229,10 @@ def main() -> int:
     parser.add_argument("--drogon-source", type=Path)
     parser.add_argument("--drogon-build-dir", type=Path)
     parser.add_argument("--json-license", type=Path)
-    parser.add_argument("--runtime-only", type=Path, help="Test an existing archive without a build tree")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--runtime-only", type=Path, help="Test an existing archive without a build tree")
+    mode.add_argument("--print-release-name", action="store_true",
+                      help="Print the canonical package name without building")
     parser.add_argument("--external-publisher", action="store_true")
     parser.add_argument("--export-mcap", type=Path)
     args = parser.parse_args()
@@ -1221,9 +1240,15 @@ def main() -> int:
         parser.error("--jobs must be positive")
     ROS_DISTRO = args.ros_distro
     ROS_DOMAIN_ID = args.domain_id
+    if args.print_release_name:
+        print(project_release_name(ROS_DISTRO))
+        return 0
     if args.runtime_only:
         archive = args.runtime_only.resolve()
         RELEASE_NAME = archive.name.removesuffix(".tar.gz")
+        identity = re.fullmatch(RELEASE_NAME_PATTERN, RELEASE_NAME)
+        if not archive.name.endswith(".tar.gz") or identity is None or identity.group("ros") != ROS_DISTRO:
+            parser.error("Archive name must match the target ROS distribution and release naming specification")
         EXTERNAL_PUBLISHER = args.external_publisher
         EXPORT_MCAP = args.export_mcap
         print(json.dumps(run_installed_ros2_mcap_workload_and_restart_check(archive), indent=2))
@@ -1245,27 +1270,33 @@ def main() -> int:
     BUILD_DIR = Path(args.build_dir).resolve()
     ROS_DISTRO = args.ros_distro
     ROS_DOMAIN_ID = args.domain_id
-    version = re.search(r"project\(RoDAQ VERSION ([0-9.]+)", (REPO_ROOT / "CMakeLists.txt").read_text())
-    if version is None:
-        raise RuntimeError("Cannot determine project version")
-    RELEASE_NAME = f"rodaq-{version.group(1)}-linux-amd64-{ROS_DISTRO}"
-    report_path = OUT_DIR / f"release-verification-{ROS_DISTRO}.json"
+    RELEASE_NAME = project_release_name(ROS_DISTRO)
+    report_path = OUT_DIR / f"{RELEASE_NAME}.verification.json"
     if report_path.exists() or (OUT_DIR / f"{RELEASE_NAME}.tar.gz").exists():
         raise RuntimeError("Use a new output directory; existing release evidence is immutable")
     prepare_release_build()
     stage_dir, tarball, digest = stage_release_package()
     oot = replay_out_of_tree_sdk(tarball)
     runtime = run_installed_ros2_mcap_workload_and_restart_check(tarball)
+    if clean_commit(REPO_ROOT) != BUILD_EVIDENCE["source_commit"]:
+        raise RuntimeError("Source changed during release verification")
     report = {
         "release_name": RELEASE_NAME,
         "ros_distro": ROS_DISTRO,
         "staged_dir": str(stage_dir.relative_to(REPO_ROOT)),
         "tarball": str(tarball.relative_to(REPO_ROOT)),
         "tarball_sha256": digest,
-        "source_commit": run_checked(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"]).strip(),
+        "source_commit": BUILD_EVIDENCE["source_commit"],
         "out_of_tree_sdk_replay": oot,
         "installed_ros2_mcap_qualification": runtime,
     }
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        if os.environ["GITHUB_SHA"] != report["source_commit"]:
+            raise RuntimeError("GitHub Actions SHA does not match release source")
+        report["ci"] = {
+            "run_id": os.environ["GITHUB_RUN_ID"],
+            "run_attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+        }
     temporary_report = report_path.with_suffix(".tmp")
     temporary_report.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     temporary_report.replace(report_path)

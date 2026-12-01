@@ -17,6 +17,33 @@ SPEC.loader.exec_module(verifier)
 
 
 class ReleasePackageGuardTest(unittest.TestCase):
+    def test_release_names_follow_project_version(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "CMakeLists.txt"
+            source.write_text("project(RoDAQ VERSION 2.13.4 LANGUAGES C CXX)\n")
+            for ros in ("humble", "jazzy"):
+                self.assertEqual(verifier.project_release_name(ros, source),
+                                 f"rodaq-2.13.4-linux-amd64-{ros}")
+            for invalid in ("1.2", "1.2.3.4", "01.2.3", "1.2.3-rc.1"):
+                source.write_text(f"project(RoDAQ VERSION {invalid} LANGUAGES C CXX)\n")
+                with self.assertRaises(RuntimeError):
+                    verifier.project_release_name("humble", source)
+        for ros in ("humble", "jazzy"):
+            result = subprocess.check_output([sys.executable, str(SCRIPT), "--ros-distro",
+                                              ros, "--print-release-name"], text=True)
+            self.assertEqual(result.strip(), verifier.project_release_name(ros))
+
+    def test_runtime_only_rejects_invalid_archive_names(self):
+        for name in ("rodaq-1.2.3-linux-amd64-jazzy.tar.gz",
+                     "rodaq-1.2-linux-amd64-humble.tar.gz",
+                     "rodaq-1.2.3-linux-amd64-humble",
+                     "rodaq-1.2.3-linux-amd64-humble-attempt-1.tar.gz"):
+            with self.subTest(name=name):
+                result = subprocess.run([sys.executable, str(SCRIPT), "--runtime-only", name,
+                                         "--ros-distro", "humble"], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Archive name must match", result.stderr)
+
     def test_optimized_execution_rejected(self):
         result = subprocess.run([sys.executable, "-O", str(SCRIPT), "--help"],
                                 capture_output=True, text=True)
@@ -24,7 +51,7 @@ class ReleasePackageGuardTest(unittest.TestCase):
         self.assertIn("requires Python without optimization", result.stderr)
 
     def test_archive_entries_and_inventory(self):
-        root = verifier.RELEASE_NAME
+        root = verifier.RELEASE_NAME = verifier.project_release_name("humble")
         for variant in ("valid", "traversal", "symlink", "hardlink", "duplicate",
                         "extra", "bad_hash", "missing", "outside"):
             with self.subTest(variant=variant), tempfile.TemporaryDirectory() as directory:

@@ -32,6 +32,21 @@ ctest --preset dev
 
 每个通过 REL-1～REL-3 的平台在对应成功运行的 Artifacts 中提供
 tar.gz、SHA-256 校验和及 JSON 验证报告（保留 30 天）。
+
+发行名称主体统一为 rodaq-<version>-linux-<arch>-<ros-distro>，版本号唯一来源为
+CMakeLists.txt 的 project(RoDAQ VERSION ...)。例如 Humble amd64：
+
+    rodaq-0.1.0-linux-amd64-humble.tar.gz
+    rodaq-0.1.0-linux-amd64-humble.tar.gz.sha256
+    rodaq-0.1.0-linux-amd64-humble.verification.json
+
+Artifact 与解压根目录使用同一个名称主体，不含 Git SHA、日期或 attempt 后缀。
+同一 CI Run 的重试可替换同名 Artifact；不同 Run 相互独立。提交 SHA、
+Run ID 和 Run Attempt 记录在验证报告中。本地打包不覆盖既有产物。
+正式发布使用 v<version> Git Tag 与 RoDAQ v<version> Release 标题，
+仅发布同一 Tag 提交已通过质量及发行门禁的产物，不覆盖已经发布的版本；
+修复后提升版本号。当前工作流仅生成候选包，不自动发布正式 Tag。
+
 下载后先校验，再解压并按包内 README 或 [Server 部署说明](server/README.md)
 配置对应 ROS 2 环境、独立状态目录与录制卷。
 CI 候选包不是 GitHub Releases 正式版本，也不代表 ARM64 或完整生产资格。

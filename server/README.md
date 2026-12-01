@@ -102,6 +102,10 @@ python3 tools/verify_release_package.py --build-dir build/<release-build> \
 The verifier rebuilds from the clean tracked source and prepared dependency
 build, uses an offline npm cache for the locked Web dependencies, and refuses
 to overwrite existing release evidence. Use a fresh output directory per attempt.
+The archive, extracted root, checksum and verification report share the canonical
+name rodaq-<version>-linux-amd64-<ros-distro> (CMake project version).
+The report is named <name>.verification.json. Query the name without building
+using --print-release-name with the matching --ros-distro.
 The archive may be tested in a separate sourced runtime environment without a
 source or build tree by passing `--runtime-only /path/to/archive.tar.gz` with
 the matching `--ros-distro` and a dedicated `--domain-id`. Use only trusted RoDAQ
