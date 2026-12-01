@@ -1227,8 +1227,21 @@ finally:
                 code, op, _ = http_json(base_url, "POST", f"/api/tasks/{local_task_id}/operations",
                                         {"kind": "start", "parameters": {}}, idem_key="local-start")
                 assert code == 202 and wait_op(op["data"]["operation_id"], local_task_id)["state"] == "succeeded"
-                # Short recording, reusing the REL-3 publisher.
-                time.sleep(1.2)
+                # Start acceptance is not DDS discovery completion. Wait for
+                # actual Record admission rather than a fixed sleep.
+                deadline = time.monotonic() + 10.0
+                while time.monotonic() < deadline:
+                    if ros_pub is not None and ros_pub.poll() is not None:
+                        raise RuntimeError("REL-3 publisher exited before local recording")
+                    code, local_runtime, _ = http_json(
+                        base_url, "GET", f"/api/tasks/{local_task_id}/runtime")
+                    assert code == 200, local_runtime
+                    if any(int(p["admission"]["accepted_records"]) > 0
+                           for p in local_runtime["data"]["pipelines"]):
+                        break
+                    time.sleep(0.1)
+                else:
+                    raise RuntimeError(f"Default launcher admitted no records: {local_runtime}")
                 code, op, _ = http_json(base_url, "POST", f"/api/tasks/{local_task_id}/operations",
                                         {"kind": "stop", "parameters": {}}, idem_key="local-stop")
                 assert code == 202 and wait_op(op["data"]["operation_id"], local_task_id)["state"] == "succeeded"
