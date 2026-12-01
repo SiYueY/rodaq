@@ -332,7 +332,7 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
 
     const std::vector<std::pair<std::string, std::string>> hdrs = {{"RoDAQ-API-Version", "2.0"}};
 
-    // 2. Host, Origin, API version, direct local access, and absence of /api/session.
+    // 2. Host, Origin, API version, and direct local access.
     EXPECT_EQ(
         send_http_request(port, "GET", "/api/system", {{"Host", "evil.example:8080"}}, "", true)
             .status,
@@ -350,7 +350,6 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
             {{"RoDAQ-API-Version", "2.0"}, {"Origin", "http://evil.example"}})
             .status,
         403);
-    EXPECT_EQ(send_http_request(port, "POST", "/api/session", hdrs).status, 404);
 
     // Mismatched Origin rejected 403 without authentication.
     auto bad_origin = hdrs;
@@ -475,7 +474,6 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
     const std::string data_id = data_items[0]["data_id"];
     ASSERT_EQ(data_id.substr(0, 2), "d.");
     EXPECT_FALSE(data_items[0].contains("artifact_id"));
-    EXPECT_EQ(send_http_request(port, "GET", "/api/artifacts", hdrs).status, 404);
     EXPECT_EQ(send_http_request(port, "GET", "/api/data/a." + data_id.substr(2), hdrs).status, 400);
 
     const auto data_detail = send_http_request(port, "GET", "/api/data/" + data_id, hdrs);

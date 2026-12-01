@@ -63,7 +63,7 @@ const SAMPLE_CAPS: CapabilitiesData = {
   },
 };
 
-describe('Task Editor compatibility table & simplified Portable TaskConfig (WEB-E2E-002/013)', () => {
+describe('Task Editor supported-plugin table & simplified Portable TaskConfig (WEB-E2E-002/013)', () => {
   it('gates official ROS 2 and MCAP editors strictly on exact plugin_id + plugin_version', () => {
     expect(isOfficialRos2EditorSupported(OFFICIAL_ROS2_PLUGIN_ID, '1.0.0')).toBe(true);
     expect(isOfficialRos2EditorSupported(OFFICIAL_ROS2_PLUGIN_ID, '2.0.0')).toBe(false);

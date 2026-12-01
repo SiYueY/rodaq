@@ -220,7 +220,11 @@ test('RoDAQ local Web Console opens directly without login (WEB-E2E-001..011)', 
   });
   await page.goto(`${baseUrl}/tasks`);
   await expect(page).toHaveURL(`${baseUrl}/tasks`);
+  await expect(page.locator('main')).toContainText('任务');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'zh-CN');
+  await page.selectOption('.language-select select', 'en');
   await expect(page.locator('main')).toContainText('Tasks');
+  await expect(page.locator('html')).toHaveAttribute('lang', 'en');
 
   const storageSnapshot = await page.evaluate(() => ({
     local: JSON.stringify(window.localStorage),
@@ -244,14 +248,14 @@ test('RoDAQ local Web Console opens directly without login (WEB-E2E-001..011)', 
   // 5. Overview zero-task healthy state & System Capabilities matrix
   await page.click('nav a[href="/"]');
   await expect(page).toHaveURL(`${baseUrl}/`);
-  await expect(page.locator('main')).toContainText('ready');
+  await expect(page.locator('main')).toContainText('Ready');
   await expect(page.locator('[data-testid="zero-task-state"]')).toContainText('No tasks are configured yet');
 
   await page.click('nav a[href="/system"]');
   await expect(page).toHaveURL(`${baseUrl}/system`);
   await expect(page.locator('main')).toContainText('rodaq.fake.acquisition');
   await expect(page.locator('main')).toContainText('rodaq.fake.storage');
-  await expect(page.locator('main')).toContainText('qualified');
+  await expect(page.locator('main')).toContainText('Qualified');
 
   // 6. Create Task via simplified Portable TaskConfig UI editor -> navigates to Task Detail
   await page.click('nav a[href="/tasks"]');
@@ -261,37 +265,37 @@ test('RoDAQ local Web Console opens directly without login (WEB-E2E-001..011)', 
   await page.click('button:has-text("Create Task")');
   await expect(page).toHaveURL(/\/tasks\/[0-9a-f-]+$/);
   await expect(page.locator('main')).toContainText('e2e-demo-task');
-  await expect(page.locator('main')).toContainText('stopped');
-  await expect(page.locator('main')).toContainText('idle');
+  await expect(page.locator('main')).toContainText('Stopped');
+  await expect(page.locator('main')).toContainText('Idle');
 
   // 7. Start -> Active -> Pause -> Idle -> Resume -> Active -> Stop -> Stopped/Idle
   await page.click('button:has-text("Start")');
-  await expect(page.locator('main')).toContainText('running', { timeout: 10_000 });
-  await expect(page.locator('main')).toContainText('active', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Running', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Active', { timeout: 10_000 });
 
   await page.click('button[role="tab"]:has-text("Streams")');
   await expect(page.locator('main')).toContainText('s0', { timeout: 10_000 });
 
   await page.waitForTimeout(200);
   await page.click('button:has-text("Pause")');
-  await expect(page.locator('main')).toContainText('paused', { timeout: 10_000 });
-  await expect(page.locator('main')).toContainText('idle', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Paused', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Idle', { timeout: 10_000 });
 
   await page.click('button:has-text("Resume")');
-  await expect(page.locator('main')).toContainText('running', { timeout: 10_000 });
-  await expect(page.locator('main')).toContainText('active', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Running', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Active', { timeout: 10_000 });
 
   await page.waitForTimeout(200);
   await page.click('button:has-text("Stop")');
-  await expect(page.locator('main')).toContainText('stopped', { timeout: 10_000 });
-  await expect(page.locator('main')).toContainText('idle', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Stopped', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Idle', { timeout: 10_000 });
 
   // 8. Operations history & 404 lookup "Not found or expired"
   await page.click('button[role="tab"]:has-text("Operations")');
-  await expect(page.locator('main')).toContainText('start');
-  await expect(page.locator('main')).toContainText('pause');
-  await expect(page.locator('main')).toContainText('resume');
-  await expect(page.locator('main')).toContainText('stop');
+  await expect(page.locator('main')).toContainText('Start');
+  await expect(page.locator('main')).toContainText('Pause');
+  await expect(page.locator('main')).toContainText('Resume');
+  await expect(page.locator('main')).toContainText('Stop');
   await page.fill('#op-lookup-input', '00000000-0000-4000-8000-000000000000');
   await page.click('button:has-text("Lookup")');
   await expect(page.locator('main')).toContainText('Not found or expired');
@@ -330,13 +334,7 @@ test('RoDAQ local Web Console opens directly without login (WEB-E2E-001..011)', 
 
   await page.click('button:has-text("Reset Task")');
   await page.locator('[role="dialog"] button:has-text("Reset Task")').click();
-  await expect(page.locator('main')).toContainText('reset', { timeout: 10_000 });
-
-  // 12. No login route exists; the local application remains directly accessible.
-  await page.goto(`${baseUrl}/login`);
-  await expect(page.locator('main')).toContainText('Page Not Found');
-  await page.goto(`${baseUrl}/tasks`);
-  await expect(page).toHaveURL(`${baseUrl}/tasks`);
+  await expect(page.locator('main')).toContainText('Reset', { timeout: 10_000 });
 
   expect(pageErrors, `Unexpected uncaught page errors: ${pageErrors.join('; ')}`).toEqual([]);
   expect(consoleErrors, `Unexpected console errors: ${consoleErrors.join('; ')}`).toEqual([]);

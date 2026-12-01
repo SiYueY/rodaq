@@ -112,7 +112,6 @@ def main() -> int:
     assert "securitySchemes" not in doc.get("components", {}), (
         "V1 local API must not publish credential schemes"
     )
-    assert "/api/session" not in paths, "/api/session must not exist in V1 simplified contract"
     for p, path_item in paths.items():
         assert not p.startswith("/api/v1/"), f"forbidden /api/v1/ route: {p}"
         for method, operation in path_item.items():

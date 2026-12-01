@@ -1,4 +1,6 @@
 <script setup lang="ts">
+import { useI18n } from 'vue-i18n';
+import { enumLabel } from '../../../i18n';
 import type { PipelineRuntimeData } from '../../../api/generated';
 import { formatDecimalCount, formatIecBytes, formatRatePerSec } from '../../../format/decimal';
 import { formatDurationMs, formatTimestampUtc } from '../../../format/time';
@@ -8,45 +10,47 @@ defineProps<{
   pipelines: readonly PipelineRuntimeData[];
   stale: boolean;
 }>();
+
+const { t } = useI18n();
 </script>
 
 <template>
   <article class="card">
     <div class="row-actions" style="justify-content: space-between; margin-bottom: 10px">
-      <h2 class="card-title" style="margin: 0">Pipelines (Receive → Admission → Queue/Writer/Storage → Commit)</h2>
-      <StatusBadge v-if="stale" label="Snapshot Stale (rates not interpolated)" tone="warning" />
+      <h2 class="card-title" style="margin: 0">{{ t('runtime.pipelinesTitle') }}</h2>
+      <StatusBadge v-if="stale" :label="t('runtime.snapshotStale')" tone="warning" />
     </div>
 
-    <div v-if="pipelines.length === 0" class="muted">No pipeline runtime published yet.</div>
+    <div v-if="pipelines.length === 0" class="muted">{{ t('runtime.noPipelines') }}</div>
 
     <div v-else class="table-wrap">
       <table class="data-table">
         <thead>
           <tr>
-            <th scope="col">Pipeline</th>
-            <th scope="col">Condition / Gate</th>
-            <th scope="col" class="num">Recv Rate</th>
-            <th scope="col" class="num">Accepted / Rejected</th>
-            <th scope="col" class="num">Queue (Rec / Bytes / HWM / Age)</th>
-            <th scope="col" class="num">Writer Logical</th>
-            <th scope="col" class="num">Storage Physical</th>
-            <th scope="col" class="num">Commit Lag / Pending</th>
-            <th scope="col">Last Committed Data</th>
+            <th scope="col">{{ t('runtime.pipeline') }}</th>
+            <th scope="col">{{ t('runtime.conditionGate') }}</th>
+            <th scope="col" class="num">{{ t('runtime.recvRate') }}</th>
+            <th scope="col" class="num">{{ t('runtime.acceptedRejected') }}</th>
+            <th scope="col" class="num">{{ t('runtime.queue') }}</th>
+            <th scope="col" class="num">{{ t('runtime.writerLogical') }}</th>
+            <th scope="col" class="num">{{ t('runtime.storagePhysical') }}</th>
+            <th scope="col" class="num">{{ t('runtime.commitLagPending') }}</th>
+            <th scope="col">{{ t('runtime.lastCommittedData') }}</th>
           </tr>
         </thead>
         <tbody>
           <tr v-for="p in pipelines" :key="p.pipeline_id">
             <td>
               <strong class="mono">p.{{ p.pipeline_id }}</strong>
-              <StatusBadge :label="p.required ? 'Required' : 'Optional'" tone="neutral" />
+              <StatusBadge :label="p.required ? t('runtime.required') : t('runtime.optional')" tone="neutral" />
             </td>
             <td>
               <StatusBadge
-                :label="p.condition"
+                :label="enumLabel(p.condition)"
                 :tone="p.condition === 'active' ? 'success' : p.condition === 'failed' ? 'danger' : 'warning'"
               />
               <StatusBadge
-                :label="p.gate_state === 'open' ? 'Gate Open' : 'Gate Closed'"
+                :label="p.gate_state === 'open' ? t('runtime.gateOpen') : t('runtime.gateClosed')"
                 :tone="p.gate_state === 'open' ? 'info' : 'neutral'"
               />
             </td>
@@ -74,8 +78,8 @@ defineProps<{
               <div class="muted">
                 {{
                   p.commit.pending_segments !== 0
-                    ? `Sealed/Pending commit (${p.commit.pending_segments})`
-                    : '0 pending'
+                    ? t('runtime.sealedPending', { count: p.commit.pending_segments })
+                    : t('runtime.zeroPending')
                 }}
               </div>
             </td>

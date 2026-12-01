@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { ref } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { enumLabel } from '../../../i18n';
 import { CLIENT_TIMEOUTS } from '../../../api/client';
 import type { OperationData, OperationPageData } from '../../../api/generated';
 import { ApiFailure } from '../../../api/errors';
@@ -22,6 +24,7 @@ const emit = defineEmits<{
 }>();
 
 const app = useAppStore();
+const { t } = useI18n();
 const lookupId = ref('');
 const lookupResult = ref<OperationData | null>(null);
 const lookupNotFound = ref(false);
@@ -63,20 +66,20 @@ async function runLookup(): Promise<void> {
 <template>
   <article class="card">
     <div class="row-actions" style="justify-content: space-between; margin-bottom: 12px">
-      <h2 class="card-title" style="margin: 0">Operation History (Current Daemon)</h2>
+      <h2 class="card-title" style="margin: 0">{{ t('operation.title') }}</h2>
       <div class="row-actions">
         <button type="button" class="btn" :disabled="!hasPrev" @click="emit('prevPage')">
-          Previous Page
+          {{ t('common.previousPage') }}
         </button>
         <button type="button" class="btn" :disabled="!page?.has_more" @click="emit('nextPage')">
-          Next Page
+          {{ t('common.nextPage') }}
         </button>
-        <button type="button" class="btn" @click="emit('refresh')">Refresh</button>
+        <button type="button" class="btn" @click="emit('refresh')">{{ t('common.refresh') }}</button>
       </div>
     </div>
 
     <form class="row-actions" style="margin-bottom: 12px" @submit.prevent="runLookup">
-      <label for="op-lookup-input" class="muted" style="font-size: 0.85rem">Lookup Operation ID:</label>
+      <label for="op-lookup-input" class="muted" style="font-size: 0.85rem">{{ t('operation.lookupId') }}</label>
       <input
         id="op-lookup-input"
         v-model="lookupId"
@@ -84,53 +87,52 @@ async function runLookup(): Promise<void> {
         placeholder="UUID"
         style="padding: 4px 8px; border: 1px solid var(--border-strong); border-radius: 4px; width: 280px"
       />
-      <button type="submit" class="btn">Lookup</button>
+      <button type="submit" class="btn">{{ t('common.lookup') }}</button>
     </form>
 
     <div v-if="lookupNotFound" class="banner banner-info" role="status">
       <span>
-        <strong>Not found or expired:</strong> Operation ID is not in retained history. Inspect
-        current Task generation, Desired/Execution state, and committed Data above.
+        <strong>{{ t('operation.notFoundTitle') }}</strong> {{ t('operation.notFoundBody') }}
       </span>
     </div>
-    <ErrorPanel v-if="lookupError" :error="lookupError" title="Operation Lookup Error" />
+    <ErrorPanel v-if="lookupError" :error="lookupError" :title="t('operation.lookupError')" />
     <div v-if="lookupResult" class="banner banner-info">
       <span>
-        Lookup <code class="mono">{{ lookupResult.operation_id }}</code>:
-        <strong>{{ lookupResult.kind }}</strong> ·
-        <StatusBadge :label="lookupResult.state" :tone="stateTone(lookupResult.state)" /> ·
-        gen <code class="mono">{{ lookupResult.control_generation }}</code>
+        {{ t('common.lookup') }} <code class="mono">{{ lookupResult.operation_id }}</code>:
+        <strong>{{ enumLabel(lookupResult.kind) }}</strong> ·
+        <StatusBadge :label="enumLabel(lookupResult.state)" :tone="stateTone(lookupResult.state)" /> ·
+        {{ t('operation.generation') }} <code class="mono">{{ lookupResult.control_generation }}</code>
       </span>
     </div>
 
-    <ErrorPanel v-if="error" :error="error" title="Operation History Error" />
+    <ErrorPanel v-if="error" :error="error" :title="t('operation.historyError')" />
 
     <div v-if="page?.history_truncated" class="banner banner-warning" role="status">
-      <span>Older operation history exceeds the current daemon's retained window.</span>
+      <span>{{ t('operation.olderHistory') }}</span>
     </div>
 
     <div class="table-wrap">
       <table class="data-table">
         <thead>
           <tr>
-            <th scope="col">Kind</th>
-            <th scope="col">Operation ID</th>
-            <th scope="col">Accepted</th>
-            <th scope="col" class="num">Gen</th>
-            <th scope="col">State</th>
-            <th scope="col">Terminal</th>
-            <th scope="col">Retryability</th>
-            <th scope="col">Domain</th>
-            <th scope="col">Data Impact</th>
+            <th scope="col">{{ t('operation.kind') }}</th>
+            <th scope="col">{{ t('operation.operationId') }}</th>
+            <th scope="col">{{ t('operation.accepted') }}</th>
+            <th scope="col" class="num">{{ t('operation.generation') }}</th>
+            <th scope="col">{{ t('operation.state') }}</th>
+            <th scope="col">{{ t('operation.terminal') }}</th>
+            <th scope="col">{{ t('operation.retryability') }}</th>
+            <th scope="col">{{ t('operation.domain') }}</th>
+            <th scope="col">{{ t('operation.dataImpact') }}</th>
           </tr>
         </thead>
         <tbody>
           <tr v-if="!page || page.items.length === 0">
-            <td colspan="9" class="muted">No operations recorded in this daemon app.</td>
+            <td colspan="9" class="muted">{{ t('operation.empty') }}</td>
           </tr>
           <template v-for="op in page?.items ?? []" :key="op.operation_id">
             <tr>
-              <td><strong>{{ op.kind }}</strong></td>
+              <td><strong>{{ enumLabel(op.kind) }}</strong></td>
               <td>
                 <button
                   type="button"
@@ -143,20 +145,20 @@ async function runLookup(): Promise<void> {
               </td>
               <td class="mono">{{ formatTimestampUtc(op.accepted_at) }}</td>
               <td class="num">{{ op.control_generation }}</td>
-              <td><StatusBadge :label="op.state" :tone="stateTone(op.state)" /></td>
+              <td><StatusBadge :label="enumLabel(op.state)" :tone="stateTone(op.state)" /></td>
               <td class="mono">{{ formatTimestampUtc(op.terminal_at) }}</td>
-              <td>{{ op.retryability ?? '—' }}</td>
-              <td>{{ op.failure_domain ?? '—' }}</td>
+              <td>{{ op.retryability ? enumLabel(op.retryability) : '—' }}</td>
+              <td>{{ op.failure_domain ? enumLabel(op.failure_domain) : '—' }}</td>
               <td>
                 <StatusBadge
-                  :label="op.data_impact"
+                  :label="enumLabel(op.data_impact)"
                   :tone="op.data_impact === 'none' ? 'neutral' : 'warning'"
                 />
               </td>
             </tr>
             <tr v-if="expandedOpId === op.operation_id">
               <td colspan="9" style="background: var(--bg-subtle)">
-                <strong>Diagnostic message:</strong> {{ op.message ?? 'None' }}
+                <strong>{{ t('operation.diagnostic') }}</strong> {{ op.message ?? t('common.none') }}
               </td>
             </tr>
           </template>

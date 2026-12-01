@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed } from 'vue';
+import { useI18n } from 'vue-i18n';
 import type { SnapshotFreshnessState } from '../api/generated';
 import { formatAgeSeconds, formatDurationMs } from '../format/time';
 import StatusBadge from './StatusBadge.vue';
@@ -11,19 +12,17 @@ const props = defineProps<{
   nowMs?: number;
 }>();
 
+const { t } = useI18n();
+
 const tone = computed(() => {
-  if (props.freshness === 'fresh') {
-    return 'success';
-  }
-  if (props.freshness === 'stale') {
-    return 'warning';
-  }
+  if (props.freshness === 'fresh') return 'success';
+  if (props.freshness === 'stale') return 'warning';
   return 'neutral';
 });
 
 const text = computed(() => {
   if (props.freshness === 'unknown') {
-    return 'Not observed';
+    return t('common.notObserved');
   }
   const ageSuffix =
     props.freshness === 'stale'
@@ -33,7 +32,7 @@ const text = computed(() => {
           ? ` (${formatDurationMs(props.serverAgeMs)})`
           : ''
       : '';
-  return props.freshness === 'fresh' ? 'Fresh' : `Stale${ageSuffix}`;
+  return props.freshness === 'fresh' ? t('common.fresh') : `${t('common.stale')}${ageSuffix}`;
 });
 </script>
 

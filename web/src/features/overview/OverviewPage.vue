@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
+import { useI18n } from 'vue-i18n';
+import { enumLabel } from '../../i18n';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { PageData, SystemData, TaskSummaryData } from '../../api/generated';
 import { usePolling } from '../../composables/usePolling';
@@ -13,6 +15,7 @@ import ErrorPanel from '../../components/ErrorPanel.vue';
 import DataTable, { type TableColumn } from '../../components/DataTable.vue';
 
 const app = useAppStore();
+const { t } = useI18n();
 const nowMs = ref(Date.now());
 const cursorStack = ref<(string | undefined)[]>([undefined]);
 const currentCursor = computed(() => cursorStack.value[cursorStack.value.length - 1]);
@@ -55,17 +58,17 @@ const tasksPoll = usePolling<PageData<TaskSummaryData>>({
   getFloorMs: () => app.pollingFloorMs,
 });
 
-const taskColumns: TableColumn[] = [
-  { key: 'name', label: 'Task' },
-  { key: 'desired', label: 'Desired' },
-  { key: 'condition', label: 'Execution Condition' },
-  { key: 'op', label: 'Current Operation' },
-  { key: 'streams', label: 'Streams (Recv/Total)', numeric: true },
-  { key: 'rate', label: 'Accepted Rate', numeric: true },
-  { key: 'lag', label: 'Commit Lag', numeric: true },
-  { key: 'impact', label: 'Data Impact' },
-  { key: 'freshness', label: 'Freshness' },
-];
+const taskColumns = computed<TableColumn[]>(() => [
+  { key: 'name', label: t('common.task') },
+  { key: 'desired', label: t('overview.desired') },
+  { key: 'condition', label: t('overview.executionCondition') },
+  { key: 'op', label: t('overview.currentOperation') },
+  { key: 'streams', label: t('overview.streamsReceivedTotal'), numeric: true },
+  { key: 'rate', label: t('overview.acceptedRate'), numeric: true },
+  { key: 'lag', label: t('overview.commitLag'), numeric: true },
+  { key: 'impact', label: t('overview.dataImpact') },
+  { key: 'freshness', label: t('overview.freshness') },
+]);
 
 const tasks = computed(() => tasksPoll.state.data?.items ?? []);
 const system = computed(() => systemPoll.state.data ?? app.systemSnapshot);
@@ -75,22 +78,25 @@ const issues = computed(() => {
   const sys = system.value;
   if (sys) {
     if (sys.deployment_error) {
-      list.push({ tone: 'warning', text: `Deployment warning: ${sys.deployment_error}` });
+      list.push({ tone: 'warning', text: t('overview.deploymentWarning', { message: sys.deployment_error }) });
     }
     for (const v of sys.volumes) {
       if (v.pressure !== 'normal') {
         list.push({
           tone: v.pressure === 'critical' || v.pressure === 'protected' ? 'danger' : 'warning',
-          text: `Volume "${v.name}" pressure is ${v.pressure}`,
+          text: t('overview.volumePressureIssue', { name: v.name, pressure: v.pressure }),
         });
       }
     }
   }
-  for (const t of tasks.value) {
-    if (t.data_impact !== 'none') {
+  for (const task of tasks.value) {
+    if (task.data_impact !== 'none') {
       list.push({
         tone: 'danger',
-        text: `Task ${t.name ?? t.task_id} reports Data Impact: ${t.data_impact}`,
+        text: t('overview.taskImpactIssue', {
+          task: task.name ?? task.task_id,
+          impact: task.data_impact,
+        }),
       });
     }
   }
@@ -140,30 +146,30 @@ onBeforeUnmount(() => {
 <template>
   <section>
     <div class="page-header">
-      <h1>Overview</h1>
+      <h1>{{ t('overview.title') }}</h1>
       <div class="row-actions">
-        <RouterLink to="/tasks/new" class="btn btn-primary">Create Task</RouterLink>
+        <RouterLink to="/tasks/new" class="btn btn-primary">{{ t('overview.createTask') }}</RouterLink>
         <button type="button" class="btn" @click="systemPoll.refreshNow(); tasksPoll.refreshNow()">
-          Refresh
+          {{ t('common.refresh') }}
         </button>
       </div>
     </div>
 
-    <ErrorPanel v-if="systemPoll.state.error" :error="systemPoll.state.error" title="System Status Error" />
-    <ErrorPanel v-if="tasksPoll.state.error" :error="tasksPoll.state.error" title="Task Summary Error" />
+    <ErrorPanel v-if="systemPoll.state.error" :error="systemPoll.state.error" :title="t('overview.systemStatusError')" />
+    <ErrorPanel v-if="tasksPoll.state.error" :error="tasksPoll.state.error" :title="t('overview.taskSummaryError')" />
 
     <div class="grid-3">
       <article class="card">
-        <h2 class="card-title">Service Status</h2>
+        <h2 class="card-title">{{ t('overview.serviceStatus') }}</h2>
         <div v-if="!system && systemPoll.state.phase === 'loading'" class="skeleton" aria-hidden="true" />
         <template v-else-if="system">
           <div class="row-actions" style="margin-bottom: 8px">
             <StatusBadge
-              :label="`Phase: ${system.server_phase}`"
+              :label="t('overview.phase', { phase: enumLabel(system.server_phase) })"
               :tone="system.server_phase === 'ready' ? 'success' : 'warning'"
             />
             <StatusBadge
-              :label="system.core_ready ? 'Core Ready' : 'Core Not Ready'"
+              :label="system.core_ready ? t('overview.coreReady') : t('overview.coreNotReady')"
               :tone="system.core_ready ? 'success' : 'warning'"
             />
             <FreshnessBadge
@@ -178,11 +184,11 @@ onBeforeUnmount(() => {
 
       <article class="card">
         <div class="row-actions" style="justify-content: space-between; margin-bottom: 8px">
-          <h2 class="card-title" style="margin: 0">Volume Pressure</h2>
-          <RouterLink to="/system" class="mono">Details</RouterLink>
+          <h2 class="card-title" style="margin: 0">{{ t('overview.volumePressure') }}</h2>
+          <RouterLink to="/system" class="mono">{{ t('common.details') }}</RouterLink>
         </div>
         <div v-if="!system" class="skeleton" aria-hidden="true" />
-        <div v-else-if="system.volumes.length === 0" class="muted">No volumes reported</div>
+        <div v-else-if="system.volumes.length === 0" class="muted">{{ t('overview.noVolumes') }}</div>
         <div v-else>
           <div
             v-for="v in system.volumes"
@@ -192,10 +198,10 @@ onBeforeUnmount(() => {
           >
             <span>
               <strong>{{ v.name }}</strong>
-              <span class="muted"> · Free {{ formatIecBytes(v.free_bytes) }} / {{ formatIecBytes(v.total_bytes) }}</span>
+              <span class="muted"> · {{ t('overview.freeBytes', { free: formatIecBytes(v.free_bytes), total: formatIecBytes(v.total_bytes) }) }}</span>
             </span>
             <StatusBadge
-              :label="v.pressure"
+              :label="enumLabel(v.pressure)"
               :tone="v.pressure === 'normal' ? 'success' : v.pressure === 'low' ? 'warning' : 'danger'"
             />
           </div>
@@ -203,28 +209,28 @@ onBeforeUnmount(() => {
       </article>
 
       <article class="card">
-        <h2 class="card-title">Process &amp; Backlog</h2>
+        <h2 class="card-title">{{ t('overview.processBacklog') }}</h2>
         <div v-if="!system" class="skeleton" aria-hidden="true" />
         <div v-else style="font-size: 0.875rem">
           <div>
             RSS: <strong class="mono">{{ formatIecBytes(system.resources.rss_bytes) }}</strong>
-            · Threads: <strong class="mono">{{ system.resources.threads }}</strong>
+            · {{ t('overview.threads') }}: <strong class="mono">{{ system.resources.threads }}</strong>
             · FDs: <strong class="mono">{{ system.resources.open_fds }}</strong>
           </div>
           <div style="margin-top: 6px">
-            Downloads: <strong class="mono">{{ system.backlog.active_downloads }}</strong>
-            · Commits: <strong class="mono">{{ system.backlog.commit_items }}</strong>
-            · Commit Bytes: <strong class="mono">{{ formatIecBytes(system.backlog.commit_bytes) }}</strong>
+            {{ t('overview.downloads') }}: <strong class="mono">{{ system.backlog.active_downloads }}</strong>
+            · {{ t('overview.commits') }}: <strong class="mono">{{ system.backlog.commit_items }}</strong>
+            · {{ t('overview.commitBytes') }}: <strong class="mono">{{ formatIecBytes(system.backlog.commit_bytes) }}</strong>
           </div>
         </div>
       </article>
     </div>
 
     <article v-if="issues.length > 0" class="card">
-      <h2 class="card-title">Active Issues</h2>
+      <h2 class="card-title">{{ t('overview.activeIssues') }}</h2>
       <ul style="margin: 0; padding-left: 18px">
         <li v-for="(item, idx) in issues" :key="idx" style="margin-bottom: 4px">
-          <StatusBadge :label="item.tone === 'danger' ? 'Alert' : 'Warning'" :tone="item.tone" />
+          <StatusBadge :label="item.tone === 'danger' ? t('common.alert') : t('common.warning')" :tone="item.tone" />
           {{ item.text }}
         </li>
       </ul>
@@ -232,10 +238,10 @@ onBeforeUnmount(() => {
 
     <article class="card">
       <div class="row-actions" style="justify-content: space-between; margin-bottom: 12px">
-        <h2 class="card-title" style="margin: 0">Tasks</h2>
+        <h2 class="card-title" style="margin: 0">{{ t('overview.tasks') }}</h2>
         <div class="row-actions">
           <button type="button" class="btn" :disabled="cursorStack.length <= 1" @click="prevPage">
-            Previous Page
+            {{ t('common.previousPage') }}
           </button>
           <button
             type="button"
@@ -243,21 +249,21 @@ onBeforeUnmount(() => {
             :disabled="!tasksPoll.state.data?.has_more"
             @click="nextPage"
           >
-            Next Page
+            {{ t('common.nextPage') }}
           </button>
         </div>
       </div>
 
       <div v-if="tasksPoll.state.phase === 'loading' && !tasksPoll.state.data" class="skeleton" aria-hidden="true" />
       <div v-else-if="tasks.length === 0" class="muted" data-testid="zero-task-state">
-        Service is healthy. No tasks are configured yet.
+        {{ t('overview.zeroTasks') }}
       </div>
       <DataTable
         v-else
         :columns="taskColumns"
         :rows="tasks"
         :row-key="(r) => r.task_id"
-        caption="Configured RoDAQ tasks"
+        :caption="t('overview.configuredTasks')"
       >
         <template #row="{ row }">
           <td>
@@ -266,10 +272,10 @@ onBeforeUnmount(() => {
             </RouterLink>
             <div class="mono muted">{{ row.task_id }}</div>
           </td>
-          <td><StatusBadge :label="row.desired_state" tone="info" /></td>
+          <td><StatusBadge :label="enumLabel(row.desired_state)" tone="info" /></td>
           <td>
             <StatusBadge
-              :label="row.execution_condition"
+              :label="enumLabel(row.execution_condition)"
               :tone="conditionTone(row.execution_condition)"
             />
           </td>
@@ -283,7 +289,7 @@ onBeforeUnmount(() => {
           <td class="num">{{ formatDurationMs(row.runtime_summary.commit_lag_ms) }}</td>
           <td>
             <StatusBadge
-              :label="row.data_impact"
+              :label="enumLabel(row.data_impact)"
               :tone="row.data_impact === 'none' ? 'neutral' : 'danger'"
             />
           </td>

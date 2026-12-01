@@ -801,7 +801,7 @@ def run_installed_ros2_mcap_workload_and_restart_check(tarball: Path) -> dict:
             cmd = (
                 f'source /opt/ros/{ROS_DISTRO}/setup.bash && '
                 f'export LD_LIBRARY_PATH="{prefix / "lib"}:$LD_LIBRARY_PATH" && '
-                f'exec "{prefix / "bin/rodaq"}" --deployment "{dep_file}"'
+                f'exec "{prefix / "bin/rodaq"}" --config "{dep_file}"'
             )
             p = subprocess.Popen(
                 ["bash", "-lc", cmd],

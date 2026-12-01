@@ -8,12 +8,13 @@ import type {
 export const OFFICIAL_ROS2_PLUGIN_ID = 'com.rodaq.acquisition.ros2';
 export const OFFICIAL_MCAP_PLUGIN_ID = 'com.rodaq.storage.mcap';
 
-export const COMPATIBLE_ROS2_VERSIONS = new Set<string>(['1.0.0']);
-export const COMPATIBLE_MCAP_VERSIONS = new Set<string>(['1.0.0']);
+export const SUPPORTED_ROS2_EDITOR_VERSIONS = new Set<string>(['1.0.0']);
+export const SUPPORTED_MCAP_EDITOR_VERSIONS = new Set<string>(['1.0.0']);
 
 export interface FieldIssue {
   path: string;
-  message: string;
+  messageKey: string;
+  params?: Record<string, string | number>;
 }
 
 export interface IdentityDiffSummary {
@@ -26,11 +27,11 @@ export interface IdentityDiffSummary {
 }
 
 export function isOfficialRos2EditorSupported(pluginId: string, pluginVersion: string): boolean {
-  return pluginId === OFFICIAL_ROS2_PLUGIN_ID && COMPATIBLE_ROS2_VERSIONS.has(pluginVersion);
+  return pluginId === OFFICIAL_ROS2_PLUGIN_ID && SUPPORTED_ROS2_EDITOR_VERSIONS.has(pluginVersion);
 }
 
 export function isOfficialMcapEditorSupported(pluginId: string, pluginVersion: string): boolean {
-  return pluginId === OFFICIAL_MCAP_PLUGIN_ID && COMPATIBLE_MCAP_VERSIONS.has(pluginVersion);
+  return pluginId === OFFICIAL_MCAP_PLUGIN_ID && SUPPORTED_MCAP_EDITOR_VERSIONS.has(pluginVersion);
 }
 
 export function buildQualifiedMcapConfig(
@@ -148,54 +149,54 @@ export function validateTaskDraft(
 ): FieldIssue[] {
   const issues: FieldIssue[] = [];
   if (draft.format_version !== '1.0') {
-    issues.push({ path: '/format_version', message: 'format_version must be 1.0' });
+    issues.push({ path: '/format_version', messageKey: 'validation.formatVersion' });
   }
   if (draft.name && new TextEncoder().encode(draft.name).length > 128) {
-    issues.push({ path: '/name', message: 'Task name must be <= 128 UTF-8 bytes' });
+    issues.push({ path: '/name', messageKey: 'validation.taskName' });
   }
   const hasSegDur = isPositiveInteger(draft.segment_policy.max_duration_ms);
   const hasSegBytes = isPositiveInteger(draft.segment_policy.max_physical_bytes);
   if (!hasSegDur && !hasSegBytes) {
     issues.push({
       path: '/segment_policy',
-      message: 'At least one positive segment bound (max_duration_ms or max_physical_bytes) is required',
+      messageKey: 'validation.segmentBound',
     });
   }
   if (draft.retention_policy.mode !== 'keep_all' && draft.retention_policy.mode !== 'rolling') {
-    issues.push({ path: '/retention_policy/mode', message: 'retention_policy.mode must be keep_all or rolling' });
+    issues.push({ path: '/retention_policy/mode', messageKey: 'validation.retentionMode' });
   } else if (draft.retention_policy.mode === 'rolling') {
     const hasRetDur = isPositiveInteger(draft.retention_policy.max_duration_ms);
     const hasRetBytes = isPositiveInteger(draft.retention_policy.max_physical_bytes);
     if (!hasRetDur && !hasRetBytes) {
       issues.push({
         path: '/retention_policy',
-        message: 'Rolling retention requires at least one positive bound (max_duration_ms or max_physical_bytes)',
+        messageKey: 'validation.rollingBound',
       });
     }
   }
 
   if (!draft.pipelines.length) {
-    issues.push({ path: '/pipelines', message: 'At least one pipeline is required' });
+    issues.push({ path: '/pipelines', messageKey: 'validation.pipelineRequired' });
   }
 
   draft.pipelines.forEach((p: PortablePipelineConfig, pIdx: number) => {
     const base = `/pipelines/${pIdx}`;
     if (!p.resource_profile) {
-      issues.push({ path: `${base}/resource_profile`, message: 'Resource profile required' });
+      issues.push({ path: `${base}/resource_profile`, messageKey: 'validation.resourceProfile' });
     }
     if (!p.output_root) {
-      issues.push({ path: `${base}/output_root`, message: 'Output root required' });
+      issues.push({ path: `${base}/output_root`, messageKey: 'validation.outputRoot' });
     }
     if (!p.acquisition.plugin_id || !p.acquisition.plugin_version) {
       issues.push({
         path: `${base}/acquisition`,
-        message: 'Exact acquisition plugin_id and plugin_version are required',
+        messageKey: 'validation.acquisitionExact',
       });
     }
     if (!p.storage.plugin_id || !p.storage.plugin_version) {
       issues.push({
         path: `${base}/storage`,
-        message: 'Exact storage plugin_id and plugin_version are required',
+        messageKey: 'validation.storageExact',
       });
     }
     if (caps) {
@@ -207,7 +208,8 @@ export function validateTaskDraft(
       if (!acqAllowed) {
         issues.push({
           path: `${base}/acquisition/plugin_version`,
-          message: `Acquisition ${p.acquisition.plugin_id}@${p.acquisition.plugin_version} is not installed+allowed`,
+          messageKey: 'validation.acquisitionUnavailable',
+          params: { plugin: `${p.acquisition.plugin_id}@${p.acquisition.plugin_version}` },
         });
       }
       const stoAllowed = eligibleBackendsForRole(caps, 'storage').some(
@@ -217,12 +219,13 @@ export function validateTaskDraft(
       if (!stoAllowed) {
         issues.push({
           path: `${base}/storage/plugin_version`,
-          message: `Storage ${p.storage.plugin_id}@${p.storage.plugin_version} is not installed+allowed`,
+          messageKey: 'validation.storageUnavailable',
+          params: { plugin: `${p.storage.plugin_id}@${p.storage.plugin_version}` },
         });
       }
     }
     if (!p.streams.length) {
-      issues.push({ path: `${base}/streams`, message: 'At least one stream is required' });
+      issues.push({ path: `${base}/streams`, messageKey: 'validation.streamRequired' });
     }
     if (isOfficialMcapEditorSupported(p.storage.plugin_id, p.storage.plugin_version)) {
       const mcapCfg = p.storage.config;
@@ -230,14 +233,14 @@ export function validateTaskDraft(
       if (profile !== 'ros2' && profile !== 'generic') {
         issues.push({
           path: `${base}/storage/config/profile`,
-          message: 'MCAP profile must be ros2 or generic',
+          messageKey: 'validation.mcapProfile',
         });
       }
       if ('ros_distro' in mcapCfg && mcapCfg.ros_distro !== undefined) {
         if (profile === 'generic') {
           issues.push({
             path: `${base}/storage/config/ros_distro`,
-            message: 'MCAP generic profile forbids ros_distro',
+            messageKey: 'validation.mcapGenericDistro',
           });
         } else if (
           typeof mcapCfg.ros_distro !== 'string' ||
@@ -245,7 +248,7 @@ export function validateTaskDraft(
         ) {
           issues.push({
             path: `${base}/storage/config/ros_distro`,
-            message: 'ros_distro must match ^[a-z][a-z0-9_-]{0,31}$',
+            messageKey: 'validation.rosDistro',
           });
         }
       }
@@ -255,12 +258,13 @@ export function validateTaskDraft(
       if (!s.stream_key || !/^[!-~]{1,128}$/.test(s.stream_key)) {
         issues.push({
           path: `${base}/streams/${sIdx}/stream_key`,
-          message: 'stream_key must be 1..128 visible ASCII chars',
+          messageKey: 'validation.streamKey',
         });
       } else if (seenKeys.has(s.stream_key)) {
         issues.push({
           path: `${base}/streams/${sIdx}/stream_key`,
-          message: `Duplicate stream_key "${s.stream_key}" within pipeline`,
+          messageKey: 'validation.duplicateStreamKey',
+          params: { streamKey: s.stream_key },
         });
       } else {
         seenKeys.add(s.stream_key);

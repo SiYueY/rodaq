@@ -32,6 +32,7 @@ ctest --preset dev
 ```
 
 浏览器打开 http://127.0.0.1:8080，直接进入管理界面，无需登录或管理凭证。
+Web 默认使用简体中文，可在界面中切换中文/English；语言偏好仅保存在浏览器本地，不影响 API、Task 配置或 Data 格式。
 默认运行数据存放在 `$HOME/.local/share/rodaq`，与程序目录分离；
 可通过 `--data-root` 指定绝对目录，或使用 `--config` 显式部署配置。
 
@@ -69,6 +70,6 @@ CI 候选包不是 GitHub Releases 正式版本，也不代表真实机器人部
 - [C++17 编码规范入口](docs/coding_guidelines/cpp_coding_guidelines.md) · [仓库协作约定](AGENTS.md)
 - [Apache License 2.0](LICENSE)
 
-### Pre-release data layout
+### Version boundaries
 
-RoDAQ uses the Data domain across the SDK, HTTP API and Web console. The data volume layout is version 2.0 (`.rodaq/data/`); Manifest schema 2.0 and MCAP content are unchanged. Older volume layout 1.0 is rejected without migrating or deleting existing recording files. Use a fresh state/volume for this pre-release revision and retain old volumes with their original executable. HTTP API 2.0 rejects earlier API 1.x clients and Web bundles; deploy matching components. Rebuild SDK consumers against the current headers and libraries.
+RoDAQ ships Server, Web, SDK and plugins as one versioned release. Use components from the same release. Persistent state and Data formats are validated on open; unsupported formats fail closed and are never rewritten implicitly.

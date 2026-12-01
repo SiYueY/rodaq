@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 
 const props = defineProps<{
   open: boolean;
@@ -9,18 +10,14 @@ const props = defineProps<{
   busy?: boolean;
 }>();
 
-const emit = defineEmits<{
-  confirm: [];
-  cancel: [];
-}>();
+const emit = defineEmits<{ confirm: []; cancel: [] }>();
+const { t } = useI18n();
 
 const panelRef = ref<HTMLElement | null>(null);
 let previouslyFocused: HTMLElement | null = null;
 
 function focusableElements(): HTMLElement[] {
-  if (!panelRef.value) {
-    return [];
-  }
+  if (!panelRef.value) return [];
   return Array.from(
     panelRef.value.querySelectorAll<HTMLElement>(
       'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
@@ -29,9 +26,7 @@ function focusableElements(): HTMLElement[] {
 }
 
 function onKeydown(ev: KeyboardEvent): void {
-  if (!props.open) {
-    return;
-  }
+  if (!props.open) return;
   if (ev.key === 'Escape' && !props.busy) {
     ev.preventDefault();
     emit('cancel');
@@ -39,9 +34,7 @@ function onKeydown(ev: KeyboardEvent): void {
   }
   if (ev.key === 'Tab') {
     const items = focusableElements();
-    if (items.length === 0) {
-      return;
-    }
+    if (items.length === 0) return;
     const first = items[0];
     const last = items[items.length - 1];
     if (ev.shiftKey && document.activeElement === first) {
@@ -62,11 +55,8 @@ watch(
       document.addEventListener('keydown', onKeydown);
       await nextTick();
       const items = focusableElements();
-      if (items.length > 0) {
-        items[0].focus();
-      } else {
-        panelRef.value?.focus();
-      }
+      if (items.length > 0) items[0].focus();
+      else panelRef.value?.focus();
     } else {
       document.removeEventListener('keydown', onKeydown);
       previouslyFocused?.focus();
@@ -92,11 +82,11 @@ onBeforeUnmount(() => {
       tabindex="-1"
     >
       <h2 style="margin: 0 0 12px 0; font-size: 1.125rem">{{ title }}</h2>
-      <div style="margin-bottom: 16px">
-        <slot />
-      </div>
+      <div style="margin-bottom: 16px"><slot /></div>
       <div class="row-actions" style="justify-content: flex-end">
-        <button type="button" class="btn" :disabled="busy" @click="emit('cancel')">Cancel</button>
+        <button type="button" class="btn" :disabled="busy" @click="emit('cancel')">
+          {{ t('common.cancel') }}
+        </button>
         <button
           type="button"
           class="btn"

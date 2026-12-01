@@ -7,6 +7,8 @@ export class ApiFailure extends Error {
   readonly retryAfterMs: number | null;
   readonly apiError: ApiErrorBody | null;
   readonly kind: ApiFailureKind;
+  readonly messageKey: string | null;
+  readonly messageParams: Record<string, string | number> | null;
 
   constructor(params: {
     message: string;
@@ -15,6 +17,8 @@ export class ApiFailure extends Error {
     retryAfterMs: number | null;
     apiError: ApiErrorBody | null;
     kind: ApiFailureKind;
+    messageKey?: string | null;
+    messageParams?: Record<string, string | number> | null;
   }) {
     super(params.message);
     this.name = 'ApiFailure';
@@ -23,6 +27,8 @@ export class ApiFailure extends Error {
     this.retryAfterMs = params.retryAfterMs;
     this.apiError = params.apiError;
     this.kind = params.kind;
+    this.messageKey = params.messageKey ?? null;
+    this.messageParams = params.messageParams ?? null;
   }
 }
 

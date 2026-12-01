@@ -122,6 +122,7 @@ export function usePolling<T>(options: PollingOptions<T>): PollingHandle<T> {
           ? err
           : new ApiFailure({
               message: err instanceof Error ? err.message : 'Poll failed',
+              messageKey: err instanceof Error ? null : 'error.pollFailed',
               httpStatus: null,
               requestId: null,
               retryAfterMs: null,

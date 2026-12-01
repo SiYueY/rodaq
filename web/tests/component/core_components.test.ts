@@ -249,7 +249,7 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
       },
     });
     await flushPromises();
-    expect(wrapper.find('[data-testid="task-header"]').text()).toContain('stopped');
+    expect(wrapper.find('[data-testid="task-header"]').text()).toContain('Stopped');
 
     // Trigger Start on Task A -> 504 returns outcome-unknown banner and NEVER auto-resends!
     const startBtn = wrapper.findAll('button').find((b) => b.text() === 'Start');

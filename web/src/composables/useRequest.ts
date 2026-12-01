@@ -70,6 +70,7 @@ export function useRequest<T>(
           ? err
           : new ApiFailure({
               message: err instanceof Error ? err.message : 'Request failed',
+              messageKey: err instanceof Error ? null : 'error.requestFailed',
               httpStatus: null,
               requestId: null,
               retryAfterMs: null,

@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
+import { useI18n } from 'vue-i18n';
+import { enumLabel } from '../../i18n';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type {
   OperationData,
@@ -29,6 +31,7 @@ type TabKey = 'overview' | 'streams' | 'operations' | 'configuration' | 'data';
 const route = useRoute();
 const router = useRouter();
 const app = useAppStore();
+const { t } = useI18n();
 const mutation = useTaskMutation();
 
 const taskId = computed(() => String(route.params.taskId ?? ''));
@@ -262,9 +265,9 @@ onBeforeUnmount(() => {
 
 <template>
   <section v-if="isTaskNotFound" class="card" role="alert">
-    <h1>Task Not Found (404)</h1>
-    <p>Task <code class="mono">{{ taskId }}</code> does not exist or has been retired.</p>
-    <RouterLink to="/tasks" class="btn">Back to Tasks</RouterLink>
+    <h1>{{ t('taskDetail.notFoundTitle') }}</h1>
+    <p>{{ t('taskDetail.notFoundBody', { taskId }) }}</p>
+    <RouterLink to="/tasks" class="btn">{{ t('taskDetail.backToTasks') }}</RouterLink>
   </section>
 
   <section v-else>
@@ -274,64 +277,64 @@ onBeforeUnmount(() => {
         <div class="mono muted">{{ taskId }}</div>
       </div>
       <div class="row-actions">
-        <RouterLink to="/tasks" class="btn">All Tasks</RouterLink>
+        <RouterLink to="/tasks" class="btn">{{ t('taskDetail.allTasks') }}</RouterLink>
         <button type="button" class="btn" @click="taskPoll.refreshNow(); runtimePoll.refreshNow()">
-          Refresh
+          {{ t('common.refresh') }}
         </button>
       </div>
     </div>
 
-    <ErrorPanel v-if="taskPoll.state.error" :error="taskPoll.state.error" title="Task Snapshot Error" />
-    <ErrorPanel v-if="mutation.lastError.value" :error="mutation.lastError.value" title="Control Operation Error" />
+    <ErrorPanel v-if="taskPoll.state.error" :error="taskPoll.state.error" :title="t('taskDetail.snapshotError')" />
+    <ErrorPanel v-if="mutation.lastError.value" :error="mutation.lastError.value" :title="t('taskDetail.controlError')" />
     <div v-if="mutation.outcomeUnknownMessage.value" class="banner banner-warning" role="status">
       <span>{{ mutation.outcomeUnknownMessage.value }}</span>
       <button type="button" class="btn" @click="taskPoll.refreshNow(); runtimePoll.refreshNow()">
-        Refresh Now
+        {{ t('common.refreshNow') }}
       </button>
     </div>
 
     <article v-if="!task" class="card">
-      <p class="muted">Loading authoritative snapshot for Task <code class="mono">{{ taskId }}</code>…</p>
+      <p class="muted">{{ t('taskDetail.loading', { taskId }) }}</p>
       <div class="skeleton" aria-hidden="true" />
     </article>
 
     <article v-else class="card" data-testid="task-header">
       <div class="grid-4">
         <div>
-          <div class="muted" style="font-size: 0.8rem">Desired State</div>
+          <div class="muted" style="font-size: 0.8rem">{{ t('taskDetail.desiredState') }}</div>
           <div style="margin-top: 4px">
-            <StatusBadge :label="task.desired_state" tone="info" />
+            <StatusBadge :label="enumLabel(task.desired_state)" tone="info" />
           </div>
         </div>
         <div>
-          <div class="muted" style="font-size: 0.8rem">Execution Condition</div>
+          <div class="muted" style="font-size: 0.8rem">{{ t('taskDetail.executionCondition') }}</div>
           <div style="margin-top: 4px">
             <StatusBadge
-              :label="task.execution_condition"
+              :label="enumLabel(task.execution_condition)"
               :tone="task.execution_condition === 'active' ? 'success' : task.execution_condition === 'failed' ? 'danger' : 'warning'"
             />
           </div>
         </div>
         <div>
-          <div class="muted" style="font-size: 0.8rem">Current Operation</div>
+          <div class="muted" style="font-size: 0.8rem">{{ t('taskDetail.currentOperation') }}</div>
           <div style="margin-top: 4px">
             <template v-if="currentOpPoll.state.data">
               <StatusBadge
-                :label="`${currentOpPoll.state.data.kind}: ${currentOpPoll.state.data.state}`"
+                :label="`${enumLabel(currentOpPoll.state.data.kind)}: ${enumLabel(currentOpPoll.state.data.state)}`"
                 :tone="currentOpPoll.state.data.state === 'succeeded' ? 'success' : currentOpPoll.state.data.state === 'failed' ? 'danger' : 'info'"
               />
             </template>
             <template v-else-if="trackedOpId">
-              <StatusBadge label="accepted / tracking" tone="info" />
+              <StatusBadge :label="t('taskDetail.acceptedTracking')" tone="info" />
             </template>
-            <span v-else class="muted">None active</span>
+            <span v-else class="muted">{{ t('taskDetail.noneActive') }}</span>
           </div>
         </div>
         <div>
-          <div class="muted" style="font-size: 0.8rem">Data Impact &amp; Freshness</div>
+          <div class="muted" style="font-size: 0.8rem">{{ t('taskDetail.dataImpactFreshness') }}</div>
           <div class="row-actions" style="margin-top: 4px">
             <StatusBadge
-              :label="task.data_impact"
+              :label="enumLabel(task.data_impact)"
               :tone="task.data_impact === 'none' ? 'neutral' : 'danger'"
             />
             <FreshnessBadge
@@ -357,7 +360,7 @@ onBeforeUnmount(() => {
       @operate="handleOperate"
     />
 
-    <nav class="tabs" role="tablist" aria-label="Task detail sections">
+    <nav class="tabs" role="tablist" :aria-label="t('taskDetail.sections')">
       <button
         type="button"
         role="tab"
@@ -366,7 +369,7 @@ onBeforeUnmount(() => {
         :class="{ active: activeTab === 'overview' }"
         @click="setTab('overview')"
       >
-        Overview
+        {{ t('taskDetail.overview') }}
       </button>
       <button
         type="button"
@@ -376,7 +379,7 @@ onBeforeUnmount(() => {
         :class="{ active: activeTab === 'streams' }"
         @click="setTab('streams')"
       >
-        Streams
+        {{ t('taskDetail.streams') }}
       </button>
       <button
         type="button"
@@ -386,7 +389,7 @@ onBeforeUnmount(() => {
         :class="{ active: activeTab === 'operations' }"
         @click="setTab('operations')"
       >
-        Operations
+        {{ t('taskDetail.operations') }}
       </button>
       <button
         type="button"
@@ -396,7 +399,7 @@ onBeforeUnmount(() => {
         :class="{ active: activeTab === 'configuration' }"
         @click="setTab('configuration')"
       >
-        Configuration
+        {{ t('taskDetail.configuration') }}
       </button>
       <button
         type="button"
@@ -406,14 +409,14 @@ onBeforeUnmount(() => {
         :class="{ active: activeTab === 'data' }"
         @click="setTab('data')"
       >
-        Data
+        {{ t('taskDetail.data') }}
       </button>
     </nav>
 
     <ErrorPanel
       v-if="runtimePoll.state.error && (activeTab === 'overview' || activeTab === 'streams')"
       :error="runtimePoll.state.error"
-      title="Runtime Snapshot Error (Header Preserved)"
+      :title="t('taskDetail.runtimeError')"
     />
 
     <template v-if="activeTab === 'overview'">
@@ -449,7 +452,7 @@ onBeforeUnmount(() => {
     <template v-else-if="activeTab === 'configuration'">
       <article class="card">
         <div class="row-actions" style="justify-content: space-between; margin-bottom: 10px">
-          <h2 class="card-title" style="margin: 0">Active Portable Task Configuration</h2>
+          <h2 class="card-title" style="margin: 0">{{ t('taskDetail.activeConfig') }}</h2>
           <div class="row-actions">
             <button
               type="button"
@@ -457,18 +460,18 @@ onBeforeUnmount(() => {
               :disabled="!configReq.state.data"
               @click="downloadConfigExport"
             >
-              Export JSON
+              {{ t('taskDetail.exportConfig') }}
             </button>
             <RouterLink
               v-if="task?.desired_state === 'stopped' && task?.execution_condition === 'idle'"
               :to="`/tasks/${encodeURIComponent(taskId)}/config`"
               class="btn btn-primary"
             >
-              Edit / Configure
+              {{ t('taskDetail.configure') }}
             </RouterLink>
           </div>
         </div>
-        <ErrorPanel v-if="configReq.state.error" :error="configReq.state.error" title="Config Load Error" />
+        <ErrorPanel v-if="configReq.state.error" :error="configReq.state.error" :title="t('taskDetail.configLoadError')" />
         <pre v-if="configReq.state.data" class="mono" style="overflow-x: auto; background: var(--bg-subtle); padding: 12px; border-radius: 4px">{{ configReq.state.data.rawJson }}</pre>
       </article>
     </template>

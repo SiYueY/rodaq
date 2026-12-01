@@ -1,99 +1,65 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue';
 import { RouterLink } from 'vue-router';
+import { useI18n } from 'vue-i18n';
 import type { OperationKind, TaskData } from '../../api/generated';
 import ConfirmDialog from '../../components/ConfirmDialog.vue';
 
-const props = defineProps<{
-  task: TaskData;
-  busy: boolean;
-}>();
-
-const emit = defineEmits<{
-  operate: [kind: OperationKind];
-}>();
+const props = defineProps<{ task: TaskData; busy: boolean }>();
+const emit = defineEmits<{ operate: [kind: OperationKind] }>();
+const { t } = useI18n();
 
 const confirmKind = ref<'reset' | 'retire' | null>(null);
-
 const isStoppedIdle = computed(
   () => props.task.desired_state === 'stopped' && props.task.execution_condition === 'idle',
 );
-
 const canStart = computed(
   () => !props.busy && (isStoppedIdle.value || props.task.execution_condition === 'failed'),
 );
-
 const canPause = computed(
   () =>
     !props.busy &&
     props.task.desired_state === 'running' &&
     (props.task.execution_condition === 'active' || props.task.execution_condition === 'degraded'),
 );
-
 const canResume = computed(
   () => !props.busy && props.task.desired_state === 'paused' && props.task.execution_condition === 'idle',
 );
-
 const canStop = computed(
-  () =>
-    !props.busy &&
-    (props.task.desired_state !== 'stopped' || props.task.execution_condition !== 'idle'),
+  () => !props.busy && (props.task.desired_state !== 'stopped' || props.task.execution_condition !== 'idle'),
 );
-
 const canConfigure = computed(() => !props.busy && isStoppedIdle.value);
 const canResetOrRetire = computed(() => !props.busy && isStoppedIdle.value);
 
 function confirmDanger(): void {
-  const k = confirmKind.value;
+  const kind = confirmKind.value;
   confirmKind.value = null;
-  if (k) {
-    emit('operate', k);
-  }
+  if (kind) emit('operate', kind);
 }
 </script>
 
 <template>
-  <section class="card" aria-label="Task Controls">
+  <section class="card" :aria-label="t('control.taskControls')">
     <div class="row-actions" style="justify-content: space-between">
       <div class="row-actions">
-        <button
-          type="button"
-          class="btn btn-primary"
-          :disabled="!canStart"
-          @click="emit('operate', 'start')"
-        >
-          Start
+        <button type="button" class="btn btn-primary" :disabled="!canStart" @click="emit('operate', 'start')">
+          {{ t('control.start') }}
         </button>
-        <button
-          type="button"
-          class="btn"
-          :disabled="!canPause"
-          @click="emit('operate', 'pause')"
-        >
-          Pause
+        <button type="button" class="btn" :disabled="!canPause" @click="emit('operate', 'pause')">
+          {{ t('control.pause') }}
         </button>
-        <button
-          type="button"
-          class="btn"
-          :disabled="!canResume"
-          @click="emit('operate', 'resume')"
-        >
-          Resume
+        <button type="button" class="btn" :disabled="!canResume" @click="emit('operate', 'resume')">
+          {{ t('control.resume') }}
         </button>
-        <button
-          type="button"
-          class="btn btn-danger"
-          :disabled="!canStop"
-          @click="emit('operate', 'stop')"
-        >
-          Stop
+        <button type="button" class="btn btn-danger" :disabled="!canStop" @click="emit('operate', 'stop')">
+          {{ t('control.stop') }}
         </button>
         <RouterLink
           v-if="canConfigure"
           :to="`/tasks/${encodeURIComponent(task.task_id)}/config`"
           class="btn"
         >
-          Configure
+          {{ t('control.configure') }}
         </RouterLink>
       </div>
 
@@ -104,7 +70,7 @@ function confirmDanger(): void {
           :disabled="!canResetOrRetire"
           @click="confirmKind = 'reset'"
         >
-          Reset Task
+          {{ t('control.resetTask') }}
         </button>
         <button
           type="button"
@@ -112,46 +78,35 @@ function confirmDanger(): void {
           :disabled="!canResetOrRetire"
           @click="confirmKind = 'retire'"
         >
-          Retire Task
+          {{ t('control.retireTask') }}
         </button>
       </div>
     </div>
 
     <ConfirmDialog
       :open="confirmKind === 'reset'"
-      title="Confirm Reset Task"
-      confirm-label="Reset Task"
+      :title="t('control.confirmReset')"
+      :confirm-label="t('control.resetTask')"
       :danger="true"
       :busy="busy"
       @cancel="confirmKind = null"
       @confirm="confirmDanger"
     >
-      <p>
-        Task <code class="mono">{{ task.task_id }}</code> (generation
-        <code class="mono">{{ task.control_generation }}</code>) will be reset.
-      </p>
-      <p>
-        <strong>Consequence:</strong> All committed data belonging to this Task will be
-        permanently deleted. Active ReadLeases may block completion.
-      </p>
+      <p>{{ t('control.resetBody', { taskId: task.task_id, generation: task.control_generation }) }}</p>
+      <p><strong>{{ t('control.consequence') }}</strong> {{ t('control.resetConsequence') }}</p>
     </ConfirmDialog>
 
     <ConfirmDialog
       :open="confirmKind === 'retire'"
-      title="Confirm Retire Task"
-      confirm-label="Retire Task"
+      :title="t('control.confirmRetire')"
+      :confirm-label="t('control.retireTask')"
       :danger="true"
       :busy="busy"
       @cancel="confirmKind = null"
       @confirm="confirmDanger"
     >
-      <p>
-        Task <code class="mono">{{ task.task_id }}</code> will be permanently retired (irreversible).
-      </p>
-      <p>
-        <strong>Preconditions:</strong> Task must be Stopped + Idle and eligible for data cleanup
-        under Core authority. Once retired, this Task ID cannot be restarted.
-      </p>
+      <p>{{ t('control.retireBody', { taskId: task.task_id }) }}</p>
+      <p><strong>{{ t('control.preconditions') }}</strong> {{ t('control.retirePreconditions') }}</p>
     </ConfirmDialog>
   </section>
 </template>

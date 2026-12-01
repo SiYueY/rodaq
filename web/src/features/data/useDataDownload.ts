@@ -1,4 +1,5 @@
 import { onScopeDispose, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import type { DataFileInfo } from '../../api/generated';
 import { ApiFailure } from '../../api/errors';
 import { useAppStore } from '../../composables/useApp';
@@ -33,6 +34,7 @@ function saveSmallFile(blob: Blob, name: string): void {
 
 export function useDataDownload() {
   const app = useAppStore();
+  const { t } = useI18n();
   const busyFileId = ref<string | null>(null);
   const error = ref<ApiFailure | null>(null);
   const notice = ref<string | null>(null);
@@ -57,7 +59,7 @@ export function useDataDownload() {
     // Opaque identifiers use one segment each. Reject traversal, encoding and redirects.
     if (!/^\/api\/data\/[A-Za-z0-9_.-]+\/files\/[A-Za-z0-9_.-]+$/.test(file.download_url) ||
         file.download_url.split('/').some((segment) => segment === '.' || segment === '..')) {
-      error.value = downloadFailure('Refused invalid data download URL');
+      error.value = downloadFailure(t('data.invalidDownloadUrl'));
       return false;
     }
 
@@ -78,28 +80,28 @@ export function useDataDownload() {
       signal.throwIfAborted();
       const length = head.contentLength === null ? NaN : Number(head.contentLength);
       if (!Number.isSafeInteger(length) || length < 0 || length !== file.size || head.etag !== `"${file.etag}"`) {
-        throw downloadFailure('Data metadata changed. Refresh the data before downloading.');
+        throw downloadFailure(t('data.metadataChanged'));
       }
       if (!destination && length > MAX_BUFFERED_BYTES) {
-        throw downloadFailure('Large downloads require browser support for saving directly to a file.');
+        throw downloadFailure(t('data.largeDownloadUnsupported'));
       }
 
       const response = await app.api.download(file.download_url, signal);
       body = response.body;
       signal.throwIfAborted();
       if (response.headers.get('ETag') !== head.etag || !body) {
-        throw downloadFailure('Data changed or became unavailable during download.');
+        throw downloadFailure(t('data.changedDuringDownload'));
       }
 
       let received = 0;
       const checked = new TransformStream<Uint8Array, Uint8Array>({
         transform(chunk, output) {
           received += chunk.byteLength;
-          if (received > length) throw downloadFailure('Data exceeded its declared size.');
+          if (received > length) throw downloadFailure(t('data.exceededSize'));
           output.enqueue(chunk);
         },
         flush() {
-          if (received !== length) throw downloadFailure('Data ended before its declared size.');
+          if (received !== length) throw downloadFailure(t('data.endedEarly'));
         },
       });
       if (destination) {
@@ -113,14 +115,14 @@ export function useDataDownload() {
         saveSmallFile(blob, file.display_name);
       }
       if (activeController !== controller) return false;
-      notice.value = 'Download completed.';
+      notice.value = t('data.downloadCompleted');
       return true;
     } catch (err) {
       if (!signal.aborted && activeController === controller &&
           !(err instanceof DOMException && err.name === 'AbortError')) {
         error.value = err instanceof ApiFailure
           ? err
-          : downloadFailure(err instanceof Error ? err.message : 'Download failed', 'network');
+          : downloadFailure(err instanceof Error ? err.message : t('error.downloadFailed'), 'network');
       }
       return false;
     } finally {

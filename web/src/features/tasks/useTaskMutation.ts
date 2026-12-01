@@ -1,4 +1,5 @@
 import { onScopeDispose, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type {
   DecimalString,
@@ -30,6 +31,7 @@ function isOutcomeUnknown(err: ApiFailure): boolean {
  */
 export function useTaskMutation() {
   const app = useAppStore();
+  const { t } = useI18n();
   const phase = ref<MutationPhase>('idle');
   const submitting = ref(false);
   const lastError = ref<ApiFailure | null>(null);
@@ -60,7 +62,7 @@ export function useTaskMutation() {
       if (isOutcomeUnknown(err)) {
         phase.value = 'unknown';
         outcomeUnknownMessage.value =
-          'Request outcome is unknown (timeout or network error). Authoritative Task state will be refreshed — do not blindly resend.';
+          t('mutation.unknownTimeout');
         lastError.value = null;
       } else {
         phase.value = 'error';
@@ -70,7 +72,7 @@ export function useTaskMutation() {
     } else {
       phase.value = 'unknown';
       outcomeUnknownMessage.value =
-        'Request outcome is unknown. Refresh authoritative Task state before retrying.';
+        t('mutation.unknown');
     }
   }
 

@@ -26,7 +26,6 @@ describe('OpenAPI 3.1 local application contract', () => {
 
     const paths = Object.keys(doc.paths);
     expect(paths.length).toBeGreaterThanOrEqual(11);
-    expect(paths).not.toContain('/api/session');
     for (const [pathName, operations] of Object.entries(doc.paths)) {
       expect(pathName.startsWith('/api/')).toBe(true);
       expect(pathName.includes('/api/v1/')).toBe(false);

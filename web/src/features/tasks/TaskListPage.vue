@@ -1,6 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
+import { useI18n } from 'vue-i18n';
+import { enumLabel } from '../../i18n';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { PageData, TaskSummaryData } from '../../api/generated';
 import { ApiFailure } from '../../api/errors';
@@ -13,6 +15,7 @@ import ErrorPanel from '../../components/ErrorPanel.vue';
 import DataTable, { type TableColumn } from '../../components/DataTable.vue';
 
 const app = useAppStore();
+const { t } = useI18n();
 const router = useRouter();
 const mutation = useTaskMutation();
 
@@ -43,15 +46,15 @@ const tasksPoll = usePolling<PageData<TaskSummaryData>>({
   getFloorMs: () => app.pollingFloorMs,
 });
 
-const columns: TableColumn[] = [
-  { key: 'name', label: 'Task / ID' },
-  { key: 'cfg', label: 'Config Version' },
-  { key: 'desired', label: 'Desired' },
-  { key: 'condition', label: 'Execution Condition' },
-  { key: 'op', label: 'Current Operation' },
-  { key: 'impact', label: 'Data Impact' },
-  { key: 'freshness', label: 'Freshness' },
-];
+const columns = computed<TableColumn[]>(() => [
+  { key: 'name', label: t('tasks.taskId') },
+  { key: 'cfg', label: t('tasks.configVersion') },
+  { key: 'desired', label: t('tasks.desired') },
+  { key: 'condition', label: t('tasks.executionCondition') },
+  { key: 'op', label: t('tasks.currentOperation') },
+  { key: 'impact', label: t('tasks.dataImpact') },
+  { key: 'freshness', label: t('tasks.freshness') },
+]);
 
 const rows = computed(() => tasksPoll.state.data?.items ?? []);
 
@@ -74,7 +77,7 @@ async function submitRawImport(): Promise<void> {
   importError.value = null;
   if (!importRawText.value.trim()) {
     importError.value = new ApiFailure({
-      message: 'Import JSON body is empty.',
+      message: t('tasks.importEmpty'),
       httpStatus: null,
       requestId: null,
       retryAfterMs: null,
@@ -87,7 +90,7 @@ async function submitRawImport(): Promise<void> {
     JSON.parse(importRawText.value);
   } catch {
     importError.value = new ApiFailure({
-      message: 'Import body is not valid JSON.',
+      message: t('tasks.importInvalid'),
       httpStatus: null,
       requestId: null,
       retryAfterMs: null,
@@ -150,31 +153,31 @@ onBeforeUnmount(() => {
 <template>
   <section>
     <div class="page-header">
-      <h1>Tasks</h1>
+      <h1>{{ t('tasks.title') }}</h1>
       <div class="row-actions">
-        <RouterLink to="/tasks/new" class="btn btn-primary">Create Task</RouterLink>
+        <RouterLink to="/tasks/new" class="btn btn-primary">{{ t('tasks.create') }}</RouterLink>
         <button type="button" class="btn" @click="showImport = !showImport">
-          {{ showImport ? 'Close Import' : 'Import JSON' }}
+          {{ showImport ? t('tasks.closeImport') : t('tasks.importJson') }}
         </button>
-        <button type="button" class="btn" @click="tasksPoll.refreshNow()">Refresh</button>
+        <button type="button" class="btn" @click="tasksPoll.refreshNow()">{{ t('common.refresh') }}</button>
       </div>
     </div>
 
     <article v-if="showImport" class="card">
-      <h2 class="card-title">Import Portable TaskConfig JSON</h2>
+      <h2 class="card-title">{{ t('tasks.importTitle') }}</h2>
       <p class="muted" style="margin: 0 0 10px 0; font-size: 0.85rem">
-        Server validates Portable TaskConfig V1 fields authoritatively.
+        {{ t('tasks.importHelp') }}
       </p>
-      <ErrorPanel v-if="importError" :error="importError" title="Import Rejected" />
+      <ErrorPanel v-if="importError" :error="importError" :title="t('tasks.importRejected')" />
       <div v-if="mutation.outcomeUnknownMessage.value" class="banner banner-warning" role="status">
         <span>{{ mutation.outcomeUnknownMessage.value }}</span>
       </div>
       <div class="form-field">
-        <label for="raw-import-file">Load JSON file</label>
+        <label for="raw-import-file">{{ t('tasks.loadJsonFile') }}</label>
         <input id="raw-import-file" type="file" accept=".json,application/json" @change="onFileSelected" />
       </div>
       <div class="form-field">
-        <label for="raw-import-json">Portable TaskConfig JSON</label>
+        <label for="raw-import-json">{{ t('tasks.portableJson') }}</label>
         <textarea
           id="raw-import-json"
           v-model="importRawText"
@@ -190,17 +193,17 @@ onBeforeUnmount(() => {
           :disabled="mutation.submitting.value"
           @click="submitRawImport"
         >
-          {{ mutation.submitting.value ? 'Importing…' : 'Submit Import' }}
+          {{ mutation.submitting.value ? t('tasks.importing') : t('tasks.submitImport') }}
         </button>
       </div>
     </article>
 
-    <ErrorPanel v-if="tasksPoll.state.error" :error="tasksPoll.state.error" title="Failed to Load Tasks" />
+    <ErrorPanel v-if="tasksPoll.state.error" :error="tasksPoll.state.error" :title="t('tasks.loadFailed')" />
 
     <article class="card">
       <div class="row-actions" style="justify-content: flex-end; margin-bottom: 10px">
         <button type="button" class="btn" :disabled="cursorStack.length <= 1" @click="prevPage">
-          Previous Page
+          {{ t('common.previousPage') }}
         </button>
         <button
           type="button"
@@ -208,7 +211,7 @@ onBeforeUnmount(() => {
           :disabled="!tasksPoll.state.data?.has_more"
           @click="nextPage"
         >
-          Next Page
+          {{ t('common.nextPage') }}
         </button>
       </div>
 
@@ -216,7 +219,7 @@ onBeforeUnmount(() => {
         :columns="columns"
         :rows="rows"
         :row-key="(r) => r.task_id"
-        empty-text="No tasks exist yet."
+        :empty-text="t('tasks.empty')"
       >
         <template #row="{ row }">
           <td>
@@ -226,17 +229,17 @@ onBeforeUnmount(() => {
             <div class="mono muted">{{ row.task_id }}</div>
           </td>
           <td class="mono">{{ row.config_version.slice(0, 12) }}</td>
-          <td><StatusBadge :label="row.desired_state" tone="info" /></td>
+          <td><StatusBadge :label="enumLabel(row.desired_state)" tone="info" /></td>
           <td>
             <StatusBadge
-              :label="row.execution_condition"
+              :label="enumLabel(row.execution_condition)"
               :tone="row.execution_condition === 'active' ? 'success' : row.execution_condition === 'failed' ? 'danger' : 'warning'"
             />
           </td>
           <td class="mono">{{ row.current_operation_id ?? '—' }}</td>
           <td>
             <StatusBadge
-              :label="row.data_impact"
+              :label="enumLabel(row.data_impact)"
               :tone="row.data_impact === 'none' ? 'neutral' : 'danger'"
             />
           </td>

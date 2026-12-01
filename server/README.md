@@ -9,14 +9,6 @@ RoDAQ V1 local daemon and HTTP control/query service (`rodaq` executable), built
 - Serves built Vue 3 static assets (`web/dist/`) on the same loopback origin with SPA fallback for non-`/api/` routes only.
 - Uses bounded execution domains (`control`, `control_reserve`, `query`, `query_reserve`, `maintenance`) and independent `DownloadSession` streaming (`DataReadHandle` → `DownloadRegistry` → Drogon async transport) with single-Range (`200`/`206`/`416`), `If-Range`, TCP backpressure, disconnect cancellation, and exactly-once `ReadLease` release.
 
-## Build & Run
-
-Configure with `-DRODAQ_BUILD_SERVER=ON` and `-DCMAKE_PREFIX_PATH=<drogon-prefix>`:
-
-```bash
-rodaq --deployment /etc/rodaq/deployment.json
-```
-
 ## Installed portable release candidate
 
 Use the archive for your target: Ubuntu 22.04 / ROS 2 Humble or Ubuntu 24.04 /
@@ -37,7 +29,9 @@ Extract the archive and run from its root:
 ```
 
 Open http://127.0.0.1:8080. No login, API token, installer or deployment JSON
-is required. The launcher loads the matching ROS 2 environment and packaged
+is required. The Web console defaults to Simplified Chinese and can switch between
+Chinese and English; locale is a browser-only UI preference and never changes the
+HTTP API, Task configuration, or Data formats. The launcher loads the matching ROS 2 environment and packaged
 libraries. The application locates its own Web assets and plugins and uses
 `$HOME/.local/share/rodaq/state` and `$HOME/.local/share/rodaq/volume` by default.
 It initializes empty roots once and reopens existing roots on subsequent runs.
@@ -50,8 +44,7 @@ absolute data root or HTTP port:
 
 The server stays in the foreground; stop tasks first, then press Ctrl+C.
 Upgrades may be extracted to a new directory without changing the data root.
-Existing custom deployments are not automatically migrated; use the explicit
-configuration mode below (remove the obsolete server.security object).
+Advanced deployments can use the current explicit configuration schema below.
 
 ### Advanced explicit deployment
 

@@ -22,6 +22,8 @@ export function formatZeroHzLabel(stream: StreamRuntimeData): {
 
 <script setup lang="ts">
 import { computed, ref } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { enumLabel } from '../../../i18n';
 import type { PipelineRuntimeData } from '../../../api/generated';
 import { formatDecimalCount, formatIecBytes } from '../../../format/decimal';
 import { formatTimestampUtc } from '../../../format/time';
@@ -37,6 +39,7 @@ const props = defineProps<{
   stale: boolean;
 }>();
 
+const { t } = useI18n();
 const sortBy = ref<'stable' | 'name' | 'rate'>('stable');
 const windowOffset = ref(0);
 const WINDOW_SIZE = 200;
@@ -69,20 +72,28 @@ const visibleRows = computed(() => {
   const start = Math.min(windowOffset.value, Math.max(0, flatRows.value.length - WINDOW_SIZE));
   return flatRows.value.slice(start, start + WINDOW_SIZE);
 });
+
+function localizedRateLabel(stream: StreamRuntimeData): string {
+  const formatted = formatZeroHzLabel(stream);
+  if (stream.received.records_per_second === 0) {
+    return stream.source_ready ? t('runtime.sourceSilent') : t('runtime.noSource');
+  }
+  return formatted.label;
+}
 </script>
 
 <template>
   <article class="card">
     <div class="row-actions" style="justify-content: space-between; margin-bottom: 10px">
       <h2 class="card-title" style="margin: 0">
-        Streams ({{ flatRows.length }})
+        {{ t('runtime.streamsCount', { count: flatRows.length }) }}
       </h2>
       <div class="row-actions">
-        <label for="stream-sort" class="muted" style="font-size: 0.85rem">View sort:</label>
+        <label for="stream-sort" class="muted" style="font-size: 0.85rem">{{ t('runtime.viewSort') }}</label>
         <select id="stream-sort" v-model="sortBy">
-          <option value="stable">Server identity order</option>
-          <option value="name">Name (client view)</option>
-          <option value="rate">Receive Hz (client view)</option>
+          <option value="stable">{{ t('runtime.serverIdentityOrder') }}</option>
+          <option value="name">{{ t('runtime.nameClient') }}</option>
+          <option value="rate">{{ t('runtime.rateClient') }}</option>
         </select>
         <template v-if="needsWindowing">
           <button
@@ -91,7 +102,7 @@ const visibleRows = computed(() => {
             :disabled="windowOffset === 0"
             @click="windowOffset = Math.max(0, windowOffset - WINDOW_SIZE)"
           >
-            Prev 200
+            {{ t('runtime.prev200') }}
           </button>
           <button
             type="button"
@@ -99,26 +110,26 @@ const visibleRows = computed(() => {
             :disabled="windowOffset + WINDOW_SIZE >= flatRows.length"
             @click="windowOffset = windowOffset + WINDOW_SIZE"
           >
-            Next 200
+            {{ t('runtime.next200') }}
           </button>
         </template>
       </div>
     </div>
 
-    <div v-if="flatRows.length === 0" class="muted">No streams published yet.</div>
+    <div v-if="flatRows.length === 0" class="muted">{{ t('runtime.noStreams') }}</div>
     <div v-else class="table-wrap">
       <table class="data-table">
         <thead>
           <tr>
-            <th scope="col">Pipeline / Stream</th>
-            <th scope="col">Entry Ready</th>
-            <th scope="col">Source Ready</th>
-            <th scope="col">Receiving</th>
-            <th scope="col">Last Receive</th>
-            <th scope="col" class="num">Hz</th>
-            <th scope="col" class="num">Received (Rec / Bytes)</th>
-            <th scope="col" class="num">Accepted / Rejected</th>
-            <th scope="col">Top Reject Reason</th>
+            <th scope="col">{{ t('runtime.pipelineStream') }}</th>
+            <th scope="col">{{ t('runtime.entryReady') }}</th>
+            <th scope="col">{{ t('runtime.sourceReady') }}</th>
+            <th scope="col">{{ t('runtime.receiving') }}</th>
+            <th scope="col">{{ t('runtime.lastReceive') }}</th>
+            <th scope="col" class="num">{{ t('runtime.hz') }}</th>
+            <th scope="col" class="num">{{ t('runtime.received') }}</th>
+            <th scope="col" class="num">{{ t('runtime.acceptedRejected') }}</th>
+            <th scope="col">{{ t('runtime.topReject') }}</th>
           </tr>
         </thead>
         <tbody>
@@ -131,26 +142,26 @@ const visibleRows = computed(() => {
             </td>
             <td>
               <StatusBadge
-                :label="item.stream.entry_ready ? 'Ready' : 'Not Ready'"
+                :label="item.stream.entry_ready ? t('runtime.ready') : t('runtime.notReady')"
                 :tone="item.stream.entry_ready ? 'success' : 'warning'"
               />
             </td>
             <td>
               <StatusBadge
-                :label="item.stream.source_ready ? 'Source Ready' : 'No Source'"
+                :label="item.stream.source_ready ? t('runtime.sourceReady') : t('runtime.noSourceStatus')"
                 :tone="item.stream.source_ready ? 'success' : 'warning'"
               />
             </td>
             <td>
               <StatusBadge
-                :label="item.stream.receiving ? 'Receiving' : 'Idle'"
+                :label="item.stream.receiving ? t('runtime.receiving') : t('runtime.idle')"
                 :tone="item.stream.receiving ? 'info' : 'neutral'"
               />
             </td>
             <td class="mono">{{ formatTimestampUtc(item.stream.last_receive_at) }}</td>
             <td class="num">
               <StatusBadge
-                :label="formatZeroHzLabel(item.stream).label"
+                :label="localizedRateLabel(item.stream)"
                 :tone="stale ? 'warning' : formatZeroHzLabel(item.stream).tone"
               />
             </td>
@@ -163,7 +174,7 @@ const visibleRows = computed(() => {
               {{ formatDecimalCount(item.stream.admission.rejected_records) }}
             </td>
             <td class="mono">
-              {{ item.stream.admission.reject_reasons[0]?.reason ?? '—' }}
+              {{ item.stream.admission.reject_reasons[0]?.reason ? enumLabel(item.stream.admission.reject_reasons[0].reason) : '—' }}
             </td>
           </tr>
         </tbody>

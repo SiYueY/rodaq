@@ -38,7 +38,7 @@ int main(int argc, char** argv) {
     bool port_set = false;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if ((arg == "--config" || arg == "--deployment") && i + 1 < argc) {
+        if (arg == "--config" && i + 1 < argc) {
             config_path = argv[++i];
         } else if (arg == "--assets" && i + 1 < argc) {
             assets_override = argv[++i];

@@ -1,5 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { useI18n } from 'vue-i18n';
+import { enumLabel } from '../../i18n';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { DataInfo, DataSummary, PageData } from '../../api/generated';
 import { useRequest } from '../../composables/useRequest';
@@ -16,6 +18,7 @@ const props = defineProps<{
 }>();
 
 const app = useAppStore();
+const { t } = useI18n();
 
 const taskIdFilter = ref(props.fixedTaskId ?? '');
 const pipelineIdFilter = ref('');
@@ -64,16 +67,16 @@ const detailReq = useRequest<DataInfo>((signal) => {
   });
 });
 
-const columns: TableColumn[] = [
-  { key: 'id', label: 'Data ID' },
-  { key: 'task', label: 'Task / Pipeline' },
-  { key: 'committed', label: 'Committed At (UTC)' },
-  { key: 'range', label: 'Recording Range (Task-Local)' },
-  { key: 'format', label: 'Format' },
-  { key: 'logical', label: 'Logical Bytes', numeric: true },
-  { key: 'physical', label: 'Physical Bytes', numeric: true },
-  { key: 'impact', label: 'Data Impact' },
-];
+const columns = computed<TableColumn[]>(() => [
+  { key: 'id', label: t('data.dataId') },
+  { key: 'task', label: t('data.taskPipeline') },
+  { key: 'committed', label: t('data.committedAt') },
+  { key: 'range', label: t('data.recordingRange') },
+  { key: 'format', label: t('data.format') },
+  { key: 'logical', label: t('data.logicalBytes'), numeric: true },
+  { key: 'physical', label: t('data.physicalBytes'), numeric: true },
+  { key: 'impact', label: t('data.dataImpact') },
+]);
 
 function applyFilters(): void {
   cursorStack.value = [undefined];
@@ -122,56 +125,56 @@ onBeforeUnmount(() => {
 <template>
   <section>
     <div v-if="!fixedTaskId" class="page-header">
-      <h1>Data</h1>
-      <button type="button" class="btn" @click="listReq.refresh()">Refresh</button>
+      <h1>{{ t('data.title') }}</h1>
+      <button type="button" class="btn" @click="listReq.refresh()">{{ t('common.refresh') }}</button>
     </div>
 
     <article class="card">
       <form class="grid-4" @submit.prevent="applyFilters">
         <div v-if="!fixedTaskId" class="form-field" style="margin-bottom: 0">
-          <label for="data-task-filter">Task ID</label>
-          <input id="data-task-filter" v-model="taskIdFilter" type="text" placeholder="Optional Task UUID" />
+          <label for="data-task-filter">{{ t('data.taskId') }}</label>
+          <input id="data-task-filter" v-model="taskIdFilter" type="text" :placeholder="t('data.optionalTaskUuid')" />
         </div>
         <div class="form-field" style="margin-bottom: 0">
-          <label for="data-pipe-filter">Pipeline ID</label>
-          <input id="data-pipe-filter" v-model="pipelineIdFilter" type="text" placeholder="Decimal ID" />
+          <label for="data-pipe-filter">{{ t('data.pipelineId') }}</label>
+          <input id="data-pipe-filter" v-model="pipelineIdFilter" type="text" :placeholder="t('data.decimalId')" />
         </div>
         <div class="form-field" style="margin-bottom: 0">
-          <label for="data-fmt-filter">Format</label>
-          <input id="data-fmt-filter" v-model="formatFilter" type="text" placeholder="mcap / fake" />
+          <label for="data-fmt-filter">{{ t('data.format') }}</label>
+          <input id="data-fmt-filter" v-model="formatFilter" type="text" :placeholder="t('data.formatPlaceholder')" />
         </div>
         <div class="form-field" style="margin-bottom: 0">
-          <label for="data-time-mode">Time Filter Semantics</label>
+          <label for="data-time-mode">{{ t('data.timeFilter') }}</label>
           <select id="data-time-mode" v-model="timeMode">
-            <option value="committed_wall">Wall-Clock Committed (RFC 3339)</option>
-            <option value="recording_local">Task-Local Recording Duration (e.g. 5000ms / 10s)</option>
+            <option value="committed_wall">{{ t('data.committedWall') }}</option>
+            <option value="recording_local">{{ t('data.recordingLocal') }}</option>
           </select>
         </div>
         <div class="form-field" style="margin-bottom: 0">
-          <label for="data-from-filter">{{ timeMode === 'committed_wall' ? 'Committed Begin (RFC 3339)' : 'Recording Begin' }}</label>
+          <label for="data-from-filter">{{ timeMode === 'committed_wall' ? t('data.committedBegin') : t('data.recordingBegin') }}</label>
           <input id="data-from-filter" v-model="fromFilter" type="text" />
         </div>
         <div class="form-field" style="margin-bottom: 0">
-          <label for="data-to-filter">{{ timeMode === 'committed_wall' ? 'Committed End (RFC 3339)' : 'Recording End' }}</label>
+          <label for="data-to-filter">{{ timeMode === 'committed_wall' ? t('data.committedEnd') : t('data.recordingEnd') }}</label>
           <input id="data-to-filter" v-model="toFilter" type="text" />
         </div>
         <div class="row-actions" style="align-self: end">
-          <button type="submit" class="btn btn-primary">Query</button>
-          <button type="button" class="btn" @click="listReq.refresh()">Refresh</button>
+          <button type="submit" class="btn btn-primary">{{ t('common.query') }}</button>
+          <button type="button" class="btn" @click="listReq.refresh()">{{ t('common.refresh') }}</button>
         </div>
       </form>
     </article>
 
-    <ErrorPanel v-if="listReq.state.error" :error="listReq.state.error" title="Data Query Error" />
+    <ErrorPanel v-if="listReq.state.error" :error="listReq.state.error" :title="t('data.queryError')" />
 
     <article class="card">
       <div class="row-actions" style="justify-content: space-between; margin-bottom: 10px">
         <span class="muted" style="font-size: 0.85rem">
-          Saved data only (staging, deleting, and corrupt segments never appear in normal list).
+          {{ t('data.listHelp') }}
         </span>
         <div class="row-actions">
           <button type="button" class="btn" :disabled="cursorStack.length <= 1" @click="prevPage">
-            Previous Page
+            {{ t('common.previousPage') }}
           </button>
           <button
             type="button"
@@ -179,7 +182,7 @@ onBeforeUnmount(() => {
             :disabled="!listReq.state.data?.has_more"
             @click="nextPage"
           >
-            Next Page
+            {{ t('common.nextPage') }}
           </button>
         </div>
       </div>
@@ -188,7 +191,7 @@ onBeforeUnmount(() => {
         :columns="columns"
         :rows="listReq.state.data?.items ?? []"
         :row-key="(a) => a.data_id"
-        empty-text="No committed data match the current filter."
+        :empty-text="t('data.empty')"
       >
         <template #row="{ row }">
           <td>
@@ -211,7 +214,7 @@ onBeforeUnmount(() => {
           <td class="num">{{ formatIecBytes(row.physical_bytes) }}</td>
           <td>
             <StatusBadge
-              :label="row.data_impact"
+              :label="enumLabel(row.data_impact)"
               :tone="row.data_impact === 'none' ? 'neutral' : 'warning'"
             />
           </td>
@@ -219,7 +222,7 @@ onBeforeUnmount(() => {
       </DataTable>
     </article>
 
-    <ErrorPanel v-if="detailReq.state.error" :error="detailReq.state.error" title="Data Details Error" />
+    <ErrorPanel v-if="detailReq.state.error" :error="detailReq.state.error" :title="t('data.detailsError')" />
     <DataDetailPanel v-if="selectedDataId && detailReq.state.data" :data="detailReq.state.data" />
   </section>
 </template>

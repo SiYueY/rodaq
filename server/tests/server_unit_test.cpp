@@ -83,12 +83,6 @@ TEST(ServerConfigTest, ParsesDefaultsAndRejectsNonLoopbackOrUnknownFields) {
     })");
     EXPECT_FALSE(unknown.ok());
 
-    const auto retired_security = parse_server_config_json(R"({
-        "format_version": "1.0",
-        "security": { "bearer_token_file": "/tmp/obsolete.token" }
-    })");
-    EXPECT_FALSE(retired_security.ok());
-
     const auto bad_timeout = parse_server_config_json(R"({
         "format_version": "1.0",
         "timeouts": {

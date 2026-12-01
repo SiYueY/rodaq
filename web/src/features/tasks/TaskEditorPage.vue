@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
+import { useI18n } from 'vue-i18n';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { PortablePipelineConfig, PortableTaskConfig, TaskData } from '../../api/generated';
 import { ApiFailure } from '../../api/errors';
@@ -24,6 +25,7 @@ import ErrorPanel from '../../components/ErrorPanel.vue';
 const route = useRoute();
 const router = useRouter();
 const app = useAppStore();
+const { t } = useI18n();
 const mutation = useTaskMutation();
 
 const taskId = computed(() => (route.params.taskId ? String(route.params.taskId) : null));
@@ -219,12 +221,12 @@ function parseRawPluginConfigs(): boolean {
       try {
         const parsed = JSON.parse(acqRawJson.value[idx] ?? '{}') as unknown;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          throw new Error('Acquisition config must be a JSON object');
+          throw new Error(t('editor.acquisitionConfigObject'));
         }
         p.acquisition.config = parsed as Record<string, unknown>;
       } catch (err) {
         rawJsonParseErrors.value[`acq-${idx}`] =
-          err instanceof Error ? err.message : 'Invalid JSON';
+          err instanceof Error ? err.message : t('editor.invalidJson');
         ok = false;
       }
     }
@@ -232,12 +234,12 @@ function parseRawPluginConfigs(): boolean {
       try {
         const parsed = JSON.parse(stoRawJson.value[idx] ?? '{}') as unknown;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-          throw new Error('Storage config must be a JSON object');
+          throw new Error(t('editor.storageConfigObject'));
         }
         p.storage.config = parsed as Record<string, unknown>;
       } catch (err) {
         rawJsonParseErrors.value[`sto-${idx}`] =
-          err instanceof Error ? err.message : 'Invalid JSON';
+          err instanceof Error ? err.message : t('editor.invalidJson');
         ok = false;
       }
     }
@@ -329,7 +331,7 @@ onBeforeRouteLeave(() => {
   if (!dirty.value) {
     return true;
   }
-  return window.confirm('You have unsaved Task draft changes. Discard and leave?');
+  return window.confirm(t('editor.unsavedConfirm'));
 });
 
 onMounted(async () => {
@@ -356,38 +358,36 @@ onBeforeUnmount(() => {
 <template>
   <section>
     <div class="page-header">
-      <h1>{{ mode === 'create' ? 'Create Task' : `Configure Task ${taskId}` }}</h1>
+      <h1>{{ mode === 'create' ? t('editor.createTitle') : t('editor.configureTitle', { taskId }) }}</h1>
       <div class="row-actions">
-        <button type="button" class="btn" @click="router.back()">Cancel</button>
+        <button type="button" class="btn" @click="router.back()">{{ t('common.cancel') }}</button>
       </div>
     </div>
 
-    <ErrorPanel v-if="loadError" :error="loadError" title="Failed to Load Active Config" />
-    <ErrorPanel v-if="submitError" :error="submitError" title="Submission Failed" />
+    <ErrorPanel v-if="loadError" :error="loadError" :title="t('editor.loadFailed')" />
+    <ErrorPanel v-if="submitError" :error="submitError" :title="t('editor.submissionFailed')" />
     <div v-if="mutation.outcomeUnknownMessage.value" class="banner banner-warning" role="status">
       <span>{{ mutation.outcomeUnknownMessage.value }}</span>
     </div>
 
     <section v-if="conflictError" class="card" role="alert" style="border-color: #f59e0b">
-      <h2 class="card-title">Control Generation Conflict (409)</h2>
+      <h2 class="card-title">{{ t('editor.conflictTitle') }}</h2>
       <p>
-        Another operation updated this Task after you loaded generation
-        <code class="mono">{{ baseControlGeneration }}</code>. Your draft has been preserved so you
-        can inspect changes before deciding.
+        {{ t('editor.conflictBody', { generation: baseControlGeneration ?? '—' }) }}
       </p>
       <div class="row-actions">
         <button type="button" class="btn btn-primary" @click="loadExistingForConfigure">
-          Reload Latest Server Config
+          {{ t('editor.reloadLatest') }}
         </button>
-        <button type="button" class="btn" @click="conflictError = null">Keep Editing Draft</button>
+        <button type="button" class="btn" @click="conflictError = null">{{ t('editor.keepDraft') }}</button>
       </div>
     </section>
 
     <section v-if="validationIssues.length > 0" class="card" role="alert" style="border-color: #ef4444">
-      <h2 class="card-title">Validation Issues</h2>
+      <h2 class="card-title">{{ t('editor.validationIssues') }}</h2>
       <ul style="margin: 0; padding-left: 18px">
         <li v-for="(issue, idx) in validationIssues" :key="idx">
-          <code class="mono">{{ issue.path }}</code>: {{ issue.message }}
+          <code class="mono">{{ issue.path }}</code>: {{ t(issue.messageKey, issue.params ?? {}) }}
         </li>
       </ul>
     </section>
@@ -396,21 +396,21 @@ onBeforeUnmount(() => {
 
     <form v-else @submit.prevent="submit" @input="dirty = true">
       <article class="card">
-        <h2 class="card-title">Segment &amp; Retention Policy</h2>
+        <h2 class="card-title">{{ t('editor.segmentRetention') }}</h2>
         <div class="grid-4">
           <div class="form-field">
-            <label for="task-name">Task Name (optional, ≤ 128 UTF-8 bytes)</label>
-            <input id="task-name" v-model="draft.name" type="text" placeholder="e.g. bench-run-1" />
+            <label for="task-name">{{ t('editor.taskName') }}</label>
+            <input id="task-name" v-model="draft.name" type="text" :placeholder="t('editor.taskNamePlaceholder')" />
           </div>
           <div class="form-field">
-            <label for="retention-mode">Retention Mode</label>
+            <label for="retention-mode">{{ t('editor.retentionMode') }}</label>
             <select id="retention-mode" v-model="draft.retention_policy.mode">
               <option value="keep_all">keep_all</option>
               <option value="rolling">rolling</option>
             </select>
           </div>
           <div class="form-field">
-            <label for="seg-duration-ms">Segment Max Duration (ms, optional)</label>
+            <label for="seg-duration-ms">{{ t('editor.segmentMaxDuration') }}</label>
             <input
               id="seg-duration-ms"
               :value="draft.segment_policy.max_duration_ms ?? ''"
@@ -426,7 +426,7 @@ onBeforeUnmount(() => {
             />
           </div>
           <div class="form-field">
-            <label for="seg-bytes">Segment Max Physical Bytes (optional)</label>
+            <label for="seg-bytes">{{ t('editor.segmentMaxBytes') }}</label>
             <input
               id="seg-bytes"
               :value="draft.segment_policy.max_physical_bytes ?? ''"
@@ -445,7 +445,7 @@ onBeforeUnmount(() => {
 
         <div v-if="draft.retention_policy.mode === 'rolling'" class="grid-2" style="margin-top: 8px">
           <div class="form-field">
-            <label for="ret-dur-ms">Retention Max Duration (ms)</label>
+            <label for="ret-dur-ms">{{ t('editor.retentionMaxDuration') }}</label>
             <input
               id="ret-dur-ms"
               :value="draft.retention_policy.max_duration_ms ?? ''"
@@ -461,7 +461,7 @@ onBeforeUnmount(() => {
             />
           </div>
           <div class="form-field">
-            <label for="ret-bytes">Retention Max Physical Bytes</label>
+            <label for="ret-bytes">{{ t('editor.retentionMaxBytes') }}</label>
             <input
               id="ret-bytes"
               :value="draft.retention_policy.max_physical_bytes ?? ''"
@@ -482,13 +482,13 @@ onBeforeUnmount(() => {
       <article v-for="(p, pIdx) in draft.pipelines" :key="pIdx" class="card">
         <div class="row-actions" style="justify-content: space-between; margin-bottom: 10px">
           <h2 class="card-title" style="margin: 0">
-            Pipeline #{{ pIdx + 1 }}
+            {{ t('editor.pipelineNumber', { number: pIdx + 1 }) }}
             <StatusBadge
               v-if="p.pipeline_id"
-              :label="`Existing ID: ${p.pipeline_id}`"
+              :label="t('editor.existingId', { id: p.pipeline_id })"
               tone="info"
             />
-            <StatusBadge v-else label="New Pipeline (Core assigns ID)" tone="neutral" />
+            <StatusBadge v-else :label="t('editor.newPipeline')" tone="neutral" />
           </h2>
           <button
             type="button"
@@ -496,18 +496,18 @@ onBeforeUnmount(() => {
             :disabled="draft.pipelines.length <= 1"
             @click="removePipeline(pIdx)"
           >
-            Remove Pipeline
+            {{ t('editor.removePipeline') }}
           </button>
         </div>
 
         <div class="grid-3">
           <div class="form-field">
             <label>
-              <input v-model="p.required" type="checkbox" /> Required Pipeline
+              <input v-model="p.required" type="checkbox" /> {{ t('editor.requiredPipeline') }}
             </label>
           </div>
           <div class="form-field">
-            <label :for="`profile-${pIdx}`">Resource Profile</label>
+            <label :for="`profile-${pIdx}`">{{ t('editor.resourceProfile') }}</label>
             <select :id="`profile-${pIdx}`" v-model="p.resource_profile">
               <option
                 v-for="prof in app.capabilities?.resource_profiles ?? [{ name: p.resource_profile }]"
@@ -519,7 +519,7 @@ onBeforeUnmount(() => {
             </select>
           </div>
           <div class="form-field">
-            <label :for="`root-${pIdx}`">Output Root</label>
+            <label :for="`root-${pIdx}`">{{ t('editor.outputRoot') }}</label>
             <select :id="`root-${pIdx}`" v-model="p.output_root">
               <option
                 v-for="r in app.capabilities?.output_roots ?? [{ name: p.output_root }]"
@@ -534,7 +534,7 @@ onBeforeUnmount(() => {
 
         <div class="grid-2">
           <div class="form-field">
-            <label :for="`acq-id-${pIdx}`">Acquisition Plugin ID</label>
+            <label :for="`acq-id-${pIdx}`">{{ t('editor.acquisitionPluginId') }}</label>
             <select
               :id="`acq-id-${pIdx}`"
               v-model="p.acquisition.plugin_id"
@@ -546,7 +546,7 @@ onBeforeUnmount(() => {
             </select>
           </div>
           <div class="form-field">
-            <label :for="`acq-ver-${pIdx}`">Acquisition Exact Version</label>
+            <label :for="`acq-ver-${pIdx}`">{{ t('editor.acquisitionVersion') }}</label>
             <select
               :id="`acq-ver-${pIdx}`"
               v-model="p.acquisition.plugin_version"
@@ -568,20 +568,20 @@ onBeforeUnmount(() => {
           class="card"
           style="background: var(--bg-subtle)"
         >
-          <strong>Official ROS 2 Acquisition Editor (bind-once per recording instance)</strong>
+          <strong>{{ t('editor.ros2Editor') }}</strong>
           <div class="grid-2" style="margin-top: 8px">
             <div class="form-field">
-              <label>Domain ID (0..232)</label>
+              <label>{{ t('editor.domainId') }}</label>
               <input v-model.number="p.acquisition.config.domain_id" type="number" min="0" max="232" />
             </div>
             <div class="form-field">
-              <label>Executor Threads</label>
+              <label>{{ t('editor.executorThreads') }}</label>
               <input v-model.number="p.acquisition.config.executor_threads" type="number" min="1" max="16" />
             </div>
           </div>
           <div style="margin-top: 8px">
             <div class="muted" style="font-size: 0.85rem; margin-bottom: 6px">
-              ROS 2 Topic &amp; QoS Bindings (bound at Prepare; incompatible mid-run changes fail closed)
+              {{ t('editor.ros2Bindings') }}
             </div>
             <div
               v-for="(rs, rIdx) in getRos2Streams(p)"
@@ -590,11 +590,11 @@ onBeforeUnmount(() => {
               style="margin-bottom: 6px"
             >
               <div class="form-field" style="margin-bottom: 0">
-                <label :for="`ros2-topic-${pIdx}-${rIdx}`">Topic ({{ rs.stream_key }})</label>
+                <label :for="`ros2-topic-${pIdx}-${rIdx}`">{{ t('editor.topic', { streamKey: rs.stream_key }) }}</label>
                 <input :id="`ros2-topic-${pIdx}-${rIdx}`" v-model="rs.topic" type="text" class="mono" />
               </div>
               <div class="form-field" style="margin-bottom: 0">
-                <label :for="`ros2-qos-${pIdx}-${rIdx}`">QoS Mode</label>
+                <label :for="`ros2-qos-${pIdx}-${rIdx}`">{{ t('editor.qosMode') }}</label>
                 <select
                   :id="`ros2-qos-${pIdx}-${rIdx}`"
                   v-model="rs.qos.mode"
@@ -605,11 +605,11 @@ onBeforeUnmount(() => {
                 </select>
               </div>
               <div class="form-field" style="margin-bottom: 0">
-                <label :for="`ros2-depth-${pIdx}-${rIdx}`">QoS Depth</label>
+                <label :for="`ros2-depth-${pIdx}-${rIdx}`">{{ t('editor.qosDepth') }}</label>
                 <input :id="`ros2-depth-${pIdx}-${rIdx}`" v-model="rs.qos.depth" type="text" class="mono" />
               </div>
               <div v-if="rs.qos.mode === 'explicit'" class="form-field" style="margin-bottom: 0">
-                <label>Reliability / Durability</label>
+                <label>{{ t('editor.reliabilityDurability') }}</label>
                 <div class="row-actions">
                   <select v-model="rs.qos.reliability">
                     <option value="reliable">reliable</option>
@@ -625,7 +625,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
         <div v-else class="form-field">
-          <label :for="`acq-raw-${pIdx}`">Acquisition Private Config (Raw JSON)</label>
+          <label :for="`acq-raw-${pIdx}`">{{ t('editor.acquisitionRaw') }}</label>
           <textarea
             :id="`acq-raw-${pIdx}`"
             v-model="acqRawJson[pIdx]"
@@ -640,7 +640,7 @@ onBeforeUnmount(() => {
 
         <div class="grid-2">
           <div class="form-field">
-            <label :for="`sto-id-${pIdx}`">Storage Plugin ID</label>
+            <label :for="`sto-id-${pIdx}`">{{ t('editor.storagePluginId') }}</label>
             <select
               :id="`sto-id-${pIdx}`"
               v-model="p.storage.plugin_id"
@@ -652,7 +652,7 @@ onBeforeUnmount(() => {
             </select>
           </div>
           <div class="form-field">
-            <label :for="`sto-ver-${pIdx}`">Storage Exact Version</label>
+            <label :for="`sto-ver-${pIdx}`">{{ t('editor.storageVersion') }}</label>
             <select
               :id="`sto-ver-${pIdx}`"
               v-model="p.storage.plugin_version"
@@ -674,10 +674,10 @@ onBeforeUnmount(() => {
           class="card"
           style="background: var(--bg-subtle)"
         >
-          <strong>Qualified Single-File MCAP Baseline (format_version 1.0)</strong>
+          <strong>{{ t('editor.mcapBaseline') }}</strong>
           <div class="grid-2" style="margin-top: 8px">
             <div class="form-field" style="margin-bottom: 0">
-              <label :for="`mcap-profile-${pIdx}`">MCAP Profile</label>
+              <label :for="`mcap-profile-${pIdx}`">{{ t('editor.mcapProfile') }}</label>
               <select
                 :id="`mcap-profile-${pIdx}`"
                 :value="(p.storage.config.profile as string) || 'ros2'"
@@ -693,11 +693,11 @@ onBeforeUnmount(() => {
               </select>
             </div>
             <div class="form-field" style="margin-bottom: 0">
-              <label :for="`mcap-distro-${pIdx}`">Optional ROS Distro (ros2 profile only)</label>
+              <label :for="`mcap-distro-${pIdx}`">{{ t('editor.optionalRosDistro') }}</label>
               <input
                 :id="`mcap-distro-${pIdx}`"
                 type="text"
-                placeholder="auto from descriptor (or e.g. humble)"
+                :placeholder="t('editor.rosDistroPlaceholder')"
                 :disabled="p.storage.config.profile === 'generic'"
                 :value="typeof p.storage.config.ros_distro === 'string' ? p.storage.config.ros_distro : ''"
                 @input="onMcapRosDistroChange(p, ($event.target as HTMLInputElement).value)"
@@ -705,11 +705,11 @@ onBeforeUnmount(() => {
             </div>
           </div>
           <div class="mono muted" style="margin-top: 6px">
-            single-file .mcap · compression=none · chunk_mode=none · chunk_crc=false · summary=false
+            {{ t('editor.mcapSummary') }}
           </div>
         </div>
         <div v-else class="form-field">
-          <label :for="`sto-raw-${pIdx}`">Storage Private Config (Raw JSON)</label>
+          <label :for="`sto-raw-${pIdx}`">{{ t('editor.storageRaw') }}</label>
           <textarea
             :id="`sto-raw-${pIdx}`"
             v-model="stoRawJson[pIdx]"
@@ -723,8 +723,8 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="row-actions" style="justify-content: space-between; margin: 12px 0 8px 0">
-          <strong>Streams ({{ p.streams.length }})</strong>
-          <button type="button" class="btn" @click="addStream(p, pIdx)">Add Stream</button>
+          <strong>{{ t('editor.streamsCount', { count: p.streams.length }) }}</strong>
+          <button type="button" class="btn" @click="addStream(p, pIdx)">{{ t('editor.addStream') }}</button>
         </div>
 
         <div
@@ -734,7 +734,7 @@ onBeforeUnmount(() => {
           style="padding: 8px; border: 1px solid var(--border-subtle); border-radius: 4px; margin-bottom: 8px"
         >
           <div class="form-field" style="margin-bottom: 0">
-            <label>Stream Key {{ s.stream_id ? `(locked ID ${s.stream_id})` : '(new)' }}</label>
+            <label>{{ s.stream_id ? t('editor.streamKeyLocked', { id: s.stream_id }) : t('editor.streamKeyNew') }}</label>
             <input
               v-model="s.stream_key"
               type="text"
@@ -743,11 +743,11 @@ onBeforeUnmount(() => {
             />
           </div>
           <div class="form-field" style="margin-bottom: 0">
-            <label>Display Name</label>
+            <label>{{ t('editor.displayName') }}</label>
             <input v-model="s.name" type="text" />
           </div>
           <div class="form-field" style="margin-bottom: 0">
-            <label>Readiness Policy</label>
+            <label>{{ t('editor.readinessPolicy') }}</label>
             <select v-model="s.readiness_policy">
               <option value="entry_ready">entry_ready</option>
               <option value="source_ready">source_ready</option>
@@ -760,7 +760,7 @@ onBeforeUnmount(() => {
               class="btn"
               @click="replaceStream(p, pIdx, sIdx)"
             >
-              Replace Stream
+              {{ t('editor.replaceStream') }}
             </button>
             <button
               type="button"
@@ -768,39 +768,39 @@ onBeforeUnmount(() => {
               :disabled="p.streams.length <= 1"
               @click="removeStream(p, pIdx, sIdx)"
             >
-              Remove
+              {{ t('editor.removeStream') }}
             </button>
           </div>
         </div>
       </article>
 
       <div class="row-actions" style="margin-bottom: 16px">
-        <button type="button" class="btn" @click="addPipeline">Add Pipeline</button>
+        <button type="button" class="btn" @click="addPipeline">{{ t('editor.addPipeline') }}</button>
       </div>
 
       <article class="card">
-        <h2 class="card-title">Review Summary</h2>
+        <h2 class="card-title">{{ t('editor.reviewSummary') }}</h2>
         <div style="font-size: 0.875rem">
           <div>
-            Retention: <strong>{{ draft.retention_policy.mode }}</strong> ·
-            Pipelines: <strong>{{ draft.pipelines.length }}</strong> (Required:
+            {{ t('editor.retention') }} <strong>{{ draft.retention_policy.mode }}</strong> ·
+            {{ t('editor.pipelines') }} <strong>{{ draft.pipelines.length }}</strong> ({{ t('editor.required') }}
             <strong>{{ draft.pipelines.filter((p) => p.required).length }}</strong>)
           </div>
           <div v-if="mode === 'configure'" class="mono muted" style="margin-top: 6px">
-            Preserved pipelines: {{ diffSummary.preservedPipelines.join(', ') || 'none' }} ·
-            Added pipelines: {{ diffSummary.addedPipelines }} ·
-            Removed pipelines: {{ diffSummary.removedPipelines.join(', ') || 'none' }} |
-            Removed streams: {{ diffSummary.removedStreams.join(', ') || 'none' }}
+            {{ t('editor.preservedPipelines', { value: diffSummary.preservedPipelines.join(', ') || t('common.none') }) }} ·
+            {{ t('editor.addedPipelines', { value: diffSummary.addedPipelines }) }} ·
+            {{ t('editor.removedPipelines', { value: diffSummary.removedPipelines.join(', ') || t('common.none') }) }} |
+            {{ t('editor.removedStreams', { value: diffSummary.removedStreams.join(', ') || t('common.none') }) }}
           </div>
         </div>
         <div class="row-actions" style="margin-top: 12px">
           <button type="submit" class="btn btn-primary" :disabled="mutation.submitting.value">
             {{
               mutation.submitting.value
-                ? 'Submitting…'
+                ? t('editor.submitting')
                 : mode === 'create'
-                  ? 'Create Task'
-                  : 'Submit Configure'
+                  ? t('editor.createTitle')
+                  : t('editor.submitConfigure')
             }}
           </button>
         </div>

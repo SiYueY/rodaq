@@ -139,6 +139,8 @@ export function createApiClient(
         if (isCurrent()) hooks.onApiIncompatible(msg);
         throw new ApiFailure({
           message: msg,
+          messageKey: 'error.apiMajorMismatch',
+          messageParams: { server: verHeader.major, web: CLIENT_API_MAJOR },
           httpStatus: resp.status,
           requestId: resp.headers.get('RoDAQ-Request-ID'),
           retryAfterMs: null,
@@ -155,6 +157,8 @@ export function createApiClient(
       if (merged.didTimeout()) {
         throw new ApiFailure({
           message: `Request timed out after ${options.timeoutMs} ms`,
+          messageKey: 'error.requestTimeout',
+          messageParams: { ms: options.timeoutMs },
           httpStatus: null,
           requestId: null,
           retryAfterMs: null,
@@ -167,6 +171,7 @@ export function createApiClient(
       }
       throw new ApiFailure({
         message: err instanceof Error ? err.message : 'Network error',
+        messageKey: err instanceof Error ? null : 'error.network',
         httpStatus: null,
         requestId: null,
         retryAfterMs: null,
