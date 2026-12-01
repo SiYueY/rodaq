@@ -17,10 +17,10 @@ Configure with `-DRODAQ_BUILD_SERVER=ON` and `-DCMAKE_PREFIX_PATH=<drogon-prefix
 rodaq --deployment /etc/rodaq/deployment.json
 ```
 
-## Installed amd64 release candidate
+## Installed portable release candidate
 
 Use the archive for your target: Ubuntu 22.04 / ROS 2 Humble or Ubuntu 24.04 /
-ROS 2 Jazzy, both amd64. The archive does not replace the target ROS 2
+ROS 2 Jazzy, on amd64 or arm64. The archive does not replace the target ROS 2
 installation or OS shared libraries. Install the matching ROS 2 base environment
 with Fast DDS RMW. On Ubuntu, the native runtime packages include
 `libjsoncpp25`, `libuuid1`, `libbrotli1`, `zlib1g`, and `libssl3`
@@ -61,7 +61,7 @@ Create a deployment JSON with the absolute paths substituted:
     "volume_root": "/absolute/path/to/rodaq-local/volume",
     "mode": "initialize",
     "plugin_search_paths": ["/absolute/path/to/extracted/rodaq/lib/rodaq/plugins"],
-    "qualified_runtime_profile_id": "amd64-local",
+    "qualified_runtime_profile_id": "local",
     "volume": {"name": "local"},
     "allowed_backends": [
       {"plugin_id": "com.rodaq.acquisition.ros2", "plugin_version": "1.0.0",
@@ -103,9 +103,9 @@ The verifier rebuilds from the clean tracked source and prepared dependency
 build, uses an offline npm cache for the locked Web dependencies, and refuses
 to overwrite existing release evidence. Use a fresh output directory per attempt.
 The archive, extracted root, checksum and verification report share the canonical
-name rodaq-<version>-linux-amd64-<ros-distro> (CMake project version).
+name rodaq-<version>-linux-<arch>-<ros-distro> (CMake project version).
 The report is named <name>.verification.json. Query the name without building
-using --print-release-name with the matching --ros-distro.
+using --print-release-name with the matching --ros-distro and optional --arch (defaults to native host). Builds and runtime verification require the matching native architecture.
 The archive may be tested in a separate sourced runtime environment without a
 source or build tree by passing `--runtime-only /path/to/archive.tar.gz` with
 the matching `--ros-distro` and a dedicated `--domain-id`. Use only trusted RoDAQ
@@ -115,5 +115,5 @@ sandbox for executing untrusted binaries. Run Python without `-O` or
 `PYTHONOPTIMIZE`.
 
 This is an engineering release candidate, not a declaration of industrial
-production qualification. ARM64, full load, long-duration and physical power-loss
+production qualification. Physical target deployment, full load, long-duration and physical power-loss
 qualification remain independent.

@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   release:
-    name: release-${{ matrix.ros }}-amd64
+    name: release-${{ matrix.ros }}-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -23,15 +23,28 @@ jobs:
       matrix:
         include:
           - ros: humble
+            arch: amd64
             runner: ubuntu-22.04
             codename: jammy
             gcc: '11'
           - ros: jazzy
+            arch: amd64
             runner: ubuntu-24.04
+            codename: noble
+            gcc: '13'
+          - ros: humble
+            arch: arm64
+            runner: ubuntu-22.04-arm
+            codename: jammy
+            gcc: '11'
+          - ros: jazzy
+            arch: arm64
+            runner: ubuntu-24.04-arm
             codename: noble
             gcc: '13'
     env:
       ROS_DISTRO: ${{ matrix.ros }}
+      RELEASE_ARCH: ${{ matrix.arch }}
       CC: gcc-${{ matrix.gcc }}
       CXX: g++-${{ matrix.gcc }}
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
@@ -57,7 +70,8 @@ jobs:
         id: package
         shell: bash
         run: |
-          name=$(/usr/bin/python3 tools/verify_release_package.py --ros-distro "$ROS_DISTRO" --print-release-name)
+          test "$(dpkg --print-architecture)" = "$RELEASE_ARCH"
+          name=$(/usr/bin/python3 tools/verify_release_package.py --ros-distro "$ROS_DISTRO" --arch "$RELEASE_ARCH" --print-release-name)
           echo "name=$name" >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-node@v4
@@ -142,7 +156,7 @@ jobs:
             -DRODAQ_BUILD_MCAP_STORAGE=ON -DRODAQ_BUILD_ROS2_ACQUISITION=ON \
             -DRODAQ_BUILD_SERVER=ON 2>&1 | tee build/release-ci/configure.log
           python3 -u tools/verify_release_package.py \
-            --build-dir build/release-ci-build --ros-distro "$ROS_DISTRO" \
+            --build-dir build/release-ci-build --ros-distro "$ROS_DISTRO" --arch "$RELEASE_ARCH" \
             --jobs 2 --domain-id 53 \
             --drogon-source "$DEPS_ROOT/drogon-src" \
             --drogon-build-dir "$DEPS_ROOT/drogon-build" \
@@ -161,6 +175,7 @@ jobs:
           archive = Path(f"{name}.tar.gz")
           assert report["release_name"] == name
           assert report["ros_distro"] == os.environ["ROS_DISTRO"]
+          assert report["architecture"] == os.environ["RELEASE_ARCH"]
           assert report["source_commit"] == os.environ["GITHUB_SHA"]
           assert report["tarball_sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
           assert report["out_of_tree_sdk_replay"]["status"] == "passed"
@@ -186,7 +201,7 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: release-diagnostics-${{ matrix.ros }}-amd64
+          name: release-diagnostics-${{ matrix.ros }}-${{ matrix.arch }}
           overwrite: true
           path: |
             build/release-ci/*.log

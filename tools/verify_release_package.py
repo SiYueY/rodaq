@@ -29,8 +29,11 @@ WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
 OUT_DIR = REPO_ROOT / "build" / "s7-qualification"
 RELEASE_NAME = ""
 VERSION_PATTERN = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
-RELEASE_NAME_PATTERN = rf"rodaq-(?P<version>{VERSION_PATTERN})-linux-amd64-(?P<ros>humble|jazzy)"
+RELEASE_NAME_PATTERN = rf"rodaq-(?P<version>{VERSION_PATTERN})-linux-(?P<arch>amd64|arm64)-(?P<ros>humble|jazzy)"
 ROS_DISTRO = "humble"
+ARCH = ""
+HOST_ARCHITECTURES = {"x86_64": "amd64", "aarch64": "arm64"}
+ELF_MACHINES = {"amd64": "Advanced Micro Devices X86-64", "arm64": "AArch64"}
 BEARER_TOKEN = "rodaq_release_qual_bearer_secret_256bit_0123456789abcdef"
 ROS_DOMAIN_ID = 53
 BUILD_JOBS = 2
@@ -43,15 +46,24 @@ EXPORT_MCAP: Path | None = None
 BUILD_EVIDENCE: dict = {}
 
 
-def project_release_name(ros_distro: str, source: Path = REPO_ROOT / "CMakeLists.txt") -> str:
+def native_architecture() -> str:
+    arch = HOST_ARCHITECTURES.get(platform.machine())
+    if platform.system() != "Linux" or arch is None:
+        raise RuntimeError("Unsupported native release host")
+    return arch
+
+
+def project_release_name(ros_distro: str, source: Path = REPO_ROOT / "CMakeLists.txt",
+                         *, arch: str | None = None) -> str:
     """The CMake project declaration is the sole version authority."""
     version = re.search(
         rf"^\s*project\(RoDAQ\s+VERSION\s+({VERSION_PATTERN})(?=\s|\))",
         source.read_text(encoding="utf-8"), re.MULTILINE,
     )
-    if version is None or ros_distro not in ("humble", "jazzy"):
+    arch = native_architecture() if arch is None else arch
+    if version is None or ros_distro not in ("humble", "jazzy") or arch not in ELF_MACHINES:
         raise RuntimeError("Cannot determine a valid RoDAQ release name")
-    return f"rodaq-{version.group(1)}-linux-amd64-{ros_distro}"
+    return f"rodaq-{version.group(1)}-linux-{arch}-{ros_distro}"
 
 
 def sha256_file(path: Path) -> str:
@@ -186,15 +198,29 @@ def clean_commit(source: Path) -> str:
     return run_checked(["git", "-C", str(source), "rev-parse", "HEAD"]).strip()
 
 
+def validate_target_host() -> None:
+    os_release = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines() if "=" in line)
+    expected_os = {"humble": "22.04", "jazzy": "24.04"}[ROS_DISTRO]
+    if (native_architecture() != ARCH or os_release.get("ID", "").strip('"') != "ubuntu"
+            or os_release.get("VERSION_ID", "").strip('"') != expected_os):
+        raise RuntimeError("Release host OS/architecture does not match target")
+    if os.environ.get("ROS_DISTRO") != ROS_DISTRO:
+        raise RuntimeError("Source the matching ROS distribution before verification")
+
+
+def validate_elf_architecture(binary: Path, arch: str, env: dict[str, str]) -> None:
+    elf = run_checked(["readelf", "-h", str(binary)], env=dict(env, LC_ALL="C"))
+    machine = re.search(r"^\s*Machine:\s*(.+)$", elf, re.MULTILINE)
+    elf_class = re.search(r"^\s*Class:\s*(.+)$", elf, re.MULTILINE)
+    if (machine is None or machine.group(1).strip() != ELF_MACHINES[arch]
+            or elf_class is None or elf_class.group(1).strip() != "ELF64"):
+        raise RuntimeError(f"Incorrect ELF architecture: {binary}")
+
+
 def prepare_release_build() -> None:
     global WEB_DIST_DIR, WEB_SOURCE_DIR, BUILD_EVIDENCE
     commit = clean_commit(REPO_ROOT)
-    os_release = dict(line.split("=", 1) for line in Path("/etc/os-release").read_text().splitlines() if "=" in line)
-    expected_os = {"humble": "22.04", "jazzy": "24.04"}[ROS_DISTRO]
-    if platform.machine() != "x86_64" or os_release.get("VERSION_ID", "").strip('"') != expected_os:
-        raise RuntimeError("Release host OS/architecture does not match target")
-    if os.environ.get("ROS_DISTRO") != ROS_DISTRO:
-        raise RuntimeError("Source the matching ROS distribution before packaging")
+    validate_target_host()
     cache = cache_values(BUILD_DIR)
     if cache.get("CMAKE_HOME_DIRECTORY") != str(REPO_ROOT) or cache.get("CMAKE_BUILD_TYPE") != "Release":
         raise RuntimeError("Build cache is not a Release build of this source tree")
@@ -394,9 +420,7 @@ def stage_release_package() -> tuple[Path, Path, str]:
     dependency_reports = {}
     for binary in [stage_dir / "bin/rodaq", *sorted((stage_dir / "lib").glob("librodaq*.so")),
                    *sorted(plugins_dir.glob("*/*/lib/*.so"))]:
-        elf = run_checked(["readelf", "-h", str(binary)], env=dict(env, LC_ALL="C"))
-        if "Advanced Micro Devices X86-64" not in elf:
-            raise RuntimeError(f"Incorrect ELF architecture: {binary}")
+        validate_elf_architecture(binary, ARCH, env)
         dynamic = run_checked(["readelf", "-d", str(binary)])
         if any("RPATH" in l or "RUNPATH" in l for l in dynamic.splitlines()):
             raise RuntimeError(f"Unexpected installed RPATH/RUNPATH: {binary}")
@@ -419,7 +443,7 @@ def stage_release_package() -> tuple[Path, Path, str]:
         **BUILD_EVIDENCE,
         "source_commit": commit,
         "ros_distro": ROS_DISTRO,
-        "architecture": "amd64",
+        "architecture": ARCH,
         "build_type": "Release",
         "drogon_commit": run_checked(["git", "-C", str(DROGON_SOURCE), "rev-parse", "HEAD"]).strip(),
         "trantor_commit": run_checked(["git", "-C", str(DROGON_SOURCE / "trantor"), "rev-parse", "HEAD"]).strip(),
@@ -428,7 +452,7 @@ def stage_release_package() -> tuple[Path, Path, str]:
         "os_release": Path("/etc/os-release").read_text(encoding="utf-8"),
         "installed_file_sha256": {str(p.relative_to(stage_dir)): sha256_file(p)
                                    for p in sorted(stage_dir.rglob("*")) if p.is_file()},
-        "qualification": "amd64 release candidate; production qualification separate",
+        "qualification": f"{ARCH} release candidate; production qualification separate",
     }
     (stage_dir / "RELEASE.json").write_text(json.dumps(release, indent=2) + "\n", encoding="utf-8")
     tarball = OUT_DIR / f"{RELEASE_NAME}.tar.gz"
@@ -701,7 +725,9 @@ def run_installed_ros2_mcap_workload_and_restart_check(tarball: Path) -> dict:
         extract_release(tarball, tmp)
         prefix = tmp / RELEASE_NAME
         release = json.loads((prefix / "RELEASE.json").read_text())
-        assert release["ros_distro"] == ROS_DISTRO and platform.machine() == "x86_64"
+        assert release["release_name"] == RELEASE_NAME
+        assert release["ros_distro"] == ROS_DISTRO and release["architecture"] == ARCH
+        validate_elf_architecture(prefix / "bin/rodaq", ARCH, os.environ.copy())
         plugins = prefix / "lib/rodaq/plugins"
 
         state_dir = tmp / "state"
@@ -1219,10 +1245,11 @@ finally:
 def main() -> int:
     if not __debug__:
         raise RuntimeError("Release verification requires Python without optimization")
-    global BUILD_DIR, RELEASE_NAME, ROS_DISTRO, ROS_DOMAIN_ID, OUT_DIR, BUILD_JOBS, DROGON_SOURCE, JSON_LICENSE, DROGON_BUILD_DIR, EXTERNAL_PUBLISHER, EXPORT_MCAP
+    global BUILD_DIR, RELEASE_NAME, ARCH, ROS_DISTRO, ROS_DOMAIN_ID, OUT_DIR, BUILD_JOBS, DROGON_SOURCE, JSON_LICENSE, DROGON_BUILD_DIR, EXTERNAL_PUBLISHER, EXPORT_MCAP
     parser = argparse.ArgumentParser()
     parser.add_argument("--build-dir", default=str(BUILD_DIR))
     parser.add_argument("--ros-distro", default="humble", choices=["humble", "jazzy"])
+    parser.add_argument("--arch", choices=["amd64", "arm64"], help="Native target architecture (default: host)")
     parser.add_argument("--domain-id", type=int, default=53)
     parser.add_argument("--output-dir", default=str(OUT_DIR))
     parser.add_argument("--jobs", type=int, default=2)
@@ -1240,15 +1267,17 @@ def main() -> int:
         parser.error("--jobs must be positive")
     ROS_DISTRO = args.ros_distro
     ROS_DOMAIN_ID = args.domain_id
+    ARCH = args.arch or native_architecture()
     if args.print_release_name:
-        print(project_release_name(ROS_DISTRO))
+        print(project_release_name(ROS_DISTRO, arch=ARCH))
         return 0
     if args.runtime_only:
         archive = args.runtime_only.resolve()
         RELEASE_NAME = archive.name.removesuffix(".tar.gz")
         identity = re.fullmatch(RELEASE_NAME_PATTERN, RELEASE_NAME)
-        if not archive.name.endswith(".tar.gz") or identity is None or identity.group("ros") != ROS_DISTRO:
-            parser.error("Archive name must match the target ROS distribution and release naming specification")
+        if not archive.name.endswith(".tar.gz") or identity is None or identity.group("ros") != ROS_DISTRO or identity.group("arch") != ARCH:
+            parser.error("Archive name must match the target ROS distribution, architecture and release naming specification")
+        validate_target_host()
         EXTERNAL_PUBLISHER = args.external_publisher
         EXPORT_MCAP = args.export_mcap
         print(json.dumps(run_installed_ros2_mcap_workload_and_restart_check(archive), indent=2))
@@ -1270,7 +1299,7 @@ def main() -> int:
     BUILD_DIR = Path(args.build_dir).resolve()
     ROS_DISTRO = args.ros_distro
     ROS_DOMAIN_ID = args.domain_id
-    RELEASE_NAME = project_release_name(ROS_DISTRO)
+    RELEASE_NAME = project_release_name(ROS_DISTRO, arch=ARCH)
     report_path = OUT_DIR / f"{RELEASE_NAME}.verification.json"
     if report_path.exists() or (OUT_DIR / f"{RELEASE_NAME}.tar.gz").exists():
         raise RuntimeError("Use a new output directory; existing release evidence is immutable")
@@ -1283,6 +1312,7 @@ def main() -> int:
     report = {
         "release_name": RELEASE_NAME,
         "ros_distro": ROS_DISTRO,
+        "architecture": ARCH,
         "staged_dir": str(stage_dir.relative_to(REPO_ROOT)),
         "tarball": str(tarball.relative_to(REPO_ROOT)),
         "tarball_sha256": digest,
