@@ -89,6 +89,13 @@ environment: other local processes that can reach the loopback listener can also
 the API. Use an SSH tunnel for remote access; do not expose the listener to a LAN or
 untrusted network.
 Use the matching ROS 2 domain ID when configuring an acquisition Task.
+For ROS 2 Topics whose publishers may start later, specify the message type
+(for example, `std_msgs/msg/String`) and use `entry_ready` readiness. This
+allows the subscription to be prepared before the publisher appears, without
+changing the bind-once Descriptor or installed QoS. If the type is omitted,
+discovery must resolve it within the bounded preparation deadline. A failed
+Start requires Stop before editing or restarting the Task. Stop does not reset
+or delete recorded Data.
 In explicit configuration mode only, set `daq.mode` to `existing` for subsequent starts. Stop tasks before
 shutting down the daemon with SIGTERM. Removing the extracted package does not
 require deleting the separate state or volume. Preserve those directories

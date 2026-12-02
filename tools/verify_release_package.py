@@ -1220,6 +1220,14 @@ finally:
             assert http_bytes(base_url, "/")[0] == 200
             assert local_root.is_dir()
             if launch == 0:
+                duplicate = subprocess.run(
+                    [str(prefix / "rodaq.sh"), "--port", str(pick_free_port())],
+                    cwd=tmp, env=local_env, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, timeout=10,
+                )
+                assert duplicate.returncode != 0, duplicate.stdout
+                assert "already locked by another instance" in duplicate.stdout, duplicate.stdout
+                assert http_json(base_url, "GET", "/api/system")[0] == 200
                 code, created, _ = http_json(base_url, "POST", "/api/tasks", task_cfg,
                                              idem_key="local-create")
                 assert code == 201, created
@@ -1293,6 +1301,7 @@ finally:
             },
             "sigterm_clean_exit_code": 0,
             "local_launcher_default_recording_and_relocated_restart": True,
+            "local_launcher_duplicate_instance_rejected": True,
         }
         print(f"  Installed ROS 2 -> MCAP workload, ros2 bag info & restart check PASSED: {json.dumps(result)}")
         return result

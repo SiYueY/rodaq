@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
-import { enumLabel } from '../../i18n';
+import { desiredStateLabel, enumLabel } from '../../i18n';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { PageData, TaskSummaryData } from '../../api/generated';
 import { ApiFailure } from '../../api/errors';
@@ -229,14 +229,20 @@ onBeforeUnmount(() => {
             <div class="mono muted">{{ row.task_id }}</div>
           </td>
           <td class="mono">{{ row.config_version.slice(0, 12) }}</td>
-          <td><StatusBadge :label="enumLabel(row.desired_state)" tone="info" /></td>
+          <td><StatusBadge :label="desiredStateLabel(row.desired_state)" tone="info" /></td>
           <td>
             <StatusBadge
               :label="enumLabel(row.execution_condition)"
               :tone="row.execution_condition === 'active' ? 'success' : row.execution_condition === 'failed' ? 'danger' : 'warning'"
             />
           </td>
-          <td class="mono">{{ row.current_operation_id ?? '—' }}</td>
+          <td class="mono">
+            <RouterLink
+              v-if="row.execution_condition === 'failed' && row.current_operation_id"
+              :to="`/tasks/${encodeURIComponent(row.task_id)}?tab=operations`"
+            >{{ t('tasks.failureDetails') }}</RouterLink>
+            <span v-else>{{ row.current_operation_id ?? '—' }}</span>
+          </td>
           <td>
             <StatusBadge
               :label="enumLabel(row.data_impact)"

@@ -187,6 +187,15 @@ function getRos2Streams(p: PortablePipelineConfig): Ros2StreamBinding[] {
   return p.acquisition.config.streams as Ros2StreamBinding[];
 }
 
+function setRos2Type(binding: Ros2StreamBinding, value: string): void {
+  const type = value.trim();
+  if (type) {
+    binding.type = type;
+  } else {
+    delete binding.type;
+  }
+}
+
 function onRos2QosModeChange(binding: Ros2StreamBinding): void {
   if (binding.qos.mode === 'adapt') {
     binding.qos = { mode: 'adapt', depth: binding.qos.depth || '10' };
@@ -592,6 +601,18 @@ onBeforeUnmount(() => {
               <div class="form-field" style="margin-bottom: 0">
                 <label :for="`ros2-topic-${pIdx}-${rIdx}`">{{ t('editor.topic', { streamKey: rs.stream_key }) }}</label>
                 <input :id="`ros2-topic-${pIdx}-${rIdx}`" v-model="rs.topic" type="text" class="mono" />
+              </div>
+              <div class="form-field" style="margin-bottom: 0">
+                <label :for="`ros2-type-${pIdx}-${rIdx}`">{{ t('editor.messageType') }}</label>
+                <input
+                  :id="`ros2-type-${pIdx}-${rIdx}`"
+                  :value="rs.type ?? ''"
+                  type="text"
+                  class="mono"
+                  placeholder="std_msgs/msg/String"
+                  @input="setRos2Type(rs, ($event.target as HTMLInputElement).value)"
+                />
+                <small class="muted">{{ t('editor.messageTypeHint') }}</small>
               </div>
               <div class="form-field" style="margin-bottom: 0">
                 <label :for="`ros2-qos-${pIdx}-${rIdx}`">{{ t('editor.qosMode') }}</label>

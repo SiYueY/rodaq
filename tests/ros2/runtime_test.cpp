@@ -60,7 +60,7 @@ TEST_F(Ros2Runtime, RepeatedActualPluginLifecyclesReleasePrivateContextsAndReuse
     }
     EXPECT_TRUE(context->is_valid());
     std::lock_guard<std::mutex> lock(receiver->mutex);
-    EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY], 4U);
+    EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY], 0U);
     EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_TERMINAL_FAILURE], 0U);
 }
 
@@ -105,10 +105,34 @@ TEST_F(Ros2Runtime, IdleExplicitTypeIsLocallyReadyAndPrivateShutdownPreservesOth
     ASSERT_TRUE(handle->quiesce(soon()).ok());
     EXPECT_TRUE(context->is_valid());
     std::lock_guard<std::mutex> lock(receiver->mutex);
-    EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY], 1U);
+    EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY], 0U);
     EXPECT_TRUE(receiver->payloads.empty());
     ASSERT_EQ(receiver->schemas.size(), 1U);
     EXPECT_NE(receiver->schemas[0].find("string data\n"), std::string::npos);
+}
+
+TEST_F(Ros2Runtime, ExplicitTypeReceivesPublisherArrivingAfterStart) {
+    create(config());
+    ASSERT_TRUE(handle);
+    ASSERT_TRUE(prepare().ok());
+    ASSERT_TRUE(handle->start(soon()).ok());
+    {
+        std::lock_guard<std::mutex> lock(receiver->mutex);
+        EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY], 0U);
+    }
+    auto publisher = node->create_generic_publisher(
+        "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(10).reliable());
+    ASSERT_TRUE(connected(publisher));
+    ASSERT_TRUE(publish_until(publisher, [&] { return !receiver->payloads.empty(); }));
+    ASSERT_TRUE(receiver->wait(
+        [&] { return receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY] > 0; }));
+    publisher.reset();
+    ASSERT_TRUE(receiver->wait(
+        [&] { return receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_UNAVAILABLE] > 0; }));
+    ASSERT_TRUE(handle->quiesce(soon()).ok());
+    std::lock_guard<std::mutex> lock(receiver->mutex);
+    EXPECT_EQ(receiver->subscriptions.size(), 1U);
+    EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_TERMINAL_FAILURE], 0U);
 }
 
 TEST_F(Ros2Runtime, MissingDiscoveredTypeFailsWithoutClaimingReady) {

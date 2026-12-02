@@ -60,7 +60,12 @@ Result<std::shared_ptr<DeploymentLease>> acquire(
         return Status(StatusCode::DataLoss, {});
     }
     if (::flock(lock.get(), LOCK_EX | LOCK_NB) != 0) {
-        return Status(errno == EWOULDBLOCK ? StatusCode::Conflict : StatusCode::Unavailable, {});
+        if (errno == EWOULDBLOCK) {
+            return Status(
+                StatusCode::Conflict,
+                "RoDAQ data root is already locked by another instance; stop that instance first");
+        }
+        return Status(StatusCode::Unavailable, "Unable to acquire RoDAQ deployment lock");
     }
     auto lease = std::make_shared<DeploymentLease>(std::move(directory), std::move(lock));
     lease->root = root;

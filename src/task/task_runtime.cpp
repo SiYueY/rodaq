@@ -18,9 +18,9 @@ StreamRuntimeFacts stream_facts(
     const pipeline::StreamCallbackFacts& source, const pipeline::CallbackFacts& callbacks) {
     StreamRuntimeFacts result;
     result.entry_ready = callbacks.transport_ready && !callbacks.terminal_failure &&
-                         source.descriptor_ready && source.stream_ready;
-    result.source_ready = result.entry_ready;
-    result.active_sources = result.entry_ready ? 1 : 0;
+                         source.descriptor_ready;
+    result.source_ready = result.entry_ready && source.stream_ready;
+    result.active_sources = result.source_ready ? 1 : 0;
     result.received_records = source.received_records;
     result.received_logical_bytes = source.received_logical_bytes;
     if (source.last_receive_realtime_ns) {
@@ -134,6 +134,7 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                         if (source.quiescence.source_quiesced) {
                             stream.facts->entry_ready = false;
                             stream.facts->source_ready = false;
+                            stream.facts->active_sources = 0;
                         }
                         if (stream.facts->native_dropped_records != 0 ||
                             stream.facts->native_overflow_records != 0) {

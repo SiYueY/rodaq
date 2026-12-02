@@ -14,7 +14,7 @@ const isStoppedIdle = computed(
   () => props.task.desired_state === 'stopped' && props.task.execution_condition === 'idle',
 );
 const canStart = computed(
-  () => !props.busy && (isStoppedIdle.value || props.task.execution_condition === 'failed'),
+  () => !props.busy && isStoppedIdle.value,
 );
 const canPause = computed(
   () =>
@@ -82,6 +82,10 @@ function confirmDanger(): void {
         </button>
       </div>
     </div>
+
+    <p v-if="task.execution_condition === 'failed'" class="muted" role="status">
+      {{ t('control.failedRecovery') }}
+    </p>
 
     <ConfirmDialog
       :open="confirmKind === 'reset'"

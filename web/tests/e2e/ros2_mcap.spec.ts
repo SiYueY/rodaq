@@ -208,14 +208,6 @@ test.beforeAll(async () => {
       '',
     ].join('\n'),
   );
-  rosPub = spawn(
-    'bash',
-    [
-      '-lc',
-      `source /opt/ros/humble/setup.bash && export ROS_DOMAIN_ID=${ROS_DOMAIN_ID} && exec python3 "${pubFile}"`,
-    ],
-    { stdio: 'ignore' },
-  );
 
   await waitForServerReady(baseUrl, () => daemonLogs);
 });
@@ -255,6 +247,7 @@ test('Installed rodaq + share/rodaq/web + ROS 2 Humble -> single-file MCAP real 
 
   await page.goto(baseUrl);
   await expect(page).toHaveURL(`${baseUrl}/`);
+  await page.selectOption('.language-select select', 'en');
 
   await page.click('nav a[href="/system"]');
   await expect(page.locator('main')).toContainText('com.rodaq.acquisition.ros2');
@@ -268,30 +261,45 @@ test('Installed rodaq + share/rodaq/web + ROS 2 Humble -> single-file MCAP real 
   await page.fill('#task-name', 'ros2-mcap-live-e2e');
   await page.locator('input[type="number"][min="0"][max="232"]').fill(String(ROS_DOMAIN_ID));
   await page.fill('#ros2-topic-0-0', '/rodaq_web_e2e_chatter');
+  await page.fill('#ros2-type-0-0', 'std_msgs/msg/String');
   await page.click('button:has-text("Create Task")');
   await expect(page).toHaveURL(/\/tasks\/[0-9a-f-]+$/);
 
   await page.click('button:has-text("Start")');
-  await expect(page.locator('main')).toContainText('running', { timeout: 10_000 });
-  await expect(page.locator('main')).toContainText('active', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Requested running', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Active', { timeout: 10_000 });
 
   await page.click('button[role="tab"]:has-text("Streams")');
-  await expect(page.locator('main')).toContainText('Source Ready', { timeout: 10_000 });
-  await expect(page.locator('main')).toContainText('Receiving', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('No Source', { timeout: 10_000 });
+
+  // Start must settle before any publisher exists. Introduce the data source only now.
+  const pubFile = path.join(tmpRoot, 'pub.py');
+  rosPub = spawn(
+    'bash',
+    [
+      '-lc',
+      `source /opt/ros/humble/setup.bash && export ROS_DOMAIN_ID=${ROS_DOMAIN_ID} && exec python3 "${pubFile}"`,
+    ],
+    { stdio: 'ignore' },
+  );
+
+  const streamRow = page.locator('table tbody tr').filter({ hasText: '(s0)' });
+  await expect(streamRow).toContainText('Source Ready', { timeout: 10_000 });
+  await expect(streamRow).toContainText('Receiving', { timeout: 10_000 });
   await page.waitForTimeout(400);
 
   await page.click('button:has-text("Pause")');
-  await expect(page.locator('main')).toContainText('paused', { timeout: 10_000 });
-  await expect(page.locator('main')).toContainText('idle', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Requested paused', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Idle', { timeout: 10_000 });
 
   await page.click('button:has-text("Resume")');
-  await expect(page.locator('main')).toContainText('running', { timeout: 10_000 });
-  await expect(page.locator('main')).toContainText('active', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Requested running', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Active', { timeout: 10_000 });
   await page.waitForTimeout(400);
 
   await page.click('button:has-text("Stop")');
-  await expect(page.locator('main')).toContainText('stopped', { timeout: 10_000 });
-  await expect(page.locator('main')).toContainText('idle', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Requested stopped', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Idle', { timeout: 10_000 });
 
   await page.click('nav a[href="/data"]');
   await expect(page.locator('table tbody tr').first()).toContainText('mcap', { timeout: 10_000 });

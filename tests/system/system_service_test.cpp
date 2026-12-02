@@ -198,6 +198,20 @@ TEST(SystemServiceTest, PublicDaqRuntimeSnapshotCapabilitiesAndFreshness) {
     EXPECT_FALSE(after_shutdown.value().core_ready);
 }
 
+TEST(SystemServiceTest, DuplicateDeploymentReportsLockConflictAndPreservesOwner) {
+    TestWorkspace dir("duplicate");
+    auto runtime = rodaq::DaqRuntime::open(make_options(dir.path, rodaq::DaqOpenMode::Initialize));
+    ASSERT_TRUE(runtime.ok()) << runtime.status().message();
+    auto duplicate = rodaq::DaqRuntime::open(make_options(dir.path, rodaq::DaqOpenMode::Existing));
+    ASSERT_FALSE(duplicate.ok());
+    EXPECT_EQ(duplicate.status().code(), rodaq::StatusCode::Conflict);
+    EXPECT_NE(
+        duplicate.status().message().find("already locked by another instance"),
+        std::string_view::npos);
+    EXPECT_TRUE(runtime.value()->observe().ok());
+    ASSERT_TRUE(runtime.value()->shutdown(std::chrono::steady_clock::now() + 10s).ok());
+}
+
 TEST(SystemServiceTest, PublicRuntimeExecutesEndToEndTaskRecordingAndDataRead) {
     TestWorkspace dir("e2e");
     auto runtime = rodaq::DaqRuntime::open(make_options(dir.path, rodaq::DaqOpenMode::Initialize));

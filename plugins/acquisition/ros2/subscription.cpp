@@ -85,7 +85,10 @@ Result<Backend::State::Facts> Backend::State::inspect(const Stream& stream) {
         }
     }
     if (facts.type.empty()) {
-        return Status(StatusCode::Unavailable, "ROS 2 type unavailable without a publisher");
+        return Status(
+            StatusCode::Unavailable,
+            "ROS 2 type unavailable for " + stream.config.topic +
+                "; start a matching publisher or configure its message type explicitly");
     }
     auto normalized = ros2::normalize_qos(std::move(facts.offers));
     if (!normalized.ok()) {
@@ -165,6 +168,7 @@ Result<void> Backend::State::bind_stream(Stream& stream, Facts facts, plugin::De
         if (!descriptor_id.ok()) {
             return descriptor_id.status();
         }
+        const bool matched = sub->get_publisher_count() != 0;
         {
             std::lock_guard<std::mutex> lock(mutex);
             if (stopping) {
@@ -173,9 +177,11 @@ Result<void> Backend::State::bind_stream(Stream& stream, Facts facts, plugin::De
             snapshot->descriptor_id = descriptor_id.value();
             stream.subscription = std::move(sub);
             stream.snapshot = std::move(snapshot);
-            stream.ready_reported = true;
+            stream.ready_reported = matched;
         }
-        report_event(RODAQ_ACQUISITION_EVENT_STREAM_READY, stream.id);
+        if (matched) {
+            report_event(RODAQ_ACQUISITION_EVENT_STREAM_READY, stream.id);
+        }
         return {};
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, "ROS 2 subscription allocation failed");
@@ -325,9 +331,13 @@ void Backend::State::observe() noexcept {
                     continue;
                 }
                 // Compatible publisher join/leave does not rebuild subscription.
-                if (!stream->ready_reported) {
-                    stream->ready_reported = true;
-                    report_event(RODAQ_ACQUISITION_EVENT_STREAM_READY, stream->id);
+                const bool matched = stream->subscription->get_publisher_count() != 0;
+                if (matched != stream->ready_reported) {
+                    stream->ready_reported = matched;
+                    report_event(
+                        matched ? RODAQ_ACQUISITION_EVENT_STREAM_READY
+                                : RODAQ_ACQUISITION_EVENT_STREAM_UNAVAILABLE,
+                        stream->id);
                 }
             }
         }

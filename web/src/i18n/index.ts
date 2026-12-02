@@ -48,6 +48,11 @@ export function enumLabel(value: string): string {
   return i18n.global.te(key) ? i18n.global.t(key) : value;
 }
 
+export function desiredStateLabel(value: string): string {
+  const key = `desiredState.${value}`;
+  return i18n.global.te(key) ? i18n.global.t(key) : value;
+}
+
 export function initializeDocumentLocale(): void {
   if (typeof document !== 'undefined') {
     document.documentElement.lang = i18n.global.locale.value as AppLocale;

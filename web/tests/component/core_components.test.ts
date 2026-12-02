@@ -93,6 +93,24 @@ describe('TaskControlPanel 4-state semantics & ConfirmDialog', () => {
     expect(resetBtn?.attributes('disabled')).toBeDefined();
   });
 
+  it('requires Stop before restarting a failed task', async () => {
+    const router = makeRouter();
+    await router.push('/');
+    await router.isReady();
+    const wrapper = mount(TaskControlPanel, {
+      global: { plugins: [router] },
+      props: {
+        task: sampleTask({ desired_state: 'running', execution_condition: 'failed' }),
+        busy: false,
+      },
+    });
+    const button = (label: string) => wrapper.findAll('button').find((b) => b.text() === label)!;
+    expect(button('Start').attributes('disabled')).toBeDefined();
+    expect(button('Stop').attributes('disabled')).toBeUndefined();
+    await wrapper.setProps({ task: sampleTask({ desired_state: 'stopped', execution_condition: 'idle' }) });
+    expect(button('Start').attributes('disabled')).toBeUndefined();
+  });
+
   it('requires explicit ConfirmDialog for Reset/Retire and supports Escape', async () => {
     const router = makeRouter();
     await router.push('/');
@@ -249,7 +267,7 @@ describe('TaskDetailPage route A -> B stale snapshot guard & 504 unknown outcome
       },
     });
     await flushPromises();
-    expect(wrapper.find('[data-testid="task-header"]').text()).toContain('Stopped');
+    expect(wrapper.find('[data-testid="task-header"]').text()).toContain('Requested stopped');
 
     // Trigger Start on Task A -> 504 returns outcome-unknown banner and NEVER auto-resends!
     const startBtn = wrapper.findAll('button').find((b) => b.text() === 'Start');

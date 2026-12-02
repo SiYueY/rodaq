@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { RouterLink, useRoute, useRouter } from 'vue-router';
 import { useI18n } from 'vue-i18n';
-import { enumLabel } from '../../i18n';
+import { desiredStateLabel, enumLabel } from '../../i18n';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type {
   OperationData,
@@ -124,6 +124,11 @@ const currentOpPoll = usePolling<OperationData>({
   hiddenMs: 5_000,
   maxBackoffMs: 10_000,
   getFloorMs: () => app.pollingFloorMs,
+});
+
+const currentOperation = computed(() => {
+  const op = currentOpPoll.state.data;
+  return op && op.task_id === taskId.value && op.operation_id === trackedOpId.value ? op : null;
 });
 
 const opsReq = useRequest<OperationPageData>((signal) =>
@@ -303,7 +308,7 @@ onBeforeUnmount(() => {
         <div>
           <div class="muted" style="font-size: 0.8rem">{{ t('taskDetail.desiredState') }}</div>
           <div style="margin-top: 4px">
-            <StatusBadge :label="enumLabel(task.desired_state)" tone="info" />
+            <StatusBadge :label="desiredStateLabel(task.desired_state)" tone="info" />
           </div>
         </div>
         <div>
@@ -318,10 +323,10 @@ onBeforeUnmount(() => {
         <div>
           <div class="muted" style="font-size: 0.8rem">{{ t('taskDetail.currentOperation') }}</div>
           <div style="margin-top: 4px">
-            <template v-if="currentOpPoll.state.data">
+            <template v-if="currentOperation">
               <StatusBadge
-                :label="`${enumLabel(currentOpPoll.state.data.kind)}: ${enumLabel(currentOpPoll.state.data.state)}`"
-                :tone="currentOpPoll.state.data.state === 'succeeded' ? 'success' : currentOpPoll.state.data.state === 'failed' ? 'danger' : 'info'"
+                :label="`${enumLabel(currentOperation.kind)}: ${enumLabel(currentOperation.state)}`"
+                :tone="currentOperation.state === 'succeeded' ? 'success' : currentOperation.state === 'failed' ? 'danger' : 'info'"
               />
             </template>
             <template v-else-if="trackedOpId">
@@ -352,6 +357,17 @@ onBeforeUnmount(() => {
         captured={{ formatTimestampUtc(task.captured_at) }}
       </div>
     </article>
+
+    <section
+      v-if="currentOperation && (currentOperation.state === 'failed' || currentOperation.state === 'partially_succeeded')"
+      class="card"
+      role="alert"
+      data-testid="operation-failure"
+    >
+      <strong>{{ t('taskDetail.operationFailure') }}</strong>
+      <p>{{ currentOperation.message || t('taskDetail.noFailureMessage') }}</p>
+      <p class="muted">{{ enumLabel(currentOperation.failure_domain ?? 'none') }} · {{ enumLabel(currentOperation.retryability ?? 'none') }}</p>
+    </section>
 
     <TaskControlPanel
       v-if="task"

@@ -265,12 +265,12 @@ test('RoDAQ local Web Console opens directly without login (WEB-E2E-001..011)', 
   await page.click('button:has-text("Create Task")');
   await expect(page).toHaveURL(/\/tasks\/[0-9a-f-]+$/);
   await expect(page.locator('main')).toContainText('e2e-demo-task');
-  await expect(page.locator('main')).toContainText('Stopped');
+  await expect(page.locator('main')).toContainText('Requested stopped');
   await expect(page.locator('main')).toContainText('Idle');
 
   // 7. Start -> Active -> Pause -> Idle -> Resume -> Active -> Stop -> Stopped/Idle
   await page.click('button:has-text("Start")');
-  await expect(page.locator('main')).toContainText('Running', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Requested running', { timeout: 10_000 });
   await expect(page.locator('main')).toContainText('Active', { timeout: 10_000 });
 
   await page.click('button[role="tab"]:has-text("Streams")');
@@ -278,16 +278,16 @@ test('RoDAQ local Web Console opens directly without login (WEB-E2E-001..011)', 
 
   await page.waitForTimeout(200);
   await page.click('button:has-text("Pause")');
-  await expect(page.locator('main')).toContainText('Paused', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Requested paused', { timeout: 10_000 });
   await expect(page.locator('main')).toContainText('Idle', { timeout: 10_000 });
 
   await page.click('button:has-text("Resume")');
-  await expect(page.locator('main')).toContainText('Running', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Requested running', { timeout: 10_000 });
   await expect(page.locator('main')).toContainText('Active', { timeout: 10_000 });
 
   await page.waitForTimeout(200);
   await page.click('button:has-text("Stop")');
-  await expect(page.locator('main')).toContainText('Stopped', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Requested stopped', { timeout: 10_000 });
   await expect(page.locator('main')).toContainText('Idle', { timeout: 10_000 });
 
   // 8. Operations history & 404 lookup "Not found or expired"

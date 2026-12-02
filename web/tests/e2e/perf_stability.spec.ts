@@ -239,12 +239,13 @@ test('1280x720 sustained 1 Hz multi-stream runtime polling keeps bounded DOM and
 
   await page.goto(baseUrl);
   await expect(page).toHaveURL(`${baseUrl}/`);
+  await page.selectOption('.language-select select', 'en');
 
   await page.click('nav a[href="/tasks"]');
   await page.click('a:has-text("perf-16-streams")');
   await page.click('button[role="tab"]:has-text("Streams")');
   await expect(page.locator('main')).toContainText('Streams (16)', { timeout: 10_000 });
-  await expect(page.locator('main')).toContainText('active', { timeout: 10_000 });
+  await expect(page.locator('main')).toContainText('Active', { timeout: 10_000 });
 
   const domCounts: number[] = [];
   const heapSamples: number[] = [];

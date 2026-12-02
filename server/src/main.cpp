@@ -122,7 +122,11 @@ int main(int argc, char** argv) {
     // Synchronous fail-fast startup: open Core + complete Data Catalog scan before HTTP Ready.
     auto runtime_res = rodaq::DaqRuntime::open(std::move(dep.value().daq));
     if (!runtime_res.ok()) {
-        RODAQ_LOG_ERROR("DaqRuntime::open failed: {}", runtime_res.status().message());
+        RODAQ_LOG_ERROR(
+            "DaqRuntime::open failed (status={}): {}",
+            static_cast<int>(runtime_res.status().code()),
+            runtime_res.status().message().empty() ? "No additional diagnostic"
+                                                   : runtime_res.status().message());
         (void)rodaq::logging::shutdown();
         return 1;
     }

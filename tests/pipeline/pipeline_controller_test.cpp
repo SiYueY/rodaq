@@ -243,7 +243,24 @@ TEST_F(PipelineControllerTest, FullPrepareOpenRotateDrainCommitAndCleanupLifecyc
     }
     ASSERT_GE(controller->snapshot().value().gate.accepted_records, 2ULL);
 
-    auto rotated = controller->rotate(8, soon());
+    // A cut may leave an old-Segment candidate temporarily in flight. The
+    // production rotation driver retries the same successor after Unavailable.
+    const auto rotation_retry_until = std::chrono::steady_clock::now() + 2s;
+    const auto rotation_deadline = soon();
+    auto rotated = [&] {
+        for (;;) {
+            auto result = controller->rotate(8, rotation_deadline);
+            if (result.ok() || result.status().code() != StatusCode::Unavailable ||
+                std::chrono::steady_clock::now() >= rotation_retry_until) {
+                return result;
+            }
+            auto snapshot = controller->snapshot();
+            if (!snapshot.ok() || snapshot.value().successor_segment_id != 8ULL) {
+                return result;
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+    }();
     ASSERT_TRUE(rotated.ok()) << static_cast<int>(rotated.status().code()) << ": "
                               << rotated.status().message();
     ASSERT_TRUE(rotated.value().has_value());

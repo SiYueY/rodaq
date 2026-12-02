@@ -46,6 +46,7 @@ export default {
     currentOperation: 'Current Operation',
   },
   tasks: {
+    failureDetails: 'Failure details',
     title: 'Tasks', taskId: 'Task / ID', configVersion: 'Config Version', desired: 'Desired',
     executionCondition: 'Execution Condition', currentOperation: 'Current Operation',
     dataImpact: 'Data Impact', freshness: 'Freshness', create: 'Create Task', importJson: 'Import JSON',
@@ -55,7 +56,9 @@ export default {
     submitImport: 'Submit Import', loadFailed: 'Failed to Load Tasks', empty: 'No tasks exist yet.',
     importEmpty: 'Import JSON body is empty.', importInvalid: 'Import body is not valid JSON.',
   },
+  desiredState: { stopped: 'Requested stopped', running: 'Requested running', paused: 'Requested paused' },
   taskDetail: {
+    operationFailure: 'Operation failure', noFailureMessage: 'No detailed diagnostic was returned.',
     notFoundTitle: 'Task Not Found (404)', notFoundBody: 'Task {taskId} does not exist or has been retired.',
     backToTasks: 'Back to Tasks', allTasks: 'All Tasks', snapshotError: 'Task Snapshot Error',
     controlError: 'Control Operation Error', loading: 'Loading authoritative snapshot for Task {taskId}…',
@@ -67,6 +70,7 @@ export default {
     exportConfig: 'Export Config', configure: 'Configure',
   },
   control: {
+    failedRecovery: 'Correct the cause, stop the task, then start again. Stop does not delete recorded data.',
     taskControls: 'Task Controls', start: 'Start', pause: 'Pause', resume: 'Resume', stop: 'Stop',
     configure: 'Configure', resetTask: 'Reset Task', retireTask: 'Retire Task', consequence: 'Consequence:', preconditions: 'Preconditions:',
     resetBody: 'Task {taskId} (generation {generation}) will be reset.', retireBody: 'Task {taskId} will be permanently retired (irreversible).',
@@ -161,6 +165,7 @@ export default {
   },
   notFound: { title: 'Page Not Found', body: 'The requested console route does not exist.' },
   editor: {
+    messageType: 'Message type (optional)', messageTypeHint: 'Leave blank for discovery; explicit type with entry_ready allows startup before a publisher.',
     createTitle: 'Create Task', configureTitle: 'Configure Task {taskId}', loadFailed: 'Failed to Load Active Config',
     submissionFailed: 'Submission Failed', conflictTitle: 'Control Generation Conflict (409)',
     conflictBody: 'Another operation updated this Task after you loaded generation {generation}. Your draft has been preserved so you can inspect changes before deciding.',

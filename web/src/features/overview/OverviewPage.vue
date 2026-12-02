@@ -2,7 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { useI18n } from 'vue-i18n';
-import { enumLabel } from '../../i18n';
+import { desiredStateLabel, enumLabel } from '../../i18n';
 import { CLIENT_TIMEOUTS } from '../../api/client';
 import type { PageData, SystemData, TaskSummaryData } from '../../api/generated';
 import { usePolling } from '../../composables/usePolling';
@@ -272,7 +272,7 @@ onBeforeUnmount(() => {
             </RouterLink>
             <div class="mono muted">{{ row.task_id }}</div>
           </td>
-          <td><StatusBadge :label="enumLabel(row.desired_state)" tone="info" /></td>
+          <td><StatusBadge :label="desiredStateLabel(row.desired_state)" tone="info" /></td>
           <td>
             <StatusBadge
               :label="enumLabel(row.execution_condition)"

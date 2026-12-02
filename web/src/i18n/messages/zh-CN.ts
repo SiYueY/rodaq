@@ -42,6 +42,7 @@ export default {
     desired: '期望状态', executionCondition: '执行状态', currentOperation: '当前操作',
   },
   tasks: {
+    failureDetails: '查看失败原因',
     title: '任务', taskId: '任务 / ID', configVersion: '配置版本', desired: '期望状态',
     executionCondition: '执行状态', currentOperation: '当前操作', dataImpact: '数据影响',
     freshness: '新鲜度', create: '创建任务', importJson: '导入 JSON', closeImport: '关闭导入',
@@ -50,7 +51,9 @@ export default {
     importing: '正在导入…', submitImport: '提交导入', loadFailed: '加载任务失败', empty: '当前没有任务。',
     importEmpty: '导入的 JSON 内容为空。', importInvalid: '导入内容不是有效 JSON。',
   },
+  desiredState: { stopped: '请求停止', running: '请求运行', paused: '请求暂停' },
   taskDetail: {
+    operationFailure: '操作失败原因', noFailureMessage: '后端未返回详细原因。',
     notFoundTitle: '任务不存在（404）', notFoundBody: '任务 {taskId} 不存在或已经 Retire。',
     backToTasks: '返回任务列表', allTasks: '全部任务', snapshotError: '任务快照错误', controlError: '控制操作错误',
     loading: '正在加载任务 {taskId} 的权威快照…', desiredState: '期望状态', executionCondition: '执行状态',
@@ -60,6 +63,7 @@ export default {
     activeConfig: '当前 Portable Task 配置', configLoadError: '配置加载错误', exportConfig: '导出配置', configure: '配置',
   },
   control: {
+    failedRecovery: '修正失败原因后，先停止任务，再重新启动；停止不会删除录制数据。',
     taskControls: '任务控制', start: '启动', pause: '暂停', resume: '恢复', stop: '停止',
     configure: '配置', resetTask: '重置任务', retireTask: '退役任务', consequence: '后果：', preconditions: '前置条件：',
     resetBody: '任务 {taskId}（generation {generation}）将被重置。', retireBody: '任务 {taskId} 将被永久退役（不可逆）。',
@@ -146,6 +150,7 @@ export default {
   },
   notFound: { title: '页面不存在', body: '请求的控制台路由不存在。' },
   editor: {
+    messageType: '消息类型（可选）', messageTypeHint: '留空时自动发现；显式类型配合 entry_ready 可先于发布者启动。',
     createTitle: '创建任务', configureTitle: '配置任务 {taskId}', loadFailed: '加载当前配置失败',
     submissionFailed: '提交失败', conflictTitle: '控制 Generation 冲突（409）',
     conflictBody: '在你加载 generation {generation} 后，另一个操作更新了该任务。草稿已保留，可先检查变化再决定。',
