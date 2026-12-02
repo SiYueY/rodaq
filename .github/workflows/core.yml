@@ -87,6 +87,11 @@ jobs:
 
   backends-server-e2e:
     runs-on: ubuntu-22.04
+    container:
+      image: ros:humble-ros-base-jammy@sha256:a18afd4a42ad603579d03b9012385dfeaf2e848423f0a6c41699766e7849c86c
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         env:
@@ -99,29 +104,38 @@ jobs:
           node-version: "26"
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - name: Install ROS 2 Humble, Server deps, and Chromium deps
+      - name: Install project-specific Server and test dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y curl gnupg lsb-release gcc-11 g++-11 \
-            libgtest-dev nlohmann-json3-dev libssl-dev libjsoncpp-dev uuid-dev \
-            zlib1g-dev libbrotli-dev libc-ares-dev python3-yaml python3-venv
-          sudo curl -sSL https://raw.githubusercontent.com/ros/rosdistro/master/ros.key \
-            -o /usr/share/keyrings/ros-archive-keyring.gpg
-          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/ros-archive-keyring.gpg] http://packages.ros.org/ros2/ubuntu $(. /etc/os-release && echo $UBUNTU_CODENAME) main" \
-            | sudo tee /etc/apt/sources.list.d/ros2.list > /dev/null
-          sudo apt-get update
-          sudo apt-get install -y ros-humble-rclcpp \
-            ros-humble-sensor-msgs ros-humble-std-msgs \
-            ros-humble-rosidl-default-generators ros-humble-rosidl-default-runtime \
-            ros-humble-rclpy
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            zstd libgtest-dev nlohmann-json3-dev libssl-dev libjsoncpp-dev uuid-dev \
+            zlib1g-dev libbrotli-dev libc-ares-dev python3-yaml python3-venv \
+            ros-humble-rosbag2-storage-mcap
+          node --version
+          npm --version
+          source /opt/ros/humble/setup.bash
+          for package in rclcpp rclpy sensor_msgs std_msgs rosidl_default_generators rosidl_default_runtime rmw_fastrtps_cpp rosbag2_storage_mcap; do
+            ros2 pkg prefix "$package"
+          done
+          gcc-11 --version
+          g++-11 --version
+
       - name: Cache Drogon 1.9.14 prefix
         id: cache-drogon
         uses: actions/cache@v4
         with:
           path: ${{ runner.temp }}/rodaq-deps
-          key: rodaq-drogon-1.9.14-ubuntu22.04-gcc11
+          key: rodaq-drogon-1.9.14-ros-base-gcc11-${{ hashFiles('.github/workflows/core.yml') }}
+      - name: Prepare ordinary-user build environment
+        run: |
+          useradd --create-home --shell /bin/bash rodaq-ci
+          mkdir -p "$RUNNER_TEMP/rodaq-deps" "$RUNNER_TEMP/drogon-src" "$RUNNER_TEMP/drogon-build"
+          chown -R rodaq-ci:rodaq-ci "$GITHUB_WORKSPACE" "$HOME" \
+            "$RUNNER_TEMP/rodaq-deps" "$RUNNER_TEMP/drogon-src" "$RUNNER_TEMP/drogon-build"
+
       - name: Build Drogon 1.9.14
         if: steps.cache-drogon.outputs.cache-hit != 'true'
+        shell: setpriv --reuid=rodaq-ci --regid=rodaq-ci --init-groups -- bash --noprofile --norc -eo pipefail {0}
         run: |
           git clone --depth 1 --branch v1.9.14 --recurse-submodules https://github.com/drogonframework/drogon.git "${{ runner.temp }}/drogon-src"
           cmake -S "${{ runner.temp }}/drogon-src" -B "${{ runner.temp }}/drogon-build" \
@@ -130,15 +144,23 @@ jobs:
             -DBUILD_EXAMPLES=OFF -DBUILD_ORM=OFF -DBUILD_REDIS=OFF -DBUILD_CTL=OFF -DBUILD_TESTING=OFF
           cmake --build "${{ runner.temp }}/drogon-build" -j$(nproc)
           cmake --install "${{ runner.temp }}/drogon-build"
-      - name: Build Web dist and install Playwright browser
+      - name: Build Web dist
         working-directory: web
+        shell: setpriv --reuid=rodaq-ci --regid=rodaq-ci --init-groups -- bash --noprofile --norc -eo pipefail {0}
         run: |
           npm ci
           npm run build
-          npx playwright install chromium --with-deps
+      - name: Install Chromium system dependencies
+        working-directory: web
+        run: node node_modules/playwright/cli.js install-deps chromium
+      - name: Install Playwright browser
+        working-directory: web
+        shell: setpriv --reuid=rodaq-ci --regid=rodaq-ci --init-groups -- bash --noprofile --norc -eo pipefail {0}
+        run: npx playwright install chromium
       - name: Configure and build Core + Backends + Server + OOT plugins
-        shell: bash
+        shell: setpriv --reuid=rodaq-ci --regid=rodaq-ci --init-groups -- bash --noprofile --norc -eo pipefail {0}
         run: |
+          test "$(id -u)" -ne 0
           source /opt/ros/humble/setup.bash
           cmake -S . -B build/s1 \
             -DCMAKE_C_COMPILER=gcc-11 -DCMAKE_CXX_COMPILER=g++-11 \
@@ -153,12 +175,12 @@ jobs:
             -DRODAQ_WEB_DIST_DIR="$GITHUB_WORKSPACE/web/dist"
           cmake --build build/s1 -j$(nproc) 2>&1 | tee build/s1/build.log
       - name: Run full CTest suite (Core + Backends + Server + OOT official plugins)
-        shell: bash
+        shell: setpriv --reuid=rodaq-ci --regid=rodaq-ci --init-groups -- bash --noprofile --norc -eo pipefail {0}
         run: |
           source /opt/ros/humble/setup.bash
           ctest --test-dir build/s1 --output-on-failure --output-junit "$GITHUB_WORKSPACE/build/s1/ctest.xml" -j4
       - name: Run Playwright Web E2E (Fake + Perf + Live ROS 2 Humble -> MCAP)
-        shell: bash
+        shell: setpriv --reuid=rodaq-ci --regid=rodaq-ci --init-groups -- bash --noprofile --norc -eo pipefail {0}
         working-directory: web
         run: |
           source /opt/ros/humble/setup.bash

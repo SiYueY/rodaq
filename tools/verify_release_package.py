@@ -303,6 +303,12 @@ def prepare_release_build() -> None:
                             for p in sorted(WEB_DIST_DIR.rglob("*")) if p.is_file()},
     }
 
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        container_image = os.environ.get("RODAQ_CI_IMAGE")
+        if not container_image or not container_image.startswith(f"ros:{ROS_DISTRO}-ros-base-") or "@sha256:" not in container_image:
+            raise RuntimeError("GitHub Actions Release qualification requires a digest-pinned official ROS ros-base image")
+        BUILD_EVIDENCE["build_container_image"] = container_image
+
 
 def stage_release_package() -> tuple[Path, Path, str]:
     print("[REL-1] Staging final release package...")
@@ -1397,6 +1403,8 @@ def main() -> int:
         "out_of_tree_sdk_replay": oot,
         "installed_ros2_mcap_qualification": runtime,
     }
+    if "build_container_image" in BUILD_EVIDENCE:
+        report["build_container_image"] = BUILD_EVIDENCE["build_container_image"]
     if os.environ.get("GITHUB_ACTIONS") == "true":
         if os.environ["GITHUB_SHA"] != report["source_commit"]:
             raise RuntimeError("GitHub Actions SHA does not match release source")

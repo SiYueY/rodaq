@@ -17,6 +17,11 @@ jobs:
   release:
     name: release-${{ matrix.ros }}-${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
     timeout-minutes: 45
     strategy:
       fail-fast: false
@@ -25,26 +30,27 @@ jobs:
           - ros: humble
             arch: amd64
             runner: ubuntu-22.04
-            codename: jammy
+            image: ros:humble-ros-base-jammy@sha256:a18afd4a42ad603579d03b9012385dfeaf2e848423f0a6c41699766e7849c86c
             gcc: '11'
           - ros: jazzy
             arch: amd64
             runner: ubuntu-24.04
-            codename: noble
+            image: ros:jazzy-ros-base-noble@sha256:5147d3ae250ce754afd399f6bfec15b33dd4e473ca357e30432a3182031bfad6
             gcc: '13'
           - ros: humble
             arch: arm64
             runner: ubuntu-22.04-arm
-            codename: jammy
+            image: ros:humble-ros-base-jammy@sha256:a18afd4a42ad603579d03b9012385dfeaf2e848423f0a6c41699766e7849c86c
             gcc: '11'
           - ros: jazzy
             arch: arm64
             runner: ubuntu-24.04-arm
-            codename: noble
+            image: ros:jazzy-ros-base-noble@sha256:5147d3ae250ce754afd399f6bfec15b33dd4e473ca357e30432a3182031bfad6
             gcc: '13'
     env:
       ROS_DISTRO: ${{ matrix.ros }}
       RELEASE_ARCH: ${{ matrix.arch }}
+      RODAQ_CI_IMAGE: ${{ matrix.image }}
       CC: gcc-${{ matrix.gcc }}
       CXX: g++-${{ matrix.gcc }}
       CMAKE_BUILD_PARALLEL_LEVEL: '2'
@@ -80,24 +86,24 @@ jobs:
           cache: npm
           cache-dependency-path: web/package-lock.json
 
-      - name: Install target OS and ROS 2 build dependencies
-        shell: bash
+      - name: Install project-specific build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential cmake ccache curl ca-certificates \
-            "$CC" "$CXX" libssl-dev libjsoncpp-dev uuid-dev zlib1g-dev \
-            libbrotli-dev libc-ares-dev python3-yaml
-          # Use the ROS project-managed APT source/key package.
-          source_version=1.3.0
-          curl --fail --location --retry 3 \
-            "https://github.com/ros-infrastructure/ros-apt-source/releases/download/$source_version/ros2-apt-source_$source_version.${{ matrix.codename }}_all.deb" \
-            --output "$RUNNER_TEMP/ros2-apt-source.deb"
-          sudo dpkg -i "$RUNNER_TEMP/ros2-apt-source.deb"
-          sudo apt-get update
-          sudo apt-get install -y \
-            "ros-$ROS_DISTRO-rclcpp" "ros-$ROS_DISTRO-rclpy" \
-            "ros-$ROS_DISTRO-std-msgs" "ros-$ROS_DISTRO-rmw-fastrtps-cpp" \
-            "ros-$ROS_DISTRO-ros2bag" "ros-$ROS_DISTRO-rosbag2-storage-mcap"
+          apt-get update
+          apt-get install -y --no-install-recommends ccache zstd \
+            libssl-dev libjsoncpp-dev uuid-dev zlib1g-dev \
+            libbrotli-dev libc-ares-dev \
+            "ros-$ROS_DISTRO-rosbag2-storage-mcap"
+          node --version
+          npm --version
+          source "/opt/ros/$ROS_DISTRO/setup.bash"
+          for package in rclcpp rclpy std_msgs ros2bag rmw_fastrtps_cpp rosbag2_storage_mcap; do
+            ros2 pkg prefix "$package"
+          done
+          command -v "$CC"
+          command -v "$CXX"
+          "$CC" --version
+          "$CXX" --version
+          echo "Official ROS image: $RODAQ_CI_IMAGE"
 
       - name: Cache compiled dependency objects
         uses: actions/cache@v4
@@ -105,8 +111,16 @@ jobs:
           path: ${{ env.CCACHE_DIR }}
           key: release-deps-${{ matrix.runner }}-gcc${{ matrix.gcc }}-${{ hashFiles('.github/workflows/release.yml') }}
 
+      # GitHub container actions run as root. Build and qualify as an ordinary
+      # user so read-only installation and runtime tests retain their meaning.
+      - name: Prepare ordinary-user build environment
+        run: |
+          useradd --create-home --shell /bin/bash rodaq-ci
+          mkdir -p "$DEPS_ROOT" "$CCACHE_DIR"
+          chown -R rodaq-ci:rodaq-ci "$GITHUB_WORKSPACE" "$HOME" "$DEPS_ROOT" "$CCACHE_DIR"
+
       - name: Prepare pinned Release dependencies
-        shell: bash
+        shell: setpriv --reuid=rodaq-ci --regid=rodaq-ci --init-groups -- bash --noprofile --norc -eo pipefail {0}
         run: |
           mkdir -p "$DEPS_ROOT"
           git clone --depth 1 --branch v3.10.5 \
@@ -133,13 +147,15 @@ jobs:
 
       - name: Populate locked npm cache
         working-directory: web
+        shell: setpriv --reuid=rodaq-ci --regid=rodaq-ci --init-groups -- bash --noprofile --norc -eo pipefail {0}
         run: npm ci --no-audit --no-fund
 
       - name: Configure and verify portable Release package
         env:
           RELEASE_NAME: ${{ steps.package.outputs.name }}
-        shell: bash
+        shell: setpriv --reuid=rodaq-ci --regid=rodaq-ci --init-groups -- bash --noprofile --norc -eo pipefail {0}
         run: |
+          test "$(id -u)" -ne 0
           source "/opt/ros/$ROS_DISTRO/setup.bash"
           export CMAKE_PREFIX_PATH="$DEPS_ROOT/json:$DEPS_ROOT/drogon:$CMAKE_PREFIX_PATH"
           # ROS Python modules must use the target OS interpreter.
@@ -168,6 +184,7 @@ jobs:
           import hashlib
           import json
           import os
+          import tarfile
           from pathlib import Path
 
           name = os.environ["RELEASE_NAME"]
@@ -177,6 +194,11 @@ jobs:
           assert report["ros_distro"] == os.environ["ROS_DISTRO"]
           assert report["architecture"] == os.environ["RELEASE_ARCH"]
           assert report["source_commit"] == os.environ["GITHUB_SHA"]
+          assert report["build_container_image"] == os.environ["RODAQ_CI_IMAGE"]
+          with tarfile.open(archive, "r:gz") as package:
+              manifest = json.load(package.extractfile(f"{name}/RELEASE.json"))
+          assert manifest["source_commit"] == report["source_commit"]
+          assert manifest["build_container_image"] == report["build_container_image"]
           assert report["tarball_sha256"] == hashlib.sha256(archive.read_bytes()).hexdigest()
           assert report["out_of_tree_sdk_replay"]["status"] == "passed"
           assert report["installed_ros2_mcap_qualification"]["status"] == "passed"
