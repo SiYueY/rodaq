@@ -17,8 +17,8 @@ DataImpact combine(DataImpact left, DataImpact right) noexcept {
 StreamRuntimeFacts stream_facts(
     const pipeline::StreamCallbackFacts& source, const pipeline::CallbackFacts& callbacks) {
     StreamRuntimeFacts result;
-    result.entry_ready = callbacks.transport_ready && !callbacks.terminal_failure &&
-                         source.descriptor_ready;
+    result.entry_ready =
+        callbacks.transport_ready && !callbacks.terminal_failure && source.descriptor_ready;
     result.source_ready = result.entry_ready && source.stream_ready;
     result.active_sources = result.source_ready ? 1 : 0;
     result.received_records = source.received_records;

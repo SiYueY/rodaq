@@ -124,8 +124,8 @@ TEST_F(Ros2Runtime, ExplicitTypeReceivesPublisherArrivingAfterStart) {
         "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(10).reliable());
     ASSERT_TRUE(connected(publisher));
     ASSERT_TRUE(publish_until(publisher, [&] { return !receiver->payloads.empty(); }));
-    ASSERT_TRUE(receiver->wait(
-        [&] { return receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY] > 0; }));
+    ASSERT_TRUE(
+        receiver->wait([&] { return receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY] > 0; }));
     publisher.reset();
     ASSERT_TRUE(receiver->wait(
         [&] { return receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_UNAVAILABLE] > 0; }));
