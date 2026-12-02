@@ -109,4 +109,35 @@ TEST(Ros2Config, IntegerDecimalDepthAndDurationBudgetsCannotOverflowOrSilentlyRo
     EXPECT_TRUE(backend::parse_config(json.dump()).ok());
 }
 
+TEST(Ros2Config, InvalidPrivateConfigurationReportsBoundedFieldDiagnostics) {
+    const auto valid = Json::parse(fixture("minimal.json"));
+    for (const auto& domain : {Json(-1), Json(233), Json(1.5), Json("53")}) {
+        auto json = valid;
+        json["domain_id"] = domain;
+        const auto result = backend::parse_config(json.dump());
+        ASSERT_FALSE(result.ok());
+        EXPECT_EQ(result.status().code(), rodaq::StatusCode::InvalidArgument);
+        EXPECT_EQ(
+            result.status().message(), "ROS 2 domain_id must be an integer between 0 and 232");
+    }
+
+    auto json = valid;
+    json["executor_threads"] = 9;
+    auto result = backend::parse_config(json.dump());
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().message().find("executor_threads"), std::string_view::npos);
+
+    json = valid;
+    json["graph_poll_interval"] = {{"value", "0"}, {"unit", "ms"}};
+    result = backend::parse_config(json.dump());
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().message().find("graph_poll_interval"), std::string_view::npos);
+
+    json = valid;
+    json["streams"][0]["qos"]["depth"] = "0";
+    result = backend::parse_config(json.dump());
+    ASSERT_FALSE(result.ok());
+    EXPECT_NE(result.status().message().find("qos depth"), std::string_view::npos);
+}
+
 }  // namespace

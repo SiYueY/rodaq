@@ -1234,6 +1234,31 @@ finally:
                 assert duplicate.returncode != 0, duplicate.stdout
                 assert "already locked by another instance" in duplicate.stdout, duplicate.stdout
                 assert http_json(base_url, "GET", "/api/system")[0] == 200
+                # Portable TaskConfig admission does not interpret private plugin fields.
+                # The plugin must reject invalid configuration before recording opens,
+                # and its bounded diagnostic must survive the Operation projection.
+                invalid_config = json.loads(json.dumps(task_cfg))
+                invalid_config["name"] = "rel-invalid-ros-domain"
+                invalid_config["pipelines"][0]["acquisition"]["config"]["domain_id"] = 233
+                code, invalid_created, _ = http_json(
+                    base_url, "POST", "/api/tasks", invalid_config, idem_key="local-invalid-create")
+                assert code == 201, invalid_created
+                invalid_task_id = invalid_created["data"]["task_id"]
+                code, invalid_start, _ = http_json(
+                    base_url, "POST", f"/api/tasks/{invalid_task_id}/operations",
+                    {"kind": "start", "parameters": {}}, idem_key="local-invalid-start")
+                assert code == 202, invalid_start
+                invalid_result = wait_op(invalid_start["data"]["operation_id"], invalid_task_id)
+                assert invalid_result["state"] == "failed", invalid_result
+                assert invalid_result["failure_domain"] == "pipeline", invalid_result
+                assert "domain_id" in (invalid_result.get("message") or ""), invalid_result
+                assert invalid_result["data_impact"] == "none", invalid_result
+                assert not committed_snapshot(), "Invalid configuration committed data"
+                code, invalid_stop, _ = http_json(
+                    base_url, "POST", f"/api/tasks/{invalid_task_id}/operations",
+                    {"kind": "stop", "parameters": {}}, idem_key="local-invalid-stop")
+                assert code == 202 and wait_op(
+                    invalid_stop["data"]["operation_id"], invalid_task_id)["state"] == "succeeded"
                 code, created, _ = http_json(base_url, "POST", "/api/tasks", task_cfg,
                                              idem_key="local-create")
                 assert code == 201, created
@@ -1308,6 +1333,11 @@ finally:
             "sigterm_clean_exit_code": 0,
             "local_launcher_default_recording_and_relocated_restart": True,
             "local_launcher_duplicate_instance_rejected": True,
+            "invalid_ros_domain": {
+                "create_status": 201,
+                "start_result": invalid_result,
+                "stop_succeeded": True,
+            },
         }
         print(f"  Installed ROS 2 -> MCAP workload, ros2 bag info & restart check PASSED: {json.dumps(result)}")
         return result
