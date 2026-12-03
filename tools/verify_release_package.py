@@ -877,7 +877,7 @@ finally:
 
         # Create multi-stream ROS 2 -> MCAP Task under frozen simplified TaskConfig.
         task_cfg = {
-            "format_version": "2.0",
+            "format_version": "1.0",
             "name": f"rel-{ROS_DISTRO}-mcap-qual",
             "segment_policy": {
                 "max_duration_ms": 2000,
