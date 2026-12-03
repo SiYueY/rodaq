@@ -104,11 +104,15 @@ if(TARGET rodaq_ros2_config)
 endif()
 
 if(TARGET rodaq_mcap_format)
+    add_executable(rodaq_check_mcap_summary ../tools/check_mcap_summary.cpp)
+    target_link_libraries(rodaq_check_mcap_summary PRIVATE rodaq_mcap_format)
+    rodaq_enable_project_warnings(rodaq_check_mcap_summary)
     add_executable(rodaq_mcap_storage_test mcap/storage_test.cpp)
     target_link_libraries(rodaq_mcap_storage_test PRIVATE rodaq_mcap_format GTest::gtest_main)
     target_compile_definitions(rodaq_mcap_storage_test PRIVATE
-        RODAQ_MCAP_PACKAGE="${PROJECT_BINARY_DIR}/plugins/storage/mcap/rodaq-plugins")
-    add_dependencies(rodaq_mcap_storage_test rodaq_mcap_storage)
+        RODAQ_MCAP_PACKAGE="${PROJECT_BINARY_DIR}/plugins/storage/mcap/rodaq-plugins"
+        RODAQ_MCAP_SUMMARY_CHECKER="$<TARGET_FILE:rodaq_check_mcap_summary>")
+    add_dependencies(rodaq_mcap_storage_test rodaq_mcap_storage rodaq_check_mcap_summary)
     rodaq_enable_project_warnings(rodaq_mcap_storage_test)
     gtest_discover_tests(rodaq_mcap_storage_test PROPERTIES TIMEOUT 30)
 endif()

@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 #include <mcap/reader.hpp>
+#include <mcap/writer.hpp>
 #include <rodaq/plugin/instance.hpp>
 #include <rodaq/plugin/library.hpp>
 #include <rodaq/plugin/manager.hpp>
@@ -16,10 +17,13 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <optional>
 #include <string>
 #include <vector>
+#include <sys/wait.h>
+#include <unistd.h>
 
 namespace {
 
@@ -119,7 +123,7 @@ TEST(McapConfig, StrictFixedProfileAcceptsDefaultsAndRejectsUnknownsAndUnsupport
     EXPECT_TRUE(format::validate_config(R"({"format_version":"1.0"})").ok());
     EXPECT_TRUE(format::validate_config(R"({"format_version":"1.0","profile":"ros2",
         "ros_distro":"humble","compression":"none","chunk_mode":"none",
-        "chunk_crc":false,"message_index":false,"summary":false})")
+        "chunk_crc":false,"message_index":false,"summary":true})")
                     .ok());
     const auto generic_cfg =
         format::parse_config(R"({"format_version":"1.0","profile":"generic"})");
@@ -133,7 +137,9 @@ TEST(McapConfig, StrictFixedProfileAcceptsDefaultsAndRejectsUnknownsAndUnsupport
           R"({"format_version":"1.0","profile":"ros2","ros_distro":"INVALID"})",
           R"({"format_version":"1.0","rosbag2_metadata":"legacy_ros_distro"})",
           R"({"format_version":"1.0","compression":"zstd"})",
-          R"({"format_version":"1.0","summary":true})",
+          R"({"format_version":"1.0","summary":false})", R"({"format_version":"1.0","summary":0})",
+          R"({"format_version":"1.0","summary":"true"})",
+          R"({"format_version":"1.0","summary":null})",
           R"({"format_version":"1.0","message_index":0})",
           R"({"format_version":"1.0","chunk_crc":null})",
           R"({"format_version":"1.0","unknown":false})"}) {
@@ -194,6 +200,21 @@ TEST_F(McapStorageTest, WritesSingleFileMcapWithPerChannelSequenceAndIndependent
     // Independent libmcap reader verification.
     mcap::McapReader reader;
     ASSERT_TRUE(reader.open((root_ / "staging" / "7.mcap").string()).ok());
+    const auto summary = reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan);
+    ASSERT_TRUE(summary.ok()) << summary.message;
+    ASSERT_TRUE(reader.footer().has_value());
+    EXPECT_GT(reader.footer()->summaryStart, 0U);
+    EXPECT_GT(reader.footer()->summaryOffsetStart, reader.footer()->summaryStart);
+    ASSERT_TRUE(reader.statistics().has_value());
+    EXPECT_EQ(reader.statistics()->messageCount, 2U);
+    EXPECT_EQ(reader.statistics()->messageStartTime, 1001U);
+    EXPECT_EQ(reader.statistics()->messageEndTime, 2002U);
+    ASSERT_EQ(reader.schemas().size(), 1U);
+    ASSERT_EQ(reader.channels().size(), 1U);
+    EXPECT_EQ(reader.statistics()->channelMessageCounts.at(reader.channels().begin()->first), 2U);
+    EXPECT_EQ(
+        backend.segment_usage().value().physical_bytes, fs::file_size(root_ / "staging/7.mcap"));
+    EXPECT_EQ(sealed.value().total_physical_bytes, fs::file_size(root_ / "staging/7.mcap"));
     std::vector<mcap::Message> messages;
     for (const auto& view : reader.readMessages()) {
         EXPECT_EQ(view.channel->topic, "/same");
@@ -209,6 +230,142 @@ TEST_F(McapStorageTest, WritesSingleFileMcapWithPerChannelSequenceAndIndependent
     EXPECT_EQ(messages[1].logTime, 2002ULL);
     EXPECT_EQ(messages[1].publishTime, 1500ULL);
     EXPECT_EQ(messages[1].sequence, 2U);
+}
+
+TEST_F(McapStorageTest, ReleaseSummaryCheckerRejectsMissingSummaryAndCorruption) {
+    const auto run_checker = [&](const fs::path& path) {
+        const auto child = ::fork();
+        if (child == 0) {
+            ::execl(RODAQ_MCAP_SUMMARY_CHECKER, RODAQ_MCAP_SUMMARY_CHECKER, path.c_str(), nullptr);
+            ::_exit(127);
+        }
+        if (child < 0) {
+            return -1;
+        }
+        int status = 0;
+        if (::waitpid(child, &status, 0) != child || !WIFEXITED(status)) {
+            return -1;
+        }
+        return WEXITSTATUS(status);
+    };
+    format::StorageBackend backend;
+    prepare(backend);
+    open_segment(backend, 8);
+    auto record = make_record();
+    ASSERT_TRUE(backend.write_batch({&record, 1}, soon()).status.ok());
+    ASSERT_TRUE(backend.seal_segment(soon()).ok());
+    const auto valid = root_ / "staging/8.mcap";
+    ASSERT_EQ(run_checker(valid), 0);
+
+    const auto corrupt = root_ / "corrupt.mcap";
+    fs::copy_file(valid, corrupt);
+    std::fstream file(corrupt, std::ios::binary | std::ios::in | std::ios::out);
+    file.seekg(-12, std::ios::end);
+    char crc = 0;
+    file.get(crc);
+    file.seekp(-12, std::ios::end);
+    file.put(static_cast<char>(crc ^ 1));
+    file.close();
+    EXPECT_EQ(run_checker(corrupt), 1);
+
+    // Changing Data timestamps leaves the Summary CRC intact but invalidates its statistics.
+    const auto stale = root_ / "stale-statistics.mcap";
+    fs::copy_file(valid, stale);
+    mcap::McapReader reader;
+    ASSERT_TRUE(reader.open(valid.string()).ok());
+    mcap::RecordReader records(*reader.dataSource(), 8);
+    std::optional<std::uint64_t> message_time_offset;
+    while (auto data = records.next()) {
+        if (data->opcode == mcap::OpCode::Message) {
+            message_time_offset = records.curRecordOffset() + 9 + 2 + 4;
+            break;
+        }
+    }
+    ASSERT_TRUE(message_time_offset.has_value());
+    std::fstream modified(stale, std::ios::binary | std::ios::in | std::ios::out);
+    modified.seekg(static_cast<std::streamoff>(*message_time_offset));
+    char time_byte = 0;
+    modified.get(time_byte);
+    modified.seekp(static_cast<std::streamoff>(*message_time_offset));
+    modified.put(static_cast<char>(time_byte ^ 1));
+    modified.close();
+    EXPECT_EQ(run_checker(stale), 1);
+
+    mcap::McapWriter writer;
+    const auto missing = root_ / "missing-summary.mcap";
+    mcap::McapWriterOptions options("ros2");
+    options.noSummary = true;
+    options.noChunking = true;
+    ASSERT_TRUE(writer.open(missing.string(), options).ok());
+    writer.close();
+    EXPECT_EQ(run_checker(missing), 1);
+}
+
+TEST_F(McapStorageTest, EveryRotatedFileHasCompleteMultiChannelSummary) {
+    format::StorageBackend backend;
+    prepare(backend);
+    ASSERT_TRUE(backend.prepare_descriptor(make_descriptor(2), soon()).ok());
+    for (const auto id : {11U, 12U}) {
+        open_segment(backend, id);
+        std::array<storage::Record, 3> batch{
+            make_record(1, 1, 100U * id), make_record(2, 1, 100U * id + 1U),
+            make_record(1, 1, 100U * id + 2U)};
+        ASSERT_TRUE(backend.write_batch({batch.data(), batch.size()}, soon()).status.ok());
+        auto sealed = backend.seal_segment(soon());
+        ASSERT_TRUE(sealed.ok());
+        mcap::McapReader reader;
+        ASSERT_TRUE(
+            reader.open((root_ / "staging" / (std::to_string(id) + ".mcap")).string()).ok());
+        const auto summary = reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan);
+        ASSERT_TRUE(summary.ok()) << summary.message;
+        ASSERT_TRUE(reader.statistics().has_value());
+        EXPECT_EQ(reader.schemas().size(), 1U);
+        EXPECT_EQ(reader.channels().size(), 2U);
+        EXPECT_EQ(reader.statistics()->messageCount, 3U);
+        EXPECT_EQ(reader.statistics()->messageStartTime, 100U * id);
+        EXPECT_EQ(reader.statistics()->messageEndTime, 100U * id + 2U);
+        std::uint64_t total = 0;
+        for (const auto& count : reader.statistics()->channelMessageCounts) {
+            EXPECT_TRUE(count.second == 1U || count.second == 2U);
+            total += count.second;
+        }
+        EXPECT_EQ(total, 3U);
+    }
+}
+
+TEST_F(McapStorageTest, SummaryWriteErrorsNeverReturnASealedFile) {
+    for (const bool short_write : {false, true}) {
+        bool sealing = false;
+        bool injected = false;
+        std::uint64_t seal_prefix_bytes = 0;
+        format::StorageBackend backend([&](int fd, const void* bytes, std::size_t size) -> ssize_t {
+            // Let the 13-byte DataEnd record succeed; fail inside the Summary itself.
+            const bool in_summary = sealing && seal_prefix_bytes >= 13;
+            if (sealing) {
+                seal_prefix_bytes += size;
+            }
+            if (in_summary) {
+                injected = true;
+                if (short_write) {
+                    return ::write(fd, bytes, size - 1);
+                }
+                errno = EIO;
+                return -1;
+            }
+            return ::write(fd, bytes, size);
+        });
+        prepare(backend);
+        open_segment(backend, short_write ? 22U : 21U);
+        auto record = make_record();
+        ASSERT_TRUE(backend.write_batch({&record, 1}, soon()).status.ok());
+        sealing = true;
+        auto sealed = backend.seal_segment(soon());
+        EXPECT_EQ(
+            sealed.status().code(), short_write ? StatusCode::DataLoss : StatusCode::Unavailable);
+        EXPECT_TRUE(injected);
+        EXPECT_FALSE(backend.seal_segment(soon()).ok());
+        EXPECT_TRUE(backend.quiesce(soon()).ok());
+    }
 }
 
 TEST_F(McapStorageTest, PhysicalLimitAppliesBeforeHeaderBatchAndSealWrites) {
@@ -229,6 +386,7 @@ TEST_F(McapStorageTest, PhysicalLimitAppliesBeforeHeaderBatchAndSealWrites) {
     for (const auto limit :
          {1ULL, static_cast<unsigned long long>(header_bytes),
           static_cast<unsigned long long>(pre_seal_bytes),
+          static_cast<unsigned long long>(pre_seal_bytes + 13),
           static_cast<unsigned long long>(final_bytes)}) {
         format::StorageBackend backend;
         ASSERT_TRUE(backend.configure(R"({"format_version":"1.0"})").ok());
@@ -253,7 +411,7 @@ TEST_F(McapStorageTest, PhysicalLimitAppliesBeforeHeaderBatchAndSealWrites) {
             } else {
                 ASSERT_TRUE(written.status.ok());
                 const auto result = backend.seal_segment(soon());
-                if (limit == pre_seal_bytes) {
+                if (limit == pre_seal_bytes || limit == pre_seal_bytes + 13) {
                     EXPECT_EQ(result.status().code(), StatusCode::ResourceExhausted);
                 } else {
                     ASSERT_TRUE(result.ok());

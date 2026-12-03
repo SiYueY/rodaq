@@ -261,7 +261,12 @@ Result<void> StorageBackend::open_segment(
         mcap::McapWriterOptions options{header_profile};
         options.library = kLibrary;
         options.noChunking = true;
-        options.noSummary = true;
+        options.noSummary = false;
+        options.noRepeatedSchemas = false;
+        options.noRepeatedChannels = false;
+        options.noStatistics = false;
+        options.noSummaryOffsets = false;
+        options.noSummaryCRC = false;
         options.noMessageIndex = true;
         options.noChunkCRC = true;
         options.compression = mcap::Compression::None;

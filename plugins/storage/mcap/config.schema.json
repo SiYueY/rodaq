@@ -12,7 +12,7 @@
     "chunk_mode": {"const": "none", "default": "none"},
     "chunk_crc": {"const": false, "default": false},
     "message_index": {"const": false, "default": false},
-    "summary": {"const": false, "default": false}
+    "summary": {"const": true, "default": true}
   },
   "allOf": [
     {

@@ -104,6 +104,20 @@ def extract_release(tarball: Path, destination: Path) -> None:
             raise RuntimeError(f"Release file hash mismatch: {rel}")
 
 
+def build_mcap_summary_checker(directory: Path) -> Path:
+    """Build an independent upstream reader; never load product DSOs to validate their output."""
+    checker = directory / "check-mcap-summary"
+    run_checked([
+        os.environ.get("CXX", "c++"), "-std=c++17", "-O2",
+        "-DMCAP_COMPRESSION_NO_LZ4", "-DMCAP_COMPRESSION_NO_ZSTD",
+        "-I", str(REPO_ROOT / "third_party/mcap-cpp/cpp/mcap/include"),
+        str(REPO_ROOT / "tools/check_mcap_summary.cpp"),
+        str(REPO_ROOT / "plugins/storage/mcap/mcap_impl.cpp"),
+        "-o", str(checker),
+    ])
+    return checker
+
+
 def pick_free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
@@ -734,6 +748,8 @@ def run_installed_ros2_mcap_workload_and_restart_check(tarball: Path) -> dict:
         assert release["ros_distro"] == ROS_DISTRO and release["architecture"] == ARCH
         validate_elf_architecture(prefix / "bin/rodaq", ARCH, os.environ.copy())
         plugins = prefix / "lib/rodaq/plugins"
+        summary_checker = build_mcap_summary_checker(tmp)
+        summary_checks = []
 
         state_dir = tmp / "state"
         vol_dir = tmp / "volume"
@@ -917,7 +933,7 @@ finally:
                             "chunk_mode": "none",
                             "chunk_crc": False,
                             "message_index": False,
-                            "summary": False,
+                            "summary": True,
                         },
                     },
                     "streams": [
@@ -1053,6 +1069,7 @@ finally:
         # Independent ROS 2 `ros2 bag info` verification on downloaded single-file MCAP.
         dl_mcap = tmp / "downloaded_rel.mcap"
         dl_mcap.write_bytes(full_bytes)
+        summary_checks.append(json.loads(run_checked([str(summary_checker), str(dl_mcap)])))
         bag_info = run_checked(
             ["bash", "-lc", f'source /opt/ros/{ROS_DISTRO}/setup.bash && ros2 bag info -s mcap "{dl_mcap}"']
         )
@@ -1076,12 +1093,16 @@ finally:
                         headers={"RoDAQ-API-Version": "3.0"})
                     digest = hashlib.sha256()
                     size = 0
-                    with urllib.request.urlopen(req, timeout=15) as response:
+                    candidate = tmp / "summary-candidate.mcap"
+                    with urllib.request.urlopen(req, timeout=15) as response, candidate.open("wb") as copy:
                         assert response.status == 200
                         for chunk in iter(lambda: response.read(65536), b""):
                             size += len(chunk)
                             digest.update(chunk)
+                            copy.write(chunk)
                     assert size == int(file["size"])
+                    if file["display_name"].endswith(".mcap"):
+                        summary_checks.append(json.loads(run_checked([str(summary_checker), str(candidate)])))
                     files[file["file_id"]] = {"size": size, "sha256": digest.hexdigest()}
                 assert files and data_id not in snapshot
                 snapshot[data_id] = files
@@ -1258,6 +1279,27 @@ finally:
                     {"kind": "stop", "parameters": {}}, idem_key="local-invalid-stop")
                 assert code == 202 and wait_op(
                     invalid_stop["data"]["operation_id"], invalid_task_id)["state"] == "succeeded"
+                invalid_summary_config = json.loads(json.dumps(task_cfg))
+                invalid_summary_config["name"] = "rel-invalid-mcap-summary"
+                invalid_summary_config["pipelines"][0]["storage"]["config"]["summary"] = False
+                code, summary_created, _ = http_json(
+                    base_url, "POST", "/api/tasks", invalid_summary_config, idem_key="summary-create")
+                assert code == 201, summary_created
+                summary_task_id = summary_created["data"]["task_id"]
+                code, summary_start, _ = http_json(
+                    base_url, "POST", f"/api/tasks/{summary_task_id}/operations",
+                    {"kind": "start", "parameters": {}}, idem_key="summary-start")
+                assert code == 202, summary_start
+                invalid_summary_result = wait_op(summary_start["data"]["operation_id"], summary_task_id)
+                assert invalid_summary_result["state"] == "failed", invalid_summary_result
+                assert "summary" in (invalid_summary_result.get("message") or "").lower(), invalid_summary_result
+                assert invalid_summary_result["data_impact"] == "none", invalid_summary_result
+                assert not committed_snapshot(), "Invalid Summary configuration committed data"
+                code, summary_stop, _ = http_json(
+                    base_url, "POST", f"/api/tasks/{summary_task_id}/operations",
+                    {"kind": "stop", "parameters": {}}, idem_key="summary-stop")
+                assert code == 202 and wait_op(
+                    summary_stop["data"]["operation_id"], summary_task_id)["state"] == "succeeded"
                 code, created, _ = http_json(base_url, "POST", "/api/tasks", task_cfg,
                                              idem_key="local-create")
                 assert code == 201, created
@@ -1310,6 +1352,8 @@ finally:
             "mcap_download_bytes": len(full_bytes),
             "range_206_verified": True,
             "ros2_bag_info_verified": True,
+            "strict_mcap_summary_checks": summary_checks,
+            "invalid_mcap_summary_operation": invalid_summary_result,
             "sigkill_restart_ready_ms": restart_ready_ms,
             "sigkill_restart_task_stopped": True,
             "rolling_retention": rolling_result,

@@ -189,7 +189,7 @@ export default {
     storagePluginId: 'Storage Plugin ID', storageVersion: 'Storage Exact Version',
     mcapBaseline: 'Qualified Single-File MCAP Baseline (format_version 1.0)', mcapProfile: 'MCAP Profile',
     optionalRosDistro: 'Optional ROS Distro (ros2 profile only)', rosDistroPlaceholder: 'auto from descriptor (or e.g. humble)',
-    mcapSummary: 'single-file .mcap · compression=none · chunk_mode=none · chunk_crc=false · summary=false',
+    mcapSummary: 'single-file .mcap · compression=none · chunk_mode=none · chunk_crc=false · summary=true',
     storageRaw: 'Storage Private Config (Raw JSON)', streamsCount: 'Streams ({count})', addStream: 'Add Stream',
     streamKeyLocked: 'Stream Key (locked ID {id})', streamKeyNew: 'Stream Key (new)',
     displayName: 'Display Name', readinessPolicy: 'Readiness Policy', replaceStream: 'Replace Stream',
@@ -201,6 +201,7 @@ export default {
     acquisitionConfigObject: 'Acquisition config must be a JSON object', storageConfigObject: 'Storage config must be a JSON object', invalidJson: 'Invalid JSON',
   },
   validation: {
+    mcapSummary: 'MCAP Summary must be enabled',
     ros2Threads: 'Executor threads must be an integer from 1 to 8.',
     ros2PollInterval: 'Polling duration requires a canonical positive decimal string in ns/us/ms/s, at most 60 seconds.',
     ros2Depth: 'QoS depth requires a canonical decimal string from 1 to 1000000.',

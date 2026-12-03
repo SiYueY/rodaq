@@ -77,6 +77,7 @@ describe('Task Editor supported-plugin table & simplified Portable TaskConfig (W
     const mcapDefault = buildQualifiedMcapConfig();
     expect(mcapDefault.format_version).toBe('1.0');
     expect(mcapDefault.profile).toBe('ros2');
+    expect(mcapDefault.summary).toBe(true);
     expect('rosbag2_metadata' in mcapDefault).toBe(false);
     expect('ros_distro' in mcapDefault).toBe(false);
 
@@ -88,6 +89,17 @@ describe('Task Editor supported-plugin table & simplified Portable TaskConfig (W
     expect(mcapDistro.ros_distro).toBe('humble');
 
     expect(buildDefaultRos2Config(['cam']).format_version).toBe('2.0');
+  });
+
+  it('requires Summary for official MCAP 1.0 without rewriting submitted private values', () => {
+    const draft = createDefaultTaskDraft(SAMPLE_CAPS);
+    for (const value of [false, 0, 'true', null]) {
+      draft.pipelines[0].storage.config.summary = value;
+      expect(validateTaskDraft(draft, SAMPLE_CAPS).some(x => x.path.endsWith('/storage/config/summary'))).toBe(true);
+      expect(JSON.parse(serializePortableConfig(draft)).pipelines[0].storage.config.summary).toEqual(value);
+    }
+    delete draft.pipelines[0].storage.config.summary;
+    expect(validateTaskDraft(draft, SAMPLE_CAPS).some(x => x.path.endsWith('/storage/config/summary'))).toBe(false);
   });
 
   it('does not invent Backend IDs or third-party private fields', () => {

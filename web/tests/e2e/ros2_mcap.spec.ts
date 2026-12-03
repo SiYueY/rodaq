@@ -319,6 +319,12 @@ test('Installed rodaq + share/rodaq/web + ROS 2 Humble -> single-file MCAP real 
   const mcapMagic = Buffer.from([0x89, 0x4d, 0x43, 0x41, 0x50, 0x30, 0x0d, 0x0a]);
   expect(bytes.subarray(0, 8).equals(mcapMagic)).toBe(true);
   expect(bytes.subarray(bytes.length - 8).equals(mcapMagic)).toBe(true);
+  const footerStart = bytes.length - 37;
+  const summaryStart = bytes.readBigUInt64LE(footerStart + 9);
+  const summaryOffsetStart = bytes.readBigUInt64LE(footerStart + 17);
+  expect(summaryStart).toBeGreaterThan(0n);
+  expect(summaryOffsetStart).toBeGreaterThan(summaryStart);
+  expect(summaryOffsetStart).toBeLessThan(BigInt(footerStart));
   expect(bytes.includes(Buffer.from('/rodaq_web_e2e_chatter'))).toBe(true);
   expect(bytes.includes(Buffer.from('rodaq-e2e-msg-'))).toBe(true);
 

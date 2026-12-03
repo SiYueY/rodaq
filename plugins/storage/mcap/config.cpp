@@ -56,7 +56,12 @@ Result<McapConfig> parse_config(std::string_view input) {
                 valid = value.is_string() && value.get_ref<const std::string&>() == field.second;
             }
         }
-        if (key == "chunk_crc" || key == "message_index" || key == "summary") {
+        if (key == "summary") {
+            if (!value.is_boolean() || !value.get<bool>()) {
+                return Status(StatusCode::InvalidArgument, "MCAP summary must be true");
+            }
+            valid = true;
+        } else if (key == "chunk_crc" || key == "message_index") {
             valid = value.is_boolean() && !value.get<bool>();
         } else if (key == "profile") {
             if (value.is_string()) {

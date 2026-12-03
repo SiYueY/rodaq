@@ -173,7 +173,7 @@ export default {
     storagePluginId: 'Storage Plugin ID', storageVersion: 'Storage 精确版本',
     mcapBaseline: '合格的单文件 MCAP 基线（format_version 1.0）', mcapProfile: 'MCAP Profile',
     optionalRosDistro: '可选 ROS Distro（仅 ros2 profile）', rosDistroPlaceholder: '从 Descriptor 自动获取（或例如 humble）',
-    mcapSummary: '单文件 .mcap · compression=none · chunk_mode=none · chunk_crc=false · summary=false',
+    mcapSummary: '单文件 .mcap · compression=none · chunk_mode=none · chunk_crc=false · summary=true',
     storageRaw: 'Storage 私有配置（Raw JSON）', streamsCount: 'Streams（{count}）', addStream: '添加 Stream',
     streamKeyLocked: 'Stream Key（锁定 ID {id}）', streamKeyNew: 'Stream Key（新增）', displayName: '显示名称',
     readinessPolicy: 'Ready 策略', replaceStream: '替换 Stream', removeStream: '删除', addPipeline: '添加 Pipeline',
@@ -184,6 +184,7 @@ export default {
     acquisitionConfigObject: 'Acquisition 配置必须是 JSON 对象', storageConfigObject: 'Storage 配置必须是 JSON 对象', invalidJson: '无效 JSON',
   },
   validation: {
+    mcapSummary: 'MCAP Summary 必须启用',
     ros2Threads: 'Executor 线程数必须是 1 至 8 的整数。',
     ros2PollInterval: '轮询时长须使用规范的正十进制字符串和 ns/us/ms/s 单位，最大 60 秒。',
     ros2Depth: 'QoS depth 须使用 1 至 1000000 的规范十进制字符串。',

@@ -45,7 +45,7 @@ export function buildQualifiedMcapConfig(
     chunk_mode: 'none',
     chunk_crc: false,
     message_index: false,
-    summary: false,
+    summary: true,
   };
   if (profile === 'ros2' && rosDistro && rosDistro.trim().length > 0) {
     cfg.ros_distro = rosDistro.trim();
@@ -255,6 +255,9 @@ export function validateTaskDraft(
     }
     if (isOfficialMcapEditorSupported(p.storage.plugin_id, p.storage.plugin_version, p.storage.config)) {
       const mcapCfg = p.storage.config;
+      if (mcapCfg.summary !== undefined && mcapCfg.summary !== true) {
+        issues.push({ path: `${base}/storage/config/summary`, messageKey: 'validation.mcapSummary' });
+      }
       const profile = mcapCfg.profile ?? 'ros2';
       if (profile !== 'ros2' && profile !== 'generic') {
         issues.push({
