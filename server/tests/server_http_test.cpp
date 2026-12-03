@@ -243,7 +243,7 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
         std::ofstream(root / "web/index.html") << "<!doctype html><html><body>RoDAQ</body></html>";
         std::ofstream(root / "web/assets/app.hash123.js") << "export const ok = true;";
         std::ofstream(root / "web/web_manifest.json")
-            << R"({"web_build_id":"test-1","api_major":2,"api_minor_min":0})";
+            << R"({"web_build_id":"test-1","api_major":3,"api_minor_min":0})";
     }
 
     // 1. Open real DaqRuntime synchronously BEFORE ServerApp starts Ready.
@@ -330,7 +330,7 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
         }
     } shutdown_guard{&server, runtime.value().get(), false};
 
-    const std::vector<std::pair<std::string, std::string>> hdrs = {{"RoDAQ-API-Version", "2.0"}};
+    const std::vector<std::pair<std::string, std::string>> hdrs = {{"RoDAQ-API-Version", "3.0"}};
 
     // 2. Host, Origin, API version, and direct local access.
     EXPECT_EQ(
@@ -340,14 +340,16 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
     EXPECT_EQ(send_http_request(port, "GET", "/api/system").status, 400);
     EXPECT_EQ(
         send_http_request(port, "GET", "/api/system", {{"RoDAQ-API-Version", "1.0"}}).status, 400);
+    EXPECT_EQ(
+        send_http_request(port, "GET", "/api/system", {{"RoDAQ-API-Version", "2.0"}}).status, 400);
     const auto no_auth =
-        send_http_request(port, "GET", "/api/system", {{"RoDAQ-API-Version", "2.0"}});
+        send_http_request(port, "GET", "/api/system", {{"RoDAQ-API-Version", "3.0"}});
     EXPECT_EQ(no_auth.status, 200);
     EXPECT_TRUE(nlohmann::json::parse(no_auth.body).contains("data"));
     EXPECT_EQ(
         send_http_request(
             port, "GET", "/api/system",
-            {{"RoDAQ-API-Version", "2.0"}, {"Origin", "http://evil.example"}})
+            {{"RoDAQ-API-Version", "3.0"}, {"Origin", "http://evil.example"}})
             .status,
         403);
 
@@ -364,7 +366,7 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
     // 3. System & Capabilities snapshots (no recovery, no idempotency_retention, numeric counts).
     const auto sys_resp = send_http_request(port, "GET", "/api/system", hdrs);
     ASSERT_EQ(sys_resp.status, 200);
-    EXPECT_EQ(sys_resp.header("rodaq-api-version"), "2.0");
+    EXPECT_EQ(sys_resp.header("rodaq-api-version"), "3.0");
     EXPECT_FALSE(sys_resp.header("rodaq-request-id").empty());
     EXPECT_TRUE(sys_resp.header("access-control-allow-origin").empty());
     const auto sys_data = nlohmann::json::parse(sys_resp.body)["data"];
@@ -534,7 +536,7 @@ TEST(ServerHttpIntegrationTest, FullLifecycleSecurityDownloadRangeAndStaticSpa) 
         ASSERT_EQ(::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
         const std::string raw_req = "GET " + download_url +
                                     " HTTP/1.1\r\nHost: 127.0.0.1:" + std::to_string(port) +
-                                    "\r\nRoDAQ-API-Version: 2.0\r\nConnection: close\r\n\r\n";
+                                    "\r\nRoDAQ-API-Version: 3.0\r\nConnection: close\r\n\r\n";
         (void)::send(fd, raw_req.data(), raw_req.size(), 0);
         char tiny[32];
         (void)::recv(fd, tiny, sizeof(tiny), 0);
@@ -610,7 +612,7 @@ TEST(
     {
         std::ofstream(root / "web/index.html") << "<!doctype html><html><body>RoDAQ</body></html>";
         std::ofstream(root / "web/web_manifest.json")
-            << R"({"web_build_id":"daemon-1","api_major":2,"api_minor_min":0})";
+            << R"({"web_build_id":"daemon-1","api_major":3,"api_minor_min":0})";
     }
 
     const std::uint16_t port = pick_free_loopback_port();
@@ -655,7 +657,7 @@ TEST(
                   "qualified"}}}}}}}.dump(2);
     };
 
-    const std::vector<std::pair<std::string, std::string>> hdrs = {{"RoDAQ-API-Version", "2.0"}};
+    const std::vector<std::pair<std::string, std::string>> hdrs = {{"RoDAQ-API-Version", "3.0"}};
 
     auto spawn_daemon = [&]() -> pid_t {
         const pid_t pid = ::fork();

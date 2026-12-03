@@ -2,7 +2,9 @@
 #include <rodaq/task/config.hpp>
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
 #include <filesystem>
@@ -174,6 +176,148 @@ TEST_F(ResetRetireTest, RejectsReservationThatCannotCoverBackendAndManifest) {
         profile.max_segment_physical_bytes + profile.max_manifest_bytes - 1;
     auto opened = rodaq::DaqRuntime::open(std::move(opts));
     EXPECT_EQ(opened.status().code(), StatusCode::InvalidArgument);
+}
+
+TEST_F(ResetRetireTest, RollingTimelineSurvivesStopStartAndDaemonRestart) {
+    auto opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Initialize));
+    ASSERT_TRUE(opened.ok()) << opened.status().message();
+    runtime_ = std::move(opened.value());
+    auto config = make_task_config();
+    config.segment_policy.max_duration = 20ms;
+    config.retention_policy.mode = rodaq::RetentionMode::Rolling;
+    config.retention_policy.max_duration = 80ms;
+    auto created = runtime_->tasks().create_task(config, {"timeline-create"});
+    ASSERT_TRUE(created.ok());
+    const auto task = created.value();
+    std::uint64_t previous_end = 0;
+    for (unsigned epoch = 0; epoch < 3; ++epoch) {
+        if (epoch == 2) {
+            ASSERT_TRUE(runtime_->shutdown(std::chrono::steady_clock::now() + 5s).ok());
+            runtime_.reset();
+            auto restarted = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Existing));
+            ASSERT_TRUE(restarted.ok()) << restarted.status().message();
+            runtime_ = std::move(restarted.value());
+        }
+        const auto before = runtime_->data().query_data({}).value().items;
+        const auto key = std::to_string(epoch);
+        const auto generation = runtime_->tasks().get_task(task).value().control_generation;
+        auto start = runtime_->tasks().start(task, {"timeline-start-" + key}, {true, generation});
+        ASSERT_TRUE(start.ok());
+        ASSERT_EQ(wait_operation(task, start.value()), OperationState::Succeeded);
+        const auto until = std::chrono::steady_clock::now() + (epoch == 0 ? 240ms : 60ms);
+        while (std::chrono::steady_clock::now() < until) {
+            ASSERT_TRUE(runtime_->observe().ok());
+            std::this_thread::sleep_for(5ms);
+        }
+        auto stop = runtime_->tasks().stop(
+            task, {"timeline-stop-" + key},
+            {true, runtime_->tasks().get_task(task).value().control_generation});
+        ASSERT_TRUE(stop.ok());
+        ASSERT_EQ(wait_operation(task, stop.value()), OperationState::Succeeded);
+        ASSERT_TRUE(runtime_->observe().ok());
+        const auto after = runtime_->data().query_data({}).value().items;
+        unsigned new_data = 0;
+        for (const auto& item : after) {
+            const auto old = std::find_if(before.begin(), before.end(), [&](const auto& prior) {
+                return prior.data_id == item.data_id;
+            });
+            if (old == before.end()) {
+                ++new_data;
+                EXPECT_GE(item.recording_range.begin_ns, previous_end);
+            }
+        }
+        ASSERT_GT(new_data, 0u) << "Retention deleted the newly committed recording epoch";
+        for (const auto& item : after) {
+            previous_end = std::max(previous_end, item.recording_range.end_ns);
+        }
+    }
+}
+
+TEST_F(ResetRetireTest, PipelinesShareTimelineAndPauseDoesNotAccumulateRecordingTime) {
+    auto opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Initialize));
+    ASSERT_TRUE(opened.ok());
+    runtime_ = std::move(opened.value());
+    auto config = make_task_config();
+    config.pipelines.push_back(config.pipelines.front());
+    auto created = runtime_->tasks().create_task(config, {"shared-create"});
+    ASSERT_TRUE(created.ok());
+    const auto task = created.value();
+    const auto control = [&](bool resume) {
+        const auto gen = runtime_->tasks().get_task(task).value().control_generation;
+        return resume ? runtime_->tasks().resume(task, {"shared-resume"}, {true, gen})
+                      : runtime_->tasks().start(task, {"shared-start"}, {true, gen});
+    };
+    const auto receive = [&] {
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            (void)runtime_->observe();
+            const auto rt = runtime_->tasks().get_runtime_snapshot(task);
+            if (rt.ok() && rt.value().pipelines.size() == 2 &&
+                std::all_of(
+                    rt.value().pipelines.begin(), rt.value().pipelines.end(),
+                    [](const auto& p) { return p.facts && p.facts->accepted_records >= 20; })) {
+                return true;
+            }
+            std::this_thread::sleep_for(5ms);
+        }
+        return false;
+    };
+    auto started = control(false);
+    ASSERT_TRUE(started.ok());
+    ASSERT_EQ(wait_operation(task, started.value()), OperationState::Succeeded);
+    ASSERT_TRUE(receive());
+    auto paused = runtime_->tasks().pause(
+        task, {"shared-pause"},
+        {true, runtime_->tasks().get_task(task).value().control_generation});
+    ASSERT_TRUE(paused.ok());
+    ASSERT_EQ(wait_operation(task, paused.value()), OperationState::Succeeded);
+    const auto before = runtime_->data().query_data({}).value().items;
+    ASSERT_EQ(before.size(), 2u);
+    std::uint64_t old_end = 0;
+    std::uint64_t old_receive = 0;
+    const auto manifest = [&](rodaq::DataId id) {
+        std::ifstream input(
+            root_ / "volume/.rodaq/data" / std::to_string(id.value) / "manifest.json");
+        return nlohmann::json::parse(input);
+    };
+    for (const auto& item : before) {
+        old_end = std::max(old_end, item.recording_range.end_ns);
+        const std::uint64_t last_receive =
+            std::stoull(manifest(item.data_id)["last_receive_monotonic"].get<std::string>());
+        old_receive = std::max(old_receive, last_receive);
+    }
+    std::this_thread::sleep_for(250ms);
+    started = control(true);
+    ASSERT_TRUE(started.ok());
+    ASSERT_EQ(wait_operation(task, started.value()), OperationState::Succeeded);
+    ASSERT_TRUE(receive());
+    auto stopped = runtime_->tasks().stop(
+        task, {"shared-stop"}, {true, runtime_->tasks().get_task(task).value().control_generation});
+    ASSERT_TRUE(stopped.ok());
+    ASSERT_EQ(wait_operation(task, stopped.value()), OperationState::Succeeded);
+    std::optional<std::uint64_t> origin;
+    unsigned new_data = 0;
+    const auto after = runtime_->data().query_data({}).value().items;
+    for (const auto& item : after) {
+        if (std::any_of(before.begin(), before.end(), [&](const auto& prior) {
+                return prior.data_id == item.data_id;
+            })) {
+            continue;
+        }
+        ++new_data;
+        const std::uint64_t received =
+            std::stoull(manifest(item.data_id)["first_receive_monotonic"].get<std::string>());
+        const auto actual_origin = received - item.recording_range.begin_ns;
+        if (origin) {
+            EXPECT_EQ(actual_origin, *origin);
+        }
+        origin = actual_origin;
+        EXPECT_GE(item.recording_range.begin_ns, old_end);
+        const auto excluded = static_cast<std::int64_t>(received - old_receive) -
+                              static_cast<std::int64_t>(item.recording_range.begin_ns - old_end);
+        EXPECT_GE(excluded, 200000000);
+    }
+    EXPECT_EQ(new_data, 2u);
 }
 
 TEST_F(ResetRetireTest, ResetDeletesDataRetireFreesTaskSlotAndRestartRebuildsCatalog) {

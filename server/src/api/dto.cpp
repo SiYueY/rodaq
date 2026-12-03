@@ -13,6 +13,19 @@ double safe_rate(std::optional<double> rate) noexcept {
     return *rate;
 }
 
+nlohmann::json observed_rate(std::optional<double> rate) {
+    return rate && std::isfinite(*rate) && *rate >= 0.0 ? nlohmann::json(*rate)
+                                                        : nlohmann::json(nullptr);
+}
+
+nlohmann::json observed_count(bool observed, std::uint64_t count) {
+    return observed ? nlohmann::json(count) : nlohmann::json(nullptr);
+}
+
+nlohmann::json progress_time(const std::optional<WallTime>& time) {
+    return time ? nlohmann::json(format_rfc3339_utc(*time)) : nlohmann::json(nullptr);
+}
+
 std::int64_t to_non_negative_ms(std::chrono::nanoseconds d) noexcept {
     if (d <= std::chrono::nanoseconds::zero()) {
         return 0;
@@ -161,6 +174,11 @@ nlohmann::json serialize_system(
         {"backlog",
          {{"commit_items", snapshot.backlog.commit_items},
           {"commit_bytes", snapshot.backlog.commit_bytes},
+          {"pending_deletes", snapshot.backlog.pending_deletes},
+          {"pending_delete_bytes", snapshot.backlog.pending_delete_bytes},
+          {"delete_failure", snapshot.backlog.delete_failure == StatusCode::Ok
+                                 ? nlohmann::json(nullptr)
+                                 : nlohmann::json{{"code", map_core_status(Status(snapshot.backlog.delete_failure, {}), FailureDomain::Volume).code}, {"message", "Data deletion pending retry"}}},
           {"active_downloads", active_downloads}}},
         {"captured_at", format_rfc3339_utc(snapshot.captured_at)},
         {"snapshot_sequence", std::to_string(snapshot.snapshot_sequence)},
@@ -276,7 +294,7 @@ nlohmann::json serialize_task_page(const TaskPage& page) {
              {"current_operation_id", std::move(cur_op)},
              {"data_impact", to_wire_string(item.data_impact)},
              {"runtime_summary",
-              {{"accepted_records_per_second", safe_rate(item.accepted_records_per_second)},
+              {{"accepted_records_per_second", observed_rate(item.accepted_records_per_second)},
                {"commit_lag_ms", std::move(commit_lag_ms)},
                {"receiving_streams", item.receiving_streams},
                {"total_streams", item.total_streams}}},
@@ -341,13 +359,19 @@ nlohmann::json serialize_task_runtime(const TaskRuntimeSnapshot& runtime) {
         std::uint64_t total_received_bytes = 0;
         double total_rec_rate = 0.0;
         double total_byte_rate = 0.0;
+        bool rates_observed = !pipe.streams.empty();
+        bool counters_observed = !pipe.streams.empty();
         std::uint64_t total_rejected = 0;
 
         nlohmann::json streams = nlohmann::json::array();
         for (const auto& s : pipe.streams) {
             nlohmann::json reject_reasons = nlohmann::json::array();
             std::uint64_t stream_rejected = 0;
+            counters_observed = counters_observed && s.facts.has_value();
             if (s.facts) {
+                rates_observed = rates_observed &&
+                                 s.facts->received_records_per_second.has_value() &&
+                                 s.facts->received_logical_bytes_per_second.has_value();
                 total_received_records += s.facts->received_records;
                 total_received_bytes += s.facts->received_logical_bytes;
                 total_rec_rate += safe_rate(s.facts->received_records_per_second);
@@ -358,6 +382,8 @@ nlohmann::json serialize_task_runtime(const TaskRuntimeSnapshot& runtime) {
                         {{"reason", to_wire_string(r.reason)}, {"records", r.records}});
                 }
                 total_rejected += stream_rejected;
+            } else {
+                rates_observed = false;
             }
             nlohmann::json name_val =
                 s.name.empty() ? nlohmann::json(nullptr) : nlohmann::json(s.name);
@@ -375,16 +401,20 @@ nlohmann::json serialize_task_runtime(const TaskRuntimeSnapshot& runtime) {
                  {"last_receive_at", std::move(last_recv)},
                  {"window_ms", window_ms},
                  {"received",
-                  {{"records", s.facts ? s.facts->received_records : 0u},
-                   {"logical_bytes", s.facts ? s.facts->received_logical_bytes : 0u},
+                  {{"records",
+                    observed_count(s.facts.has_value(), s.facts ? s.facts->received_records : 0u)},
+                   {"logical_bytes",
+                    observed_count(
+                        s.facts.has_value(), s.facts ? s.facts->received_logical_bytes : 0u)},
                    {"records_per_second",
-                    safe_rate(s.facts ? s.facts->received_records_per_second : std::nullopt)},
+                    observed_rate(s.facts ? s.facts->received_records_per_second : std::nullopt)},
                    {"logical_bytes_per_second",
-                    safe_rate(
+                    observed_rate(
                         s.facts ? s.facts->received_logical_bytes_per_second : std::nullopt)}}},
                  {"admission",
-                  {{"accepted_records", s.facts ? s.facts->accepted_records : 0u},
-                   {"rejected_records", stream_rejected},
+                  {{"accepted_records",
+                    observed_count(s.facts.has_value(), s.facts ? s.facts->accepted_records : 0u)},
+                   {"rejected_records", observed_count(s.facts.has_value(), stream_rejected)},
                    {"reject_reasons", std::move(reject_reasons)}}},
                  {"captured_at", captured_str},
                  {"freshness", freshness_json}});
@@ -405,34 +435,59 @@ nlohmann::json serialize_task_runtime(const TaskRuntimeSnapshot& runtime) {
              {"condition", pipeline_condition_wire(pipe)},
              {"gate_state", (pipe.facts && pipe.facts->admission_open) ? "open" : "closed"},
              {"received",
-              {{"records", total_received_records},
-               {"logical_bytes", total_received_bytes},
-               {"records_per_second", total_rec_rate},
-               {"logical_bytes_per_second", total_byte_rate}}},
+              {{"records", observed_count(counters_observed, total_received_records)},
+               {"logical_bytes", observed_count(counters_observed, total_received_bytes)},
+               {"records_per_second",
+                rates_observed ? nlohmann::json(total_rec_rate) : nlohmann::json(nullptr)},
+               {"logical_bytes_per_second",
+                rates_observed ? nlohmann::json(total_byte_rate) : nlohmann::json(nullptr)}}},
              {"admission",
-              {{"accepted_records", accepted},
-               {"rejected_records", total_rejected},
+              {{"accepted_records", observed_count(pipe.facts.has_value(), accepted)},
+               {"rejected_records", observed_count(counters_observed, total_rejected)},
                {"reject_reasons", nlohmann::json::array()}}},
              {"queue",
-              {{"records", queued_rec},
-               {"bytes", queued_bytes},
-               {"high_watermark_records", queued_rec},
-               {"high_watermark_bytes", queued_bytes},
-               {"oldest_age_ms", nullptr}}},
+              {{"records", observed_count(pipe.facts.has_value(), queued_rec)},
+               {"bytes", observed_count(pipe.facts.has_value(), queued_bytes)},
+               {"high_watermark_records", pipe.facts
+                                              ? nlohmann::json(pipe.facts->queue_high_water_records)
+                                              : nlohmann::json(nullptr)},
+               {"high_watermark_bytes", pipe.facts
+                                            ? nlohmann::json(pipe.facts->queue_high_water_bytes)
+                                            : nlohmann::json(nullptr)},
+               {"oldest_age_ms",
+                pipe.facts && pipe.facts->queue_oldest_age
+                    ? nlohmann::json(to_non_negative_ms(*pipe.facts->queue_oldest_age))
+                    : nlohmann::json(nullptr)}}},
              {"writer",
-              {{"logical_bytes_per_second", total_byte_rate},
-               {"pending_records", unsettled},
-               {"last_progress_at", nullptr}}},
+              {{"logical_bytes_per_second",
+                observed_rate(
+                    pipe.facts ? pipe.facts->writer_logical_bytes_per_second : std::nullopt)},
+               {"pending_records", observed_count(pipe.facts.has_value(), unsettled)},
+               {"last_progress_at",
+                progress_time(pipe.facts ? pipe.facts->writer_last_progress_at : std::nullopt)}}},
              {"storage",
-              {{"physical_bytes_per_second", 0.0},
-               {"pending_bytes", queued_bytes},
-               {"last_progress_at", nullptr}}},
+              {{"physical_bytes_per_second",
+                observed_rate(
+                    pipe.facts ? pipe.facts->storage_physical_bytes_per_second : std::nullopt)},
+               {"pending_bytes", nullptr},
+               {"last_progress_at",
+                progress_time(pipe.facts ? pipe.facts->storage_last_progress_at : std::nullopt)}}},
              {"commit",
-              {{"lag_ms", nullptr},
-               {"durable_bytes_per_second", 0.0},
-               {"pending_segments", commit_items},
-               {"last_committed_data_id", nullptr},
-               {"last_progress_at", nullptr}}},
+              {{"lag_ms", pipe.facts && pipe.facts->commit_lag
+                              ? nlohmann::json(to_non_negative_ms(*pipe.facts->commit_lag))
+                              : nlohmann::json(nullptr)},
+               {"durable_bytes_per_second",
+                observed_rate(pipe.facts ? pipe.facts->durable_bytes_per_second : std::nullopt)},
+               {"pending_segments", observed_count(pipe.facts.has_value(), commit_items)},
+               {"pending_bytes", pipe.facts && pipe.facts->pending_commit_bytes
+                                     ? nlohmann::json(*pipe.facts->pending_commit_bytes)
+                                     : nlohmann::json(nullptr)},
+               {"last_committed_data_id",
+                pipe.facts && pipe.facts->last_committed_data_id
+                    ? nlohmann::json(rodaq::to_string(*pipe.facts->last_committed_data_id))
+                    : nlohmann::json(nullptr)},
+               {"last_progress_at",
+                progress_time(pipe.facts ? pipe.facts->commit_last_progress_at : std::nullopt)}}},
              {"streams", std::move(streams)}});
     }
     return nlohmann::json{

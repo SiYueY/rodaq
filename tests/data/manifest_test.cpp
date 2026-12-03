@@ -120,7 +120,7 @@ TEST(SegmentManifest, ClosedSchemaRejectsUnknownFieldsAndUnsupportedVersions) {
     auto encoded = data::encode_manifest(make_manifest(), {});
     ASSERT_TRUE(encoded.ok());
     auto document = persistence::parse_json(encoded.value()).value();
-    ASSERT_EQ(document["format_version"], "2.0");
+    ASSERT_EQ(document["format_version"], "3.0");
     document["extra"] = nullptr;
     EXPECT_EQ(data::decode_manifest(document.dump(), {}).status().code(), StatusCode::DataLoss);
     document = persistence::parse_json(encoded.value()).value();
@@ -130,10 +130,10 @@ TEST(SegmentManifest, ClosedSchemaRejectsUnknownFieldsAndUnsupportedVersions) {
     document["descriptors"][0]["data_profile"] = 2;
     EXPECT_EQ(data::decode_manifest(document.dump(), {}).status().code(), StatusCode::Unavailable);
     document = persistence::parse_json(encoded.value()).value();
-    document["format_version"] = "3.0";
+    document["format_version"] = "2.0";
     EXPECT_EQ(data::decode_manifest(document.dump(), {}).status().code(), StatusCode::Unavailable);
     // Duplicate JSON object key must be rejected fail-closed.
-    const std::string dup_json = R"({"format_version":"2.0","format_version":"2.0"})";
+    const std::string dup_json = R"({"format_version":"3.0","format_version":"3.0"})";
     EXPECT_EQ(data::decode_manifest(dup_json, {}).status().code(), StatusCode::DataLoss);
 }
 
@@ -162,7 +162,7 @@ TEST(SegmentManifest, CaptureOwnsBorrowedTextAndComputesSchemaDigestBeforeInputB
         StatusCode::InvalidArgument);
 }
 
-TEST(SegmentManifest, DescriptorMetadataNormalizesCompactsAndRoundTripsInManifestV2) {
+TEST(SegmentManifest, DescriptorMetadataNormalizesCompactsAndRoundTripsInManifestV3) {
     const std::string schema = "uint32 value\n";
     const std::string raw_meta = R"( {
         "subscription": { "ros_distribution": "humble", "executor_threads": 2 },

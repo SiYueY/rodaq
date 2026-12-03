@@ -86,6 +86,14 @@ struct PipelineSnapshot {
     std::uint64_t successor_segment_id{0};
     std::uint64_t segment_started_monotonic{0};
     SegmentCapacitySnapshot capacity;
+    WriterProgress writer;
+    std::uint64_t committed_bytes{0};
+    bool commit_progress_observed{true};
+    std::optional<std::uint64_t> pending_commit_bytes;
+    std::optional<DataId> last_committed_data;
+    std::optional<WallTime> commit_last_progress;
+    std::optional<std::chrono::nanoseconds> commit_lag;
+    std::optional<std::chrono::nanoseconds> queue_oldest_age;
 };
 
 class PipelineController {
@@ -110,6 +118,8 @@ public:
     Result<void> acknowledge_deleted(std::uint64_t work_id, std::uint64_t segment_id);
     Result<PipelineSnapshot> snapshot() const;
     Result<CallbackFacts> callback_facts() const;
+    void begin_commit(std::uint64_t bytes);
+    void observe_committed(const DataSummary& summary);
     bool matches_configuration(std::string_view config_version) const noexcept;
 
 private:

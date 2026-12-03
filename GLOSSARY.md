@@ -24,25 +24,13 @@ RoDAQ 为一个录制任务保存的来源、录制链路和输出等参数。
 
 描述录制任务如何采集、保存和保留数据的 JSON 文件，可用于任务导入和导出。
 
-**Stream Identity State**
-
-按 Task 保存稳定 Stream 身份和 `acceptance_sequence` 持久预留上界的独立状态。它跨 Recording Instance 存续，不属于当前实例恢复事实，也不能从已提交 Segment 反推。
-
-**恢复记录（Recovery Record）**
-
-用于核对录制中断、续录资格以及未完成的产物清理的独立记录。它保存执行与清理进度，不拥有 Task 的 Run/Reset 控制意图。
-
-**诊断模式（Diagnostic Mode）**
-
-启动时无法校验本机任务配置目录或必要的恢复记录，应用仅提供本机健康查询与故障诊断的运行模式。
-
 **部署配置（Deployment Configuration）**
 
 运维为一台运行节点定义的服务接入、允许使用的资源与全局约束。RoDAQ 自有部署配置采用严格 JSON 表示。
 
 **严格 JSON（Strict JSON）**
 
-RoDAQ 自有 Deployment Configuration、Task Configuration、Stream Identity State、Task Control Record、Recovery Record 和 Segment Manifest 统一采用的边界表示。禁止注释、尾随逗号、NaN/Infinity 和重复对象键，并对输入大小与结构深度设置资源上限。不同文档仍保持独立版本、校验规则、强类型领域模型和权威职责；rosbag2 `metadata.yaml` 等第三方原生格式不属于该规则的转换范围。
+Deployment、Task metadata/config、Volume marker 和 Segment Manifest 等 RoDAQ 自有 JSON 边界采用的有界严格表示：拒绝重复键、非法 UTF-8/NUL、NaN/Infinity 以及大小、深度和节点超限。通用字段由 Core/Server 验证，插件私有字段由具体插件验证；各格式独立版本化。第三方原生格式不因此转换。
 
 **部署代次（Deployment Generation）**
 
@@ -54,7 +42,7 @@ RoDAQ 自有 Deployment Configuration、Task Configuration、Stream Identity Sta
 
 **生效录制配置（Effective Recording Configuration）**
 
-Start、Resume 或自动恢复时，由 Task 配置、Deployment Generation、`qualified_runtime_profile_id`、精确插件 identity/version/build、输出卷身份、解析后的非敏感参数、effective protocol/QoS 和 Task/Core Effective Limits 共同形成的本次录制实例运行契约，以稳定 `effective_config_id` 标识。
+本次实例解析得到的 Task 配置、Deployment Generation、Qualified Runtime Profile、精确插件身份、输出卷、协议/QoS 事实和有效资源限制。使用已有 config_version 与 Manifest/Descriptor 关联，不建立额外 effective_config_id 或持久恢复权威。
 
 **链路资源档位（Pipeline Resource Profile）**
 
@@ -70,11 +58,22 @@ Start、Resume 或自动恢复时，由 Task 配置、Deployment Generation、`q
 
 **准备屏障（Prepare Barrier）**
 
-Start 或 Resume 开放接纳前的任务级边界。各 Pipeline 在 Admission Gate 关闭时完成所有无需创建正式录制 Segment、且不依赖未来输入数据即可提前完成的配置/运行环境验证、Core resource admission、插件 create/prepare、Storage workload-envelope proof、初始 Descriptor prepare，并取得首个 `SegmentReservation`。Lazy Segment Open 仍可在第一条 Accepted Record 到达 Writer 后执行真实 I/O，因此 Barrier 不承诺 Operational I/O 永不失败。
+Start/Resume 开放接纳前，各 Pipeline 在门关闭期间完成配置与资源准入、插件 create/prepare 和本地就绪验证，并取得首个粗粒度 Segment Reservation。所有 Required Pipeline 就绪后共享 Task 时间原点；Optional 失败单独呈现。后续真实 I/O 仍可能失败。
 
 **任务重置（Task Reset）**
 
-清空同一任务的运行状态和全部录制产物、使任务回到停止态的控制操作。任务定义和身份保留。
+在 Stopped 且旧执行静止后，幂等删除该 Task 的 Data。任务定义与身份保留；只有全部物理清理及资源结算成功才清零 Task Retention Timeline。部分失败保留累计基线和未结算额度，不跨重启恢复旧 Reset 操作。
+**任务保留时间轴（Task Retention Timeline）**
+
+Task 开放接纳期间累计的单调时间，多 Pipeline 共用同一映射，重叠时段只累计一次。Pause、Stop、停机不累计；Start/Resume 延续基线。重启只从有效 final Manifest 最大范围恢复已提交基线。无法证明基线安全时拒绝自动回收。
+
+**播放锚点（Playback Anchor）**
+
+每个 Recording Instance 在 Prepare 时采样的一对 monotonic/realtime，用于之后的标准回放时间投影。壁钟跳变不改写该实例既有映射，不持久保存独立 Clock Epoch 状态。
+
+**待删除对象（Pending Deletion）**
+
+已准入删除但未完成物理清理和资源结算的对象。Catalog slot、deleting_pending 与 DataCharge 保留责任，失败按 1～60 秒封顶退避重试，并公开数量、计费字节和有界错误；不是持久 Ledger 或 Recovery Journal。
 
 ## 插件
 
@@ -112,29 +111,25 @@ Start 或 Resume 开放接纳前的任务级边界。各 Pipeline 在 Admission 
 
 来源提供的 native sequence 可被解释为顺序、重复或缺口的身份范围。只有能够把序号绑定到明确 Source、连接会话或其它记录下来的生产者域时，RoDAQ 才用它推断来源缺口；作用域不明时该值只作为诊断事实。
 
-**Stream Descriptor**
+**流描述（Stream Descriptor）**
 
-对一条数据流某一版解释语义的不可变 Canonical 描述，至少包含 `data_profile`、`channel_name`、`message_encoding`、`schema_name`、`schema_encoding`、schema bytes 以及 profile-specific typed facts。逐 Record timestamp/source/delivery facts 不属于 Descriptor capability。解释语义变化时创建新的 Descriptor。
+每条 Stream 在一个 Recording Instance 内绑定一次的不可变解释描述，包括 channel、message/schema encoding、schema bytes 与有界通用 metadata。运行中不做 Descriptor Cut；不兼容的类型/语义变化按实例失败合同处理。
 
 **记录接纳序号（Acceptance Sequence）**
 
-一条数据流在接纳提交点为已接纳记录分配的单调序号。它只在所属数据流内排序，与录制实例的 Writer 交付顺序不是同一个概念。RoDAQ 通过持久区间预留保证同一 `stream_id` 跨 Recording Instance 和守护进程重启不复用序号；允许出现未使用的 gap。
+每条 Stream 在当前 Recording Instance 内于接纳提交点分配的单调序号，用于排序和覆盖结算。跨实例由 instance_id 区分记录身份；不预留持久序号区间，也不从旧进程延续序号。
 
 **接纳提交点（Admission Commit Point）**
 
-一次记录提交从“可以被接纳前拒绝”变成“必须作为已接纳记录结算”的唯一逻辑切点。Record/byte/Payload/Queue 以及 `SegmentCapacityToken` 必须在该切点前取得；普通 Segment/Volume/Commit capacity 不能第一次在 Accepted 之后失败。
+一次提交从可以拒绝变成必须结算的唯一切点。Record/byte budget、Payload COPY、Queue slot 和 Descriptor 关联在此之前取得；容量不足须接纳前拒绝。Segment/Volume/Commit 使用粗粒度预留，不建立逐记录物理膨胀模型。
 
 **Pipeline Admission Gate**
 
 每条录制链路用于建立 Start/Open、Pause、Stop 和 failure cutoff 全链路线性化边界的轻量门。它与各 Stream 自己的 Descriptor/Sequence 同步域配合，不承担插件或 Storage 工作。
 
-**Segment Reservation**
+**分片预留（Segment Reservation）**
 
-Core 为一个可写 Segment 预留的有界 settlement capacity，至少绑定 Segment slot、Volume bytes、seal reserve、Commit backlog slot/bytes，并持有剩余 Record/input-byte/Descriptor 容量。Prepare Barrier 前取得首个 reservation；每条 Record 在 Admission Commit 前取得属于某个 reservation 的 `SegmentCapacityToken`。它是 Core 私有资源合同，不进入 Plugin ABI。
-
-**描述切换（Descriptor Cut）**
-
-同一数据流从旧 Stream Descriptor 切换到新 Descriptor 的唯一运行期边界。切换前已接纳的旧描述记录继续结算，切换后新的提交只能使用新描述。
+Core 为一个 Segment 预留的物理字节、Segment slot 与 Commit slot/bytes 等粗粒度额度。实际物理用量由 Writer lane 更新；封口后转为 DataCharge，物理删除并结算后才释放。它不进入 Plugin ABI。
 
 **原始载荷（Raw Payload）**
 
@@ -142,7 +137,7 @@ Core 为一个可写 Segment 预留的有界 settlement capacity，至少绑定 
 
 **载荷持有方式（Payload Holding Mode）**
 
-RoDAQ 在记录接纳后保持载荷有效的所有权方式，包括复制持有、所有权转移和共享持有。任何方式都必须满足 exactly-once 释放、静止证明和物理资源计费。
+Plugin 在 callback 中借用其原始序列化字节；Core 在 Accepted 前完成有界 COPY 并拥有后续 Payload 生命周期。插件可在 callback 返回后复用自身输入。结算和释放遵循 exactly-once 资源规则。
 
 **保留样本（Retained Sample）**
 
@@ -150,23 +145,15 @@ MQTT 采集器在订阅时收到、由 Broker 标记为保留消息的录制样�
 
 **接收时间（Receive Timestamp）**
 
-RoDAQ 收到记录时采集主机的壁钟时间，用作默认查询和回放时间轴。
+Core 在记录进入接纳路径时采集的单调时间，用于实例内排序、频率与年龄计算。MCAP log_time 由实例 playback anchor 映射，不能直接以接收时壁钟或 Task 保留时间替代。
 
 **来源时间（Source Timestamp）**
 
 来源提供的记录时间，与产生该时间的时钟域相关。
 
-**主机启动标识（Host Boot ID）**
-
-标识采集主机一次启动的稳定值。monotonic 时间、Clock Epoch 和 realtime↔monotonic 相关性只在同一 Host Boot 内直接可比。
-
-**时钟区段（Clock Epoch）**
-
-同一 Host Boot 内 realtime 与 monotonic 的相关性发生超过允许误差的正向或反向跳变时建立的新区段。不同区段的接收壁钟范围可以重叠；跨 Host Boot 不因 Epoch 编号相同而可比较。
-
 **分片（Segment）**
 
-一次持久化提交形成、可独立验证和读取的录制产物。
+一个 Recording Instance 中由 Writer 写入、滚动和封口的一段录制。封口不等于 Commit；完整文件集合与 Manifest 经原子发布后成为可查询的 final Data。
 
 **分片滚动（Segment Rotation）**
 
@@ -182,11 +169,11 @@ RoDAQ 收到记录时采集主机的壁钟时间，用作默认查询和回放�
 
 **保留窗口（Retention Window）**
 
-滚动录制任务按录制时间要求保留的最近一段数据范围，随已提交数据推进。
+Task Retention Timeline 上由成功 Commit 推进右边界的最近时间范围。窗口内数据受保护；同时配置字节上限时，字节目标不能授权删除窗口内数据。时长与字节回收使用同一录制时间排序。
 
 **录制时间（Recording Time）**
 
-任务实际开放接纳期间累计的时间，暂停、停止和应用停机期间不累计。它用于计算保留窗口。
+Core 依据每个 Recording Instance 的单调接收时间和一次采样的 playback anchor 投影得到的回放时间，作为标准 MCAP log_time。来源时间另存可选 publish_time。它与 Task Retention Timeline 分别定义。
 
 **自动回收（Automatic Cleanup）**
 
@@ -200,21 +187,21 @@ RoDAQ 收到记录时采集主机的壁钟时间，用作默认查询和回放�
 
 观测窗口内数据流实际到达的记录数除以窗口时长，单位为 Hz。窗口内无记录时频率为 `0 Hz`。
 
-**存储逻辑速率（Storage Logical Rate）**
+**写入逻辑速率（Writer Logical Rate）**
 
-存储器处理的原始逻辑载荷字节随时间的速率，用于与接纳的数据量比较。开启压缩时它可以显著高于物理写入速率。
+Writer 已确认写入的逻辑载荷字节在同一实例单调采样窗口内的增量速率。它独立于 Receive rate，不把接收量投影成 Writer 进展。
 
 **存储物理速率（Storage Physical Rate）**
 
-分片文件或底层介质实际增长/写入的物理字节速率。它反映压缩、索引和格式开销后的 I/O，不直接代表逻辑数据是否丢失。
+Writer lane 缓存的 Storage 实际物理用量，跨分段累计后按单调采样窗口计算速率。观察路径不调用插件或扫描文件。现有 Storage ABI 无法提供的 physical pending bytes 保持 unknown。
 
 **提交滞后（Commit Lag）**
 
-最新已接纳录制进度与最新已完成持久提交进度之间的差值，用于判断录制链路是否长期落后。应与最老待写记录年龄和队列高水位共同解释。
+已 Seal 的分片进入 Commit 待提交阶段后尚未结算的单调等待时长。成功提交字节、最近 Data ID 和 pending 分段/字节分别来自其实际所有者；未知阶段不伪装成零。
 
-**Commit Lane**
+**提交执行域（Commit Lane）**
 
-负责 sealed Segment 的文件同步、原子发布、父目录同步和 durable fact 发布的有界执行域。它与 Writer Lane 解耦，但 backlog 的 Segment 数和物理字节严格受限。
+负责 sealed Segment 文件同步、final Data 原子发布、目录同步与 Catalog 发布的有界执行域。Writer、卷探测与按 Task 分区的维护各用独立保留资源。
 
 **可重试性（Retryability）**
 

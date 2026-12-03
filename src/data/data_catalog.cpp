@@ -329,6 +329,7 @@ Result<void> DataCatalog::commit(SealedSegment sealed, bool* settled) {
             return charge.status();
         }
         entry.value()->charge.emplace(std::move(charge.value()));
+        const auto committed_entry = entry.value();
         {
             std::lock_guard<std::mutex> lock(state->index);
             state->slots[at].entry = std::move(entry.value());
@@ -339,6 +340,13 @@ Result<void> DataCatalog::commit(SealedSegment sealed, bool* settled) {
         }
         // Release pinned Commit file descriptors outside the index lock.
         frame->committer.reset();
+        if (frame->sealed.on_committed) {
+            try {
+                frame->sealed.on_committed(committed_entry->info.summary);
+            } catch (...) {
+                // A diagnostic observer cannot undo successful final publication.
+            }
+        }
         if (settled) {
             *settled = true;
         }
@@ -456,6 +464,15 @@ CatalogSnapshot DataCatalog::snapshot() const {
         }
         result.commit_inflight += slot.work == CatalogWork::Commit ? 1 : 0;
         result.delete_inflight += slot.work == CatalogWork::Delete ? 1 : 0;
+        if ((slot.deleting_pending || slot.delete_failure != StatusCode::Ok ||
+             slot.work == CatalogWork::Delete) &&
+            slot.entry) {
+            ++result.pending_deletes;
+            result.pending_delete_bytes += slot.entry->info.summary.physical_bytes;
+        }
+        if (slot.delete_failure != StatusCode::Ok) {
+            result.delete_failure = slot.delete_failure;
+        }
     }
     result.read_leases = state->read_leases;
     result.reads_inflight = state->active_reads.load();

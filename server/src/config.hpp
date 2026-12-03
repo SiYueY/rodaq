@@ -14,7 +14,7 @@
 
 namespace rodaq::server {
 
-constexpr std::uint32_t kApiMajor = 2;
+constexpr std::uint32_t kApiMajor = 3;
 constexpr std::uint32_t kApiMinor = 0;
 
 struct ApiVersion {

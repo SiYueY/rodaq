@@ -1,7 +1,9 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 
+#include <rodaq/data/data_service.hpp>
 #include <rodaq/storage/types.hpp>
 
 #include "commit_reservation.hpp"
@@ -22,6 +24,8 @@ struct SealedSegment {
     storage::PrepareConfig envelope{};
     ManifestLimits manifest_limits;
     CommitReservation reservation;
+    // Publication observer only; never owns control or Data authority.
+    std::function<void(const DataSummary&)> on_committed{};
 
     SealedSegment(const SealedSegment&) = delete;
     SealedSegment& operator=(const SealedSegment&) = delete;

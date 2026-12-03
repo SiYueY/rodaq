@@ -9,6 +9,55 @@
 
 namespace rodaq::data {
 
+Result<bool> DataCatalog::retry_pending_delete(
+    TaskId task, std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point deadline) {
+    std::optional<DataId> target;
+    {
+        std::lock_guard<std::mutex> lock(state_->index);
+        for (const auto& slot : state_->slots) {
+            if ((slot.deleting_pending || slot.delete_failure != StatusCode::Ok) && slot.entry &&
+                slot.entry->info.summary.task_id == task && slot.work == CatalogWork::None &&
+                now >= slot.delete_retry_after) {
+                target = DataId{slot.segment_id};
+                break;
+            }
+        }
+    }
+    if (!target) {
+        return false;
+    }
+    auto deleted = delete_data(*target, deadline);
+    if (!deleted.ok()) {
+        return deleted.status();
+    }
+    return true;
+}
+
+Result<std::uint64_t> DataCatalog::recording_end(TaskId task) const {
+    if (!uuid::nonzero(task.value)) {
+        return Status(StatusCode::InvalidArgument, "Invalid Task identity");
+    }
+    std::lock_guard<std::mutex> lock(state_->index);
+    if (state_->scanning || state_->startup_health != StatusCode::Ok ||
+        state_->startup_corrupt_count != 0) {
+        return Status(
+            StatusCode::Unavailable, "Cannot prove Task retention baseline; inspect volume");
+    }
+    std::uint64_t end = 0;
+    for (const auto& slot : state_->slots) {
+        if (slot.entry && slot.entry->info.summary.task_id == task) {
+            if (slot.failure == StatusCode::DataLoss) {
+                return Status(StatusCode::Unavailable, "Task contains unverified Data");
+            }
+            if (slot.visible || slot.deleting_pending) {
+                end = std::max(end, slot.entry->info.summary.recording_range.end_ns);
+            }
+        }
+    }
+    return end;
+}
+
 Result<RetentionSelection> DataCatalog::select_retention(
     TaskId task, const RetentionPolicy& policy, std::uint64_t committed_recording_floor_ns) const {
     if (!uuid::nonzero(task.value) || (policy.max_duration && policy.max_duration->count() <= 0) ||
@@ -34,8 +83,16 @@ Result<RetentionSelection> DataCatalog::select_retention(
             if (state_->options.volume->protection() != StatusCode::Ok) {
                 return Status(state_->options.volume->protection(), {});
             }
+            if (state_->startup_corrupt_count != 0 || state_->startup_health != StatusCode::Ok) {
+                return Status(StatusCode::Unavailable, "Retention baseline is not verified");
+            }
             for (const auto& slot : state_->slots) {
-                if (!slot.visible || !slot.entry || !(slot.entry->info.summary.task_id == task)) {
+                if (slot.entry && slot.entry->info.summary.task_id == task &&
+                    slot.failure == StatusCode::DataLoss) {
+                    return Status(StatusCode::Unavailable, "Task contains unverified Data");
+                }
+                if ((!slot.visible && !slot.deleting_pending) || !slot.entry ||
+                    !(slot.entry->info.summary.task_id == task)) {
                     continue;
                 }
                 const auto& summary = slot.entry->info.summary;
@@ -46,8 +103,9 @@ Result<RetentionSelection> DataCatalog::select_retention(
                     return Status(StatusCode::ResourceExhausted, {});
                 }
                 result.retained_physical_bytes += summary.physical_bytes;
-                if (slot.work == CatalogWork::None && !slot.frame && slot.entry->readers == 0 &&
-                    !slot.entry->read_blocked) {
+                if (slot.visible && slot.work == CatalogWork::None && !slot.frame &&
+                    std::chrono::steady_clock::now() >= slot.delete_retry_after &&
+                    slot.entry->readers == 0 && !slot.entry->read_blocked) {
                     selected.push_back(slot.entry);
                 }
             }

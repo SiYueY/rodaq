@@ -106,8 +106,14 @@ protected:
         }
         capacity.value().mark_effects_possible();
         manifest_.files = {{"data.mcap", 3}};
-        return data::SealedSegment{1,         7,  manifest_.identity.task_id,      manifest_, seal_,
-                                   envelope_, {}, {std::move(capacity.value()), 3}};
+        return data::SealedSegment{1,
+                                   manifest_.identity.segment_id,
+                                   manifest_.identity.task_id,
+                                   manifest_,
+                                   seal_,
+                                   envelope_,
+                                   {},
+                                   {std::move(capacity.value()), 3}};
     }
 
     rodaq::Result<std::shared_ptr<data::DataCatalog>> catalog() {
@@ -353,6 +359,94 @@ TEST_F(SegmentCommitterTest, FailedCleanupRetainsChargeAndNeverDeletesPublishedF
     EXPECT_FALSE(facts.actual_usage_complete);
 }
 
+TEST_F(SegmentCommitterTest, DeleteFailuresKeepChargesAndRetryUntilPhysicalSettlement) {
+    for (const auto step :
+         {data::DeleteStep::RenameToDeleting, data::DeleteStep::RemoveTree,
+          data::DeleteStep::SyncParent}) {
+        fs::create_directories(staging_);
+        std::ofstream(staging_ / "data.mcap", std::ios::binary) << "abc";
+        bool inject = true;
+        data::CatalogOptions options;
+        options.volume = volume_;
+        options.capacity = volume_capacity_;
+        options.delete_faults = [&](data::DeleteStep actual) {
+            if (inject && actual == step) {
+                inject = false;
+                return EIO;
+            }
+            return 0;
+        };
+        auto cat = data::DataCatalog::create(options).value();
+        auto input = handoff();
+        ASSERT_TRUE(input.ok());
+        ASSERT_TRUE(cat->commit(std::move(input.value())).ok());
+        const auto retained = volume_capacity_->snapshot().actual_bytes;
+        auto failed = cat->delete_data({7}, std::chrono::steady_clock::now() + 2s);
+        EXPECT_EQ(failed.status().code(), StatusCode::Unavailable);
+        EXPECT_EQ(volume_capacity_->snapshot().actual_bytes, retained);
+        EXPECT_EQ(cat->snapshot().delete_failure, StatusCode::Unavailable);
+        EXPECT_EQ(cat->snapshot().pending_deletes, 1u);
+        EXPECT_EQ(cat->snapshot().pending_delete_bytes, retained);
+        if (step == data::DeleteStep::RenameToDeleting) {
+            EXPECT_TRUE(cat->get({7}).ok());
+        } else {
+            EXPECT_EQ(cat->get({7}).status().code(), StatusCode::NotFound);
+        }
+        auto early = cat->retry_pending_delete(
+            manifest_.identity.task_id, std::chrono::steady_clock::now(),
+            std::chrono::steady_clock::now() + 2s);
+        ASSERT_TRUE(early.ok());
+        EXPECT_FALSE(early.value());
+        auto retried = cat->retry_pending_delete(
+            manifest_.identity.task_id, std::chrono::steady_clock::now() + 2s,
+            std::chrono::steady_clock::now() + 2s);
+        ASSERT_TRUE(retried.ok());
+        EXPECT_TRUE(retried.value());
+        EXPECT_EQ(volume_capacity_->snapshot().actual_bytes, 0u);
+        EXPECT_EQ(cat->snapshot().pending_deletes, 0u);
+        EXPECT_EQ(cat->snapshot().delete_failure, StatusCode::Ok);
+        EXPECT_TRUE(cat->retire_eligible(manifest_.identity.task_id).value());
+        auto repeated = cat->retry_pending_delete(
+            manifest_.identity.task_id, std::chrono::steady_clock::now() + 60s,
+            std::chrono::steady_clock::now() + 2s);
+        ASSERT_TRUE(repeated.ok());
+        EXPECT_FALSE(repeated.value());
+    }
+}
+
+TEST_F(SegmentCommitterTest, RetentionUsesTaskTimelineInsteadOfCommitWallClock) {
+    auto cat = catalog().value();
+    for (const auto id : {7u, 8u}) {
+        auto directory = staging_;
+        if (id != 7) {
+            auto created = volume_->create_staging(id);
+            ASSERT_TRUE(created.ok());
+            directory = created.value();
+        }
+        std::ofstream(directory / "data.mcap", std::ios::binary) << "abc";
+        manifest_.identity.segment_id = id;
+        manifest_.identity.committed_at = rodaq::WallTime{std::chrono::seconds{100 - id}};
+        manifest_.recording_begin_ns = (id == 7 ? 100u : 300u) * 1000000ull;
+        manifest_.recording_end_ns = (id == 7 ? 200u : 400u) * 1000000ull;
+        auto input = handoff();
+        ASSERT_TRUE(input.ok());
+        ASSERT_TRUE(cat->commit(std::move(input.value())).ok());
+    }
+    rodaq::RetentionPolicy policy;
+    policy.mode = rodaq::RetentionMode::Rolling;
+    policy.max_physical_bytes = 1;
+    auto selected = cat->select_retention(manifest_.identity.task_id, policy);
+    ASSERT_TRUE(selected.ok());
+    ASSERT_TRUE(selected.value().candidate);
+    EXPECT_EQ(selected.value().candidate->value, 7u);
+    EXPECT_EQ(cat->recording_end(manifest_.identity.task_id).value(), 400000000u);
+    policy.max_duration = 500ms;
+    selected = cat->select_retention(manifest_.identity.task_id, policy);
+    ASSERT_TRUE(selected.ok());
+    EXPECT_FALSE(selected.value().candidate);
+    EXPECT_FALSE(selected.value().byte_target_satisfied);
+}
+
 TEST_F(SegmentCommitterTest, RejectedPhysicalEvidenceCleansStagingBeforeSettlement) {
     auto cat = catalog();
     ASSERT_TRUE(cat.ok());
@@ -443,6 +537,12 @@ TEST_F(SegmentCommitterTest, RuntimeCorruptDataBlocksItsTaskResetAndRetire) {
     EXPECT_EQ(cat.value()->reset_targets(task).status().code(), StatusCode::DataLoss);
     EXPECT_FALSE(cat.value()->retire_eligible(task).value());
     EXPECT_TRUE(fs::exists(final_dir() / "manifest.json"));
+    EXPECT_EQ(cat.value()->recording_end(task).status().code(), StatusCode::Unavailable);
+    rodaq::RetentionPolicy rolling;
+    rolling.mode = rodaq::RetentionMode::Rolling;
+    rolling.max_physical_bytes = 1;
+    EXPECT_EQ(
+        cat.value()->select_retention(task, rolling).status().code(), StatusCode::Unavailable);
     EXPECT_EQ(fs::file_size(final_dir() / "data.mcap"), 10U);
 }
 
@@ -498,6 +598,14 @@ TEST_F(SegmentCommitterTest, StartupScanFailsClosedOnLegacyManifest10BeforeClean
 
     // Zero disk mutation: legacy 1.0 data, .tmp, and .deleting must remain untouched.
     EXPECT_TRUE(fs::is_regular_file(legacy_dir / "manifest.json"));
+    EXPECT_TRUE(fs::is_regular_file(legacy_dir / "data.mcap"));
+    EXPECT_TRUE(fs::is_regular_file(tmp_dir / "partial.mcap"));
+    EXPECT_TRUE(fs::is_regular_file(deleting_dir / "old.mcap"));
+    std::ofstream(legacy_dir / "manifest.json", std::ios::binary)
+        << R"({"format_version":"2.0","segment_id":"12"})";
+    auto second = data::DataCatalog::create(opts);
+    ASSERT_TRUE(second.ok());
+    EXPECT_EQ(second.value()->startup_scan().status().code(), StatusCode::Unavailable);
     EXPECT_TRUE(fs::is_regular_file(legacy_dir / "data.mcap"));
     EXPECT_TRUE(fs::is_regular_file(tmp_dir / "partial.mcap"));
     EXPECT_TRUE(fs::is_regular_file(deleting_dir / "old.mcap"));

@@ -73,3 +73,10 @@ CI 候选包不是 GitHub Releases 正式版本，也不代表真实机器人部
 ### Version boundaries
 
 RoDAQ ships Server, Web, SDK and plugins as one versioned release. Use components from the same release. Persistent state and Data formats are validated on open; unsupported formats fail closed and are never rewritten implicitly.
+
+The current portable bundle uses HTTP 3.0, Manifest/Volume marker 3.0 and ROS 2
+private configuration 2.0. MCAP private configuration remains 1.0. Plugin C ABI
+and Acquisition/Storage Interface versions remain unchanged; rebuild affected
+C++ SDK consumers with this bundle. Older data roots fail closed before cleanup;
+select a new data root and retain the old bundle/data for access. Old ROS 2
+private JSON is preserved and requires explicit editing before Start.

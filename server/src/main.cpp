@@ -159,7 +159,9 @@ int main(int argc, char** argv) {
         RODAQ_LOG_ERROR("ServerApp::start failed: {}", started.status().message());
         const auto deadline = std::chrono::steady_clock::now() + shutdown_budget;
         ensure_server_quiescent_or_exit("startup failure", deadline);
-        (void)runtime->shutdown(deadline);
+        if (!runtime->shutdown(deadline).ok()) {
+            std::_Exit(1);
+        }
         (void)rodaq::logging::shutdown();
         return 1;
     }
@@ -169,6 +171,7 @@ int main(int argc, char** argv) {
                              : http.listen_address;
     std::cout << "RoDAQ: http://" << address << ":" << http.port << std::endl;
     std::atomic<bool> stop_observe{false};
+    std::atomic<bool> observe_done{false};
     std::thread observe_thread([&] {
         while (!stop_observe.load(std::memory_order_acquire)) {
             (void)runtime->observe();
@@ -176,23 +179,36 @@ int main(int argc, char** argv) {
                 std::this_thread::sleep_for(std::chrono::milliseconds{50});
             }
         }
+        observe_done.store(true, std::memory_order_release);
     });
 
     while (!g_stop_requested.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::milliseconds{50});
     }
 
+    const auto deadline = std::chrono::steady_clock::now() + shutdown_budget;
     RODAQ_LOG_INFO("signal received; initiating ordered shutdown");
     stop_observe.store(true, std::memory_order_release);
+    while (!observe_done.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+    }
+    if (!observe_done.load(std::memory_order_acquire)) {
+        RODAQ_LOG_CRITICAL(
+            "Observation exceeded process shutdown deadline; retaining active owners");
+        (void)rodaq::logging::flush();
+        std::_Exit(1);
+    }
     if (observe_thread.joinable()) {
         observe_thread.join();
     }
 
-    const auto deadline = std::chrono::steady_clock::now() + shutdown_budget;
     ensure_server_quiescent_or_exit("shutdown", deadline);
     auto core_sd = runtime->shutdown(deadline);
     if (!core_sd.ok()) {
         RODAQ_LOG_ERROR("DaqRuntime::shutdown error: {}", core_sd.status().message());
+        (void)rodaq::logging::flush();
+        std::_Exit(1);
     }
     (void)rodaq::logging::shutdown();
     return core_sd.ok() ? 0 : 1;

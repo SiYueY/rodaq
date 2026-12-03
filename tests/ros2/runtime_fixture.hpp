@@ -303,11 +303,10 @@ protected:
             streams.push_back(std::move(stream));
         }
         return {
-            {"format_version", "1.0"},
+            {"format_version", "2.0"},
             {"domain_id", domain_id},
             {"executor_threads", 4},
             {"graph_poll_interval", {{"value", "20"}, {"unit", "ms"}}},
-            {"qos_change_debounce", {{"value", "0"}, {"unit", "ms"}}},
             {"streams", streams}};
     }
 

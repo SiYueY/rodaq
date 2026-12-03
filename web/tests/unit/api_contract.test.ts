@@ -20,7 +20,7 @@ describe('OpenAPI 3.1 local application contract', () => {
       components: { securitySchemes?: unknown; schemas: Record<string, { enum?: string[] }> };
     };
     expect(doc.openapi).toBe('3.1.0');
-    expect(doc.info.version).toBe('2.0.0');
+    expect(doc.info.version).toBe('3.0.0');
     expect(doc.security).toBeUndefined();
     expect(doc.components.securitySchemes).toBeUndefined();
 
@@ -58,7 +58,7 @@ describe('OpenAPI 3.1 local application contract', () => {
     mockFetch.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          api_version: { major: 2, minor: 2 },
+          api_version: { major: 3, minor: 2 },
           request_id: 'req-1',
           data: {
             server_phase: 'ready',
@@ -76,7 +76,7 @@ describe('OpenAPI 3.1 local application contract', () => {
           status: 200,
           headers: {
             'Content-Type': 'application/json',
-            'RoDAQ-API-Version': '2.2',
+            'RoDAQ-API-Version': '3.2',
             'RoDAQ-Request-ID': 'req-1',
           },
         },
@@ -91,7 +91,7 @@ describe('OpenAPI 3.1 local application contract', () => {
     expect(incompatibleCount).toBe(0);
     const firstCall = mockFetch.mock.calls[0];
     const firstHeaders = firstCall[1]?.headers as Record<string, string>;
-    expect(firstHeaders['RoDAQ-API-Version']).toBe('2.0');
+    expect(firstHeaders['RoDAQ-API-Version']).toBe('3.0');
     expect(firstHeaders['Authorization']).toBeUndefined();
     expect(firstHeaders['Cookie']).toBeUndefined();
     expect(firstHeaders['RoDAQ-CSRF-Token']).toBeUndefined();
@@ -125,7 +125,7 @@ describe('OpenAPI 3.1 local application contract', () => {
     mockFetch.mockResolvedValueOnce(
       new Response(
         JSON.stringify({
-          api_version: { major: 2, minor: 0 },
+          api_version: { major: 3, minor: 0 },
           request_id: 'req-mut',
           data: { task_id: 't1', operation_id: 'op1', state: 'accepted' },
         }),
@@ -133,7 +133,7 @@ describe('OpenAPI 3.1 local application contract', () => {
           status: 202,
           headers: {
             'Content-Type': 'application/json',
-            'RoDAQ-API-Version': '2.0',
+            'RoDAQ-API-Version': '3.0',
           },
         },
       ),
@@ -148,7 +148,7 @@ describe('OpenAPI 3.1 local application contract', () => {
     });
     const lastCall = mockFetch.mock.calls[mockFetch.mock.calls.length - 1];
     const lastHeaders = lastCall[1]?.headers as Record<string, string>;
-    expect(lastHeaders['RoDAQ-API-Version']).toBe('2.0');
+    expect(lastHeaders['RoDAQ-API-Version']).toBe('3.0');
     expect(lastHeaders['Authorization']).toBeUndefined();
     expect(lastHeaders['Cookie']).toBeUndefined();
     expect(lastHeaders['Idempotency-Key']).toBe('idem-1');

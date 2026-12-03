@@ -1,6 +1,7 @@
 #include "service_config.hpp"
 #include "daq/composition.hpp"
 #include "task/identity.hpp"
+#include "task/task_service_state.hpp"
 
 #include <gtest/gtest.h>
 
@@ -18,6 +19,46 @@
 #include <vector>
 
 namespace {
+
+TEST(RuntimeRatesTest, IndependentCountersUnknownZeroAndInstanceBoundary) {
+    rodaq::task::PublishedTask old;
+    old.observed_at = std::chrono::steady_clock::now();
+    old.runtime.freshness = rodaq::SnapshotFreshness::Fresh;
+    rodaq::PipelineRuntimeSnapshot row;
+    row.pipeline_id = 1;
+    row.facts.emplace();
+    row.facts->instance_id = "instance-a";
+    row.facts->writer_progress_observed = true;
+    row.facts->storage_physical_observed = true;
+    row.facts->written_logical_bytes = 100;
+    row.facts->storage_physical_bytes = 400;
+    old.runtime.pipelines.push_back(row);
+    auto next = old;
+    next.observed_at += std::chrono::seconds{2};
+    auto& facts = *next.runtime.pipelines[0].facts;
+    facts.accepted_records = 1000;
+    facts.written_logical_bytes += 20;
+    facts.storage_physical_bytes += 60;
+    facts.committed_physical_bytes += 80;
+    rodaq::task::project_runtime_rates(next, &old);
+    EXPECT_EQ(facts.writer_logical_bytes_per_second, 10.0);
+    EXPECT_EQ(facts.storage_physical_bytes_per_second, 30.0);
+    EXPECT_EQ(facts.durable_bytes_per_second, 40.0);
+    auto idle = old;
+    idle.observed_at += std::chrono::seconds{2};
+    rodaq::task::project_runtime_rates(idle, &old);
+    EXPECT_EQ(idle.runtime.pipelines[0].facts->writer_logical_bytes_per_second, 0.0);
+    auto fresh_instance = old;
+    fresh_instance.observed_at += std::chrono::seconds{2};
+    fresh_instance.runtime.pipelines[0].facts->instance_id = "instance-b";
+    rodaq::task::project_runtime_rates(fresh_instance, &old);
+    EXPECT_FALSE(fresh_instance.runtime.pipelines[0].facts->writer_logical_bytes_per_second);
+    auto unknown = old;
+    unknown.observed_at += std::chrono::seconds{2};
+    unknown.runtime.pipelines[0].facts->storage_physical_observed = false;
+    rodaq::task::project_runtime_rates(unknown, &old);
+    EXPECT_FALSE(unknown.runtime.pipelines[0].facts->storage_physical_bytes_per_second);
+}
 
 namespace fs = std::filesystem;
 namespace task = rodaq::task;

@@ -31,6 +31,10 @@ void commit_sealed_segment(
     std::optional<data::SealedSegment>& sealed, StatusCode& failure, DataImpact& impact) {
     const auto work_id = sealed->work_id;
     const auto seg_id = sealed->segment_id;
+    controller->begin_commit(sealed->files.total_physical_bytes);
+    sealed->on_committed = [controller](const DataSummary& summary) {
+        controller->observe_committed(summary);
+    };
     auto ack = [controller, work_id, seg_id]() noexcept {
         (void)controller->acknowledge_data(work_id, seg_id);
     };
@@ -420,6 +424,12 @@ void TaskService::State::start_prepare(
                         need_cleanup = true;
                     } else {
                         std::lock_guard<std::mutex> elock(execution->mutex);
+                        auto open_mono = sample.value().monotonic_ns;
+                        for (const auto& prepared : prepared_results) {
+                            if (prepared) {
+                                open_mono = std::max(open_mono, prepared->prepared_monotonic);
+                            }
+                        }
                         for (std::size_t i = 0; i < execution->pipelines.size(); ++i) {
                             if (!prepared_results[i]) {
                                 optional_failed_cleanup.push_back(
@@ -427,8 +437,6 @@ void TaskService::State::start_prepare(
                                 continue;
                             }
                             const auto& prep = *prepared_results[i];
-                            const auto open_mono =
-                                std::max(sample.value().monotonic_ns, prep.prepared_monotonic);
                             pipeline::OpenAuthorization auth{execution->task_id,
                                                              prep.pipeline_id,
                                                              prep.instance_id,
@@ -514,8 +522,7 @@ void TaskService::State::start_prepare(
                 execution->fence();
                 if (!superseded) {
                     owner->start_close(
-                        entry, execution, std::nullopt, execution->control_generation, false, false,
-                        true);
+                        entry, execution, std::nullopt, execution->control_generation);
                 }
             }
         }
@@ -546,17 +553,13 @@ void TaskService::State::start_prepare(
 void TaskService::State::start_close(
     const std::shared_ptr<task::TaskEntry>& entry,
     const std::shared_ptr<task::RunExecution>& execution, std::optional<OperationId> operation_id,
-    ControlGeneration generation, bool is_pause, bool process_drain,
-    bool internal_cleanup) noexcept {
+    ControlGeneration generation) noexcept {
     struct CloseJob final : Work {
         std::shared_ptr<State> owner;
         std::shared_ptr<task::TaskEntry> entry;
         std::shared_ptr<task::RunExecution> execution;
         std::optional<OperationId> operation_id;
         ControlGeneration generation{0};
-        bool is_pause{false};
-        bool process_drain{false};
-        bool internal_cleanup{false};
         bool owns_close{false};
 
         void run() noexcept override {
@@ -720,7 +723,22 @@ void TaskService::State::start_close(
                 }
             }
 
+            bool timeline_verified = true;
+            for (const auto& pipe : pipes) {
+                if (pipe.controller) {
+                    const auto boundary = pipe.controller->recording_time_boundary();
+                    if (!boundary.ok()) {
+                        timeline_verified = false;
+                        if (aggregate_failure == StatusCode::Ok) {
+                            aggregate_failure = boundary.status().code();
+                        }
+                    }
+                }
+            }
             std::lock_guard<std::mutex> lock(entry->control_mutex);
+            if (!timeline_verified) {
+                entry->retention_baseline_verified = false;
+            }
             {
                 std::lock_guard<std::mutex> elock(execution->mutex);
                 if (aggregate_failure != StatusCode::Ok && execution->failure == StatusCode::Ok) {
@@ -734,12 +752,7 @@ void TaskService::State::start_close(
             if (entry->execution == execution) {
                 entry->last_data_impact = combine_impact(entry->last_data_impact, aggregate_impact);
                 if (settled) {
-                    if (entry->desired_state == DesiredState::Paused &&
-                        (is_pause || internal_cleanup)) {
-                        entry->recording_base_ns = max_boundary;
-                    } else if (!process_drain && entry->desired_state == DesiredState::Stopped) {
-                        entry->recording_base_ns = 0;
-                    }
+                    entry->recording_base_ns = std::max(entry->recording_base_ns, max_boundary);
                     entry->execution.reset();
                 }
             }
@@ -787,9 +800,6 @@ void TaskService::State::start_close(
         job->execution = execution;
         job->operation_id = operation_id;
         job->generation = generation;
-        job->is_pause = is_pause;
-        job->process_drain = process_drain;
-        job->internal_cleanup = internal_cleanup;
         auto submitted = options->execution->cleanup_lane->submit(std::move(job));
         if (submitted.ok()) {
             return;
@@ -838,7 +848,14 @@ void TaskService::State::start_reset(
             };
 
             try {
-                if (!data.reset_targets || !data.delete_for_reset) {
+                if (!task::wait_maintenance(
+                        *entry, std::chrono::steady_clock::now() +
+                                    owner->options->execution->native_timeout)) {
+                    remember(
+                        StatusCode::DeadlineExceeded,
+                        "Reset waiting for previous maintenance timed out");
+                    ++failed_count;
+                } else if (!data.reset_targets || !data.delete_for_reset) {
                     remember(StatusCode::Unavailable, "Reset backend unavailable");
                 } else {
                     auto targets = data.reset_targets(entry->id);
@@ -882,6 +899,8 @@ void TaskService::State::start_reset(
                 entry->current_operation->diagnostic = std::move(diagnostic);
                 if (fail == StatusCode::Ok && failed_count == 0) {
                     entry->recording_base_ns = 0;
+                    entry->committed_recording_end_ns = 0;
+                    entry->retention_baseline_verified = true;
                     entry->last_data_impact = DataImpact::None;
                     entry->current_operation->state = OperationState::Succeeded;
                     entry->current_operation->status_code = StatusCode::Ok;
@@ -943,7 +962,10 @@ void TaskService::State::start_retire(
             const auto& exec_opts = *owner->options->execution;
             StatusCode fail = StatusCode::Ok;
             try {
-                if (!exec_opts.data.retire_eligible) {
+                if (!task::wait_maintenance(
+                        *entry, std::chrono::steady_clock::now() + exec_opts.native_timeout)) {
+                    fail = StatusCode::DeadlineExceeded;
+                } else if (!exec_opts.data.retire_eligible) {
                     fail = StatusCode::Unavailable;
                 } else {
                     auto eligible = exec_opts.data.retire_eligible(entry->id);
@@ -1075,7 +1097,7 @@ Result<void> TaskService::drain_shutdown(bool pending_only) {
         }
         if (exec) {
             exec->fence();
-            state_->start_close(entry, exec, std::nullopt, gen, false, !pending_only, pending_only);
+            state_->start_close(entry, exec, std::nullopt, gen);
         }
     }
     return {};
@@ -1314,38 +1336,118 @@ Result<void> TaskService::reconcile_volume(
 }
 
 Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
-    std::vector<std::shared_ptr<task::TaskEntry>> snapshot;
-    {
-        std::lock_guard<std::mutex> lock(state_->catalog_mutex);
-        snapshot = state_->entries;
+    if (!state_->accepting.load(std::memory_order_acquire)) {
+        return {};
     }
-    for (const auto& entry : snapshot) {
+    const auto execution = state_->options->execution;
+    if (!execution || !execution->maintenance_lane || !execution->retention_catalog ||
+        execution->retention_catalog.get() != &catalog) {
+        return Status(StatusCode::Unavailable, "Task maintenance execution is unavailable");
+    }
+    struct MaintenanceJob final : Work {
+        std::shared_ptr<State> owner;
+        std::shared_ptr<task::TaskEntry> entry;
+        std::shared_ptr<data::DataCatalog> catalog;
+        std::uint64_t generation{0};
         RetentionPolicy policy;
-        {
+        std::uint64_t committed_floor{0};
+
+        bool eligible() {
             std::lock_guard<std::mutex> lock(entry->control_mutex);
-            if (!entry->config || entry->resetting || entry->retiring || entry->retired) {
-                continue;
-            }
-            policy = entry->config->retention_policy;
+            return owner->accepting.load(std::memory_order_acquire) &&
+                   entry->maintenance_generation == generation && !entry->configuring &&
+                   !entry->resetting && !entry->retiring && !entry->retired;
         }
-        if (policy.mode != RetentionMode::Rolling) {
-            continue;
-        }
-        // Bounded per-pass deletions so observe() stays responsive.
-        constexpr std::size_t kMaxDeletesPerPass = 16;
-        for (std::size_t step = 0; step < kMaxDeletesPerPass; ++step) {
-            auto selection = catalog.select_retention(entry->id, policy, 0);
-            if (!selection.ok() || !selection.value().candidate) {
-                break;
+
+        void run() noexcept override {
+            struct Guard {
+                task::TaskEntry& entry;
+                ~Guard() {
+                    std::lock_guard<std::mutex> lock(entry.control_mutex);
+                    entry.maintenance_active = false;
+                    entry.maintenance_settled.notify_all();
+                }
+            } guard{*entry};
+            try {
+                if (!eligible()) {
+                    return;
+                }
+                const auto deadline =
+                    std::chrono::steady_clock::now() + owner->options->execution->native_timeout;
+                // A failed object remains charged and has its own bounded retry delay.
+                // Continue selection so that it cannot starve other eligible Data.
+                (void)catalog->retry_pending_delete(
+                    entry->id, std::chrono::steady_clock::now(), deadline);
+                constexpr std::size_t kMaxDeletesPerPass = 16;
+                for (std::size_t step = 0;
+                     policy.mode == RetentionMode::Rolling && step < kMaxDeletesPerPass &&
+                     eligible() && std::chrono::steady_clock::now() < deadline;
+                     ++step) {
+                    Result<data::RetentionSelection> selection(
+                        Status(StatusCode::InvalidState, {}));
+                    {
+                        // Selection is memory-only and linearizes before a Configure/Reset fence.
+                        std::lock_guard<std::mutex> lock(entry->control_mutex);
+                        if (entry->maintenance_generation != generation || entry->configuring ||
+                            entry->resetting || entry->retiring || entry->retired ||
+                            !owner->accepting.load(std::memory_order_acquire)) {
+                            break;
+                        }
+                        selection = catalog->select_retention(entry->id, policy, committed_floor);
+                        if (!selection.ok()) {
+                            break;
+                        }
+                        committed_floor =
+                            std::max(committed_floor, selection.value().committed_recording_end_ns);
+                        entry->committed_recording_end_ns =
+                            std::max(entry->committed_recording_end_ns, committed_floor);
+                    }
+                    if (!selection.value().candidate || !eligible()) {
+                        break;
+                    }
+                    (void)catalog->delete_data(*selection.value().candidate, deadline);
+                }
+            } catch (...) {
+                // Catalog keeps failed physical work and its charge; never release on observer
+                // failure.
             }
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{5};
-            auto deleted = catalog.delete_data(*selection.value().candidate, deadline);
-            if (!deleted.ok()) {
-                break;
+        }
+    };
+    try {
+        std::vector<std::shared_ptr<task::TaskEntry>> snapshot;
+        {
+            std::lock_guard<std::mutex> lock(state_->catalog_mutex);
+            snapshot = state_->entries;
+        }
+        for (const auto& entry : snapshot) {
+            auto job = std::make_shared<MaintenanceJob>();
+            job->owner = state_;
+            job->entry = entry;
+            job->catalog = execution->retention_catalog;
+            {
+                std::lock_guard<std::mutex> lock(entry->control_mutex);
+                if (!entry->config || entry->configuring || entry->resetting || entry->retiring ||
+                    entry->retired || !entry->retention_baseline_verified ||
+                    entry->maintenance_active) {
+                    continue;
+                }
+                job->policy = entry->config->retention_policy;
+                job->committed_floor = entry->committed_recording_end_ns;
+                job->generation = entry->maintenance_generation;
+                entry->maintenance_active = true;
+            }
+            auto submitted = execution->maintenance_lane->submit(job);
+            if (!submitted.ok()) {
+                std::lock_guard<std::mutex> lock(entry->control_mutex);
+                entry->maintenance_active = false;
+                entry->maintenance_settled.notify_all();
+                return submitted.status();
             }
         }
+        return {};
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::ResourceExhausted, {});
     }
-    return {};
 }
 
 }  // namespace rodaq

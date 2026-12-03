@@ -9,9 +9,10 @@ import { fileURLToPath } from 'node:url';
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
 const WEB_DIST = path.resolve(HERE, '../../dist');
-const SERVER_BIN = process.env.RODAQ_SERVER_BIN ?? path.join(REPO_ROOT, 'build/s1/server/rodaq');
-const FAKE_STO_PKG = path.join(REPO_ROOT, 'build/s1/plugins/fake_storage/rodaq-plugins/rodaq.fake.storage');
-const FAKE_ACQ_PKG = path.join(REPO_ROOT, 'build/s1/plugins/fake_acquisition/rodaq-plugins/rodaq.fake.acquisition');
+const BUILD_DIR = process.env.RODAQ_BUILD_DIR ?? path.join(REPO_ROOT, 'build/s1');
+const SERVER_BIN = process.env.RODAQ_SERVER_BIN ?? path.join(BUILD_DIR, 'server/rodaq');
+const FAKE_STO_PKG = path.join(BUILD_DIR, 'plugins/fake_storage/rodaq-plugins/rodaq.fake.storage');
+const FAKE_ACQ_PKG = path.join(BUILD_DIR, 'plugins/fake_acquisition/rodaq-plugins/rodaq.fake.acquisition');
 
 
 function getFreePort(): Promise<number> {
@@ -63,7 +64,7 @@ async function waitForServerReady(baseUrl: string): Promise<void> {
   while (Date.now() < deadline) {
     try {
       const res = await fetch(`${baseUrl}/api/system`, {
-        headers: { 'RoDAQ-API-Version': '2.0' },
+        headers: { 'RoDAQ-API-Version': '3.0' },
       });
       if (res.ok) {
         const body = (await res.json()) as { data?: { server_phase?: string } };
@@ -262,6 +263,8 @@ test('RoDAQ local Web Console opens directly without login (WEB-E2E-001..011)', 
   await page.click('a:has-text("Create Task")');
   await expect(page).toHaveURL(`${baseUrl}/tasks/new`);
   await page.fill('#task-name', 'e2e-demo-task');
+  await expect(page.locator('#acq-raw-0')).toHaveValue('{}');
+  await page.fill('#acq-raw-0', JSON.stringify({ streams: ['s0'], period_us: 2000 }));
   await page.click('button:has-text("Create Task")');
   await expect(page).toHaveURL(/\/tasks\/[0-9a-f-]+$/);
   await expect(page.locator('main')).toContainText('e2e-demo-task');

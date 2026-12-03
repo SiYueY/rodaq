@@ -54,6 +54,9 @@ struct CatalogSlot {
     bool visible{false};
     bool deleting_pending{false};
     StatusCode failure{StatusCode::Ok};
+    StatusCode delete_failure{StatusCode::Ok};
+    std::uint32_t delete_attempts{0};
+    std::chrono::steady_clock::time_point delete_retry_after{};
 };
 
 struct ReadSlot {

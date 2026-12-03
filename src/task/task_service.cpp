@@ -183,6 +183,16 @@ Result<std::unique_ptr<TaskService>> TaskService::open(task::ServiceOptions opti
             entry->config = std::make_shared<const TaskConfig>(std::move(item.active_config));
             entry->desired_state = DesiredState::Stopped;
             entry->control_generation = 1;
+            if (state->options->execution && state->options->execution->data.recording_end) {
+                auto end = state->options->execution->data.recording_end(entry->id);
+                if (!end.ok()) {
+                    entry->retention_baseline_verified = false;
+                    entry->protected_state = true;
+                } else {
+                    entry->recording_base_ns = end.value();
+                    entry->committed_recording_end_ns = end.value();
+                }
+            }
             auto publication =
                 task::make_task_publication(*entry, entry->config, entry->snapshot_sequence++);
             if (!publication.ok()) {
@@ -381,6 +391,7 @@ Result<OperationId> TaskService::configure(
         op.accepted_at = now;
         base_meta = entry->metadata;
         entry->configuring = true;
+        ++entry->maintenance_generation;
     }
 
     struct ConfigureJob final : Work {
@@ -392,12 +403,21 @@ Result<OperationId> TaskService::configure(
         task::RequestSignature sig;
         OperationSnapshot op;
         std::shared_ptr<task::Reply<OperationId>> reply;
+        std::chrono::steady_clock::time_point maintenance_deadline;
 
         void run() noexcept override {
             Result<task::LoadedTask> updated(Status(StatusCode::Internal, {}));
             try {
-                std::lock_guard<std::mutex> slock(owner->store_mutex);
-                updated = owner->store->update_config(base_meta, config);
+                if (!task::wait_maintenance(*entry, maintenance_deadline) ||
+                    std::chrono::steady_clock::now() >= maintenance_deadline) {
+                    updated = Status(
+                        StatusCode::DeadlineExceeded,
+                        "Configure waiting for previous maintenance timed out; original "
+                        "configuration retained");
+                } else {
+                    std::lock_guard<std::mutex> slock(owner->store_mutex);
+                    updated = owner->store->update_config(base_meta, config);
+                }
             } catch (const std::bad_alloc&) {
                 updated = Status(StatusCode::ResourceExhausted, {});
             } catch (...) {
@@ -428,6 +448,13 @@ Result<OperationId> TaskService::configure(
         auto job = std::make_shared<ConfigureJob>();
         job->owner = state_;
         job->entry = entry;
+        job->maintenance_deadline =
+            std::chrono::steady_clock::now() + state_->options->request_wait;
+        if (state_->options->execution) {
+            job->maintenance_deadline = std::min(
+                job->maintenance_deadline,
+                std::chrono::steady_clock::now() + state_->options->execution->native_timeout);
+        }
         job->base_meta = std::move(base_meta);
         job->config = config;
         job->request = request;
@@ -504,6 +531,11 @@ Result<OperationId> TaskService::lifecycle(
         // Validate state machine transition.
         switch (kind) {
             case OperationKind::Start:
+                if (!entry->retention_baseline_verified) {
+                    return Status(
+                        StatusCode::Unavailable,
+                        "Task retention baseline is unverified; inspect volume and restart");
+                }
                 if (entry->desired_state != DesiredState::Stopped || entry->execution ||
                     entry->protected_state) {
                     return Status(StatusCode::InvalidState, "Start requires Stopped idle Task");
@@ -571,8 +603,7 @@ Result<OperationId> TaskService::lifecycle(
                 to_prepare->config_version = entry->metadata.active_config_version;
                 to_prepare->control_generation = accepted_gen;
                 to_prepare->start_operation_id = accepted_op_id;
-                to_prepare->recording_base_ns =
-                    kind == OperationKind::Start ? 0 : entry->recording_base_ns;
+                to_prepare->recording_base_ns = entry->recording_base_ns;
                 to_prepare->config = entry->config;
             } catch (const std::bad_alloc&) {
                 return Status(StatusCode::ResourceExhausted, {});
@@ -607,14 +638,14 @@ Result<OperationId> TaskService::lifecycle(
                 kind == OperationKind::Pause ? DesiredState::Paused : DesiredState::Stopped;
             if (to_close) {
                 to_close->fence();
-            } else {
-                entry->recording_base_ns = 0;
             }
         } else if (kind == OperationKind::Reset) {
             entry->resetting = true;
+            ++entry->maintenance_generation;
             launch_reset = true;
         } else if (kind == OperationKind::Retire) {
             entry->retiring = true;
+            ++entry->maintenance_generation;
             launch_retire = true;
         }
         entry->current_operation = std::move(op);
@@ -624,9 +655,7 @@ Result<OperationId> TaskService::lifecycle(
     if (to_prepare) {
         state_->start_prepare(entry, to_prepare);
     } else if (to_close) {
-        state_->start_close(
-            entry, to_close, accepted_op_id, accepted_gen, kind == OperationKind::Pause, false,
-            false);
+        state_->start_close(entry, to_close, accepted_op_id, accepted_gen);
     } else if (launch_reset) {
         state_->start_reset(entry, accepted_op_id, accepted_gen);
     } else if (launch_retire) {

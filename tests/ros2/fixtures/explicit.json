@@ -1,13 +1,9 @@
 {
-  "format_version": "1.0",
+  "format_version": "2.0",
   "domain_id": 173,
   "executor_threads": 2,
   "graph_poll_interval": {
     "value": "100",
-    "unit": "ms"
-  },
-  "qos_change_debounce": {
-    "value": "50",
     "unit": "ms"
   },
   "streams": [

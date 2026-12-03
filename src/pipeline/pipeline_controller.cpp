@@ -451,7 +451,11 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(plugin::Dea
     if (!id.ok()) {
         return id.status();
     }
-    state_->data_work = id.value();
+    {
+        std::lock_guard<std::mutex> lock(state_->segments);
+        state_->pending_commit_bytes.reset();
+        state_->data_work = id.value();
+    }
     if (facts.unknown != 0 || facts.written == 0) {
         return Status(StatusCode::DataLoss, {});
     }
@@ -498,6 +502,8 @@ Result<void> PipelineController::acknowledge_data(std::uint64_t work_id, std::ui
         retired = std::move(state_->retained);
         state_->acknowledged[state_->acknowledged_next++ % state_->acknowledged.size()] = {
             work_id, segment_id};
+        state_->pending_commit_bytes = 0;
+        state_->commit_started_monotonic.reset();
         slots.unlock();
         return {};
     }
@@ -514,6 +520,8 @@ Result<void> PipelineController::acknowledge_data(std::uint64_t work_id, std::ui
         return Status(StatusCode::Conflict, {});
     }
     state_->data_settled = true;
+    state_->pending_commit_bytes = 0;
+    state_->commit_started_monotonic.reset();
     state_->acknowledged[state_->acknowledged_next++ % state_->acknowledged.size()] = {
         work_id, segment_id};
     return {};
@@ -626,11 +634,70 @@ Result<void> PipelineController::acknowledge_deleted(
     return {};
 }
 
+void PipelineController::begin_commit(std::uint64_t bytes) {
+    const auto sample = [&]() -> Result<time::ClockSample> {
+        try {
+            return state_->options.receive_clock();
+        } catch (...) {
+            return Status(StatusCode::Internal, "Runtime clock sampling failed");
+        }
+    }();
+    std::lock_guard<std::mutex> lock(state_->segments);
+    state_->pending_commit_bytes = bytes;
+    if (sample.ok() && !state_->commit_started_monotonic) {
+        state_->commit_started_monotonic = sample.value().monotonic_ns;
+    }
+}
+
+void PipelineController::observe_committed(const DataSummary& summary) {
+    if (summary.task_id != state_->options.identity.task_id ||
+        summary.pipeline_id != state_->options.identity.pipeline_id) {
+        return;
+    }
+    const auto sample = [&]() -> Result<time::ClockSample> {
+        try {
+            return state_->options.receive_clock();
+        } catch (...) {
+            return Status(StatusCode::Internal, "Runtime clock sampling failed");
+        }
+    }();
+    std::lock_guard<std::mutex> lock(state_->segments);
+    if (state_->last_committed_data == summary.data_id) {
+        return;
+    }
+    if (summary.physical_bytes >
+        std::numeric_limits<std::uint64_t>::max() - state_->committed_bytes) {
+        state_->commit_progress_observed = false;
+    } else {
+        state_->committed_bytes += summary.physical_bytes;
+    }
+    state_->last_committed_data = summary.data_id;
+    if (sample.ok()) {
+        state_->commit_last_progress =
+            WallTime{std::chrono::nanoseconds{sample.value().realtime_ns}};
+    }
+}
+
 Result<PipelineSnapshot> PipelineController::snapshot() const {
     PipelineSnapshot result;
     result.identity = state_->options.identity;
     result.gate = state_->output->instance->gate.snapshot();
     result.queue = state_->output->instance->queue.snapshot();
+    const auto sample = [&]() -> Result<time::ClockSample> {
+        try {
+            return state_->options.receive_clock();
+        } catch (...) {
+            return Status(StatusCode::Internal, "Runtime clock sampling failed");
+        }
+    }();
+    if (!sample.ok()) {
+        return sample.status();
+    }
+    if (result.queue.oldest_receive_monotonic &&
+        sample.value().monotonic_ns >= *result.queue.oldest_receive_monotonic) {
+        result.queue_oldest_age = std::chrono::nanoseconds{
+            sample.value().monotonic_ns - *result.queue.oldest_receive_monotonic};
+    }
     std::shared_ptr<RecordingSegment> current;
     std::shared_ptr<RecordingSegment> additional;
     {
@@ -639,6 +706,10 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
         result.records = state_->completed;
         result.records.closed = true;
         result.data_work_id = state_->data_work.load();
+        result.committed_bytes = state_->committed_bytes;
+        result.commit_progress_observed = state_->commit_progress_observed;
+        result.last_committed_data = state_->last_committed_data;
+        result.commit_last_progress = state_->commit_last_progress;
         result.quiescence.commit_inflight = result.data_work_id != 0 ? 1 : 0;
         if (state_->successor) {
             additional = state_->successor;
@@ -647,6 +718,15 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
             additional = state_->retained->segment;
             result.data_work_id = state_->retained->work_id;
             ++result.quiescence.commit_inflight;
+        }
+        result.pending_commit_bytes = result.data_work_id == 0 ? std::optional<std::uint64_t>{0}
+                                                               : state_->pending_commit_bytes;
+        if (state_->commit_started_monotonic &&
+            sample.value().monotonic_ns >= *state_->commit_started_monotonic) {
+            result.commit_lag = std::chrono::nanoseconds{
+                sample.value().monotonic_ns - *state_->commit_started_monotonic};
+        } else if (!state_->commit_started_monotonic && result.data_work_id == 0) {
+            result.commit_lag = std::chrono::nanoseconds{0};
         }
     }
     for (const auto& segment : {current, additional}) {
@@ -669,6 +749,9 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
         return callbacks.status();
     }
     result.prepared = state_->prepared.load();
+    if (result.prepared && state_->output->writer) {
+        result.writer = state_->output->writer->progress();
+    }
     result.configuration_rejected = state_->configuration_rejected.load();
     result.failure = state_->output->failure.load();
     auto& quiet = result.quiescence;

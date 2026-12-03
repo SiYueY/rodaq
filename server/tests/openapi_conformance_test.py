@@ -106,7 +106,7 @@ def main() -> int:
     assert isinstance(doc, dict), "openapi.yaml root must be a mapping"
     assert doc.get("openapi") == "3.1.0", f"expected OpenAPI 3.1.0, got {doc.get('openapi')}"
 
-    assert doc["info"]["version"] == "2.0.0"
+    assert doc["info"]["version"] == "3.0.0"
     paths = doc.get("paths", {})
     assert "security" not in doc, "V1 local API must not define global authentication"
     assert "securitySchemes" not in doc.get("components", {}), (

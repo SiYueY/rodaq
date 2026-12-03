@@ -26,7 +26,6 @@ TEST(Ros2Config, GoldenDefaultsAndExplicitProfilesHaveTheSameTypedMeaningAcrossD
     EXPECT_EQ(minimal.value().domain_id, 0);
     EXPECT_EQ(minimal.value().executor_threads, 2);
     EXPECT_EQ(minimal.value().graph_poll_interval, 500ms);
-    EXPECT_EQ(minimal.value().qos_change_debounce, 500ms);
     ASSERT_EQ(minimal.value().streams.size(), 1);
     EXPECT_EQ(minimal.value().streams[0].key, "joint_states");
     EXPECT_EQ(minimal.value().streams[0].type, "sensor_msgs/msg/JointState");
@@ -36,7 +35,6 @@ TEST(Ros2Config, GoldenDefaultsAndExplicitProfilesHaveTheSameTypedMeaningAcrossD
     ASSERT_TRUE(explicit_config.ok());
     EXPECT_EQ(explicit_config.value().domain_id, 173);
     EXPECT_EQ(explicit_config.value().graph_poll_interval, 100ms);
-    EXPECT_EQ(explicit_config.value().qos_change_debounce, 50ms);
     ASSERT_EQ(explicit_config.value().streams.size(), 2);
     EXPECT_FALSE(explicit_config.value().streams[0].adapt);
     EXPECT_EQ(explicit_config.value().streams[0].requested.depth, 16);
@@ -69,7 +67,7 @@ TEST(Ros2Config, UnknownFieldsDuplicateKeysDuplicateBindingsAndModeMixingAreReje
     json["streams"].push_back(json["streams"][0]);
     EXPECT_FALSE(backend::parse_config(json.dump()).ok());
     EXPECT_FALSE(
-        backend::parse_config(R"({"format_version":"1.0","format_version":"1.0","streams":[]})")
+        backend::parse_config(R"({"format_version":"2.0","format_version":"2.0","streams":[]})")
             .ok());
 }
 
@@ -105,7 +103,6 @@ TEST(Ros2Config, IntegerDecimalDepthAndDurationBudgetsCannotOverflowOrSilentlyRo
     json["graph_poll_interval"] = {{"value", "60000000001"}, {"unit", "ns"}};
     EXPECT_FALSE(backend::parse_config(json.dump()).ok());
     json["graph_poll_interval"] = {{"value", "60"}, {"unit", "s"}};
-    json["qos_change_debounce"] = {{"value", "0"}, {"unit", "ns"}};
     EXPECT_TRUE(backend::parse_config(json.dump()).ok());
 }
 

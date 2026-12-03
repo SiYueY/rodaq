@@ -126,6 +126,9 @@ export interface SystemData {
   backlog: {
     commit_items: number;
     commit_bytes: number;
+    pending_deletes: number;
+    pending_delete_bytes: number;
+    delete_failure: { code: string; message: string } | null;
     active_downloads: number;
   };
   captured_at: Rfc3339Timestamp;
@@ -194,7 +197,7 @@ export interface TaskSummaryData {
   current_operation_id: EntityId | null;
   data_impact: DataImpact;
   runtime_summary: {
-    accepted_records_per_second: number;
+    accepted_records_per_second: number | null;
     commit_lag_ms: number | null;
     receiving_streams: number;
     total_streams: number;
@@ -253,14 +256,14 @@ export interface StreamRuntimeData {
   last_receive_at: Rfc3339Timestamp | null;
   window_ms: number;
   received: {
-    records: number;
-    logical_bytes: number;
-    records_per_second: number;
-    logical_bytes_per_second: number;
+    records: number | null;
+    logical_bytes: number | null;
+    records_per_second: number | null;
+    logical_bytes_per_second: number | null;
   };
   admission: {
-    accepted_records: number;
-    rejected_records: number;
+    accepted_records: number | null;
+    rejected_records: number | null;
     reject_reasons: RejectReasonCount[];
   };
   captured_at: Rfc3339Timestamp;
@@ -274,37 +277,38 @@ export interface PipelineRuntimeData {
   condition: ExecutionCondition;
   gate_state: 'open' | 'closed';
   received: {
-    records: number;
-    logical_bytes: number;
-    records_per_second: number;
-    logical_bytes_per_second: number;
+    records: number | null;
+    logical_bytes: number | null;
+    records_per_second: number | null;
+    logical_bytes_per_second: number | null;
   };
   admission: {
-    accepted_records: number;
-    rejected_records: number;
+    accepted_records: number | null;
+    rejected_records: number | null;
     reject_reasons: RejectReasonCount[];
   };
   queue: {
-    records: number;
-    bytes: number;
-    high_watermark_records: number;
-    high_watermark_bytes: number;
+    records: number | null;
+    bytes: number | null;
+    high_watermark_records: number | null;
+    high_watermark_bytes: number | null;
     oldest_age_ms: number | null;
   };
   writer: {
-    logical_bytes_per_second: number;
-    pending_records: number;
+    logical_bytes_per_second: number | null;
+    pending_records: number | null;
     last_progress_at: Rfc3339Timestamp | null;
   };
   storage: {
-    physical_bytes_per_second: number;
-    pending_bytes: number;
+    physical_bytes_per_second: number | null;
+    pending_bytes: number | null;
     last_progress_at: Rfc3339Timestamp | null;
   };
   commit: {
     lag_ms: number | null;
-    durable_bytes_per_second: number;
-    pending_segments: number;
+    durable_bytes_per_second: number | null;
+    pending_segments: number | null;
+    pending_bytes: number | null;
     last_committed_data_id: EntityId | null;
     last_progress_at: Rfc3339Timestamp | null;
   };

@@ -23,8 +23,8 @@ interface options. `BUILD_TESTING=OFF` removes GoogleTest from the normal build.
 
 `rodaq_package_contract` installs into a temporary prefix, relocates it, configures
 a separate consumer and checks that the only RoDAQ imports are `rodaq::plugin`
-and `rodaq::daq`. At S0 the latter is a composition boundary without Task services;
-neither target establishes Stable ABI or backend readiness.
+and `rodaq::daq`, including rebuildable Core service consumers. Backend and ABI
+qualification require their own actual evidence.
 
 Build logs and JUnit output belong under `build/<preset>/`; CTest retains details
 under `Testing/Temporary`. CI archives build/test/cache evidence for 30 days.
@@ -36,3 +36,20 @@ exception/cleanup failures, bounded execution, lock/callback ordering and tests.
 Check blank lines between function definitions independently of formatting.
 Record findings, evidence and unresolved qualifications in Notion 00. Stage
 entry/exit must bind the actual code commit and the design baseline identity.
+
+`traceability.json` separates coverage groups, executable references and external
+native evidence locations. In a newly built full application configuration run:
+
+```sh
+python3 tools/check_traceability.py --build build/s1
+```
+
+The `rodaq_traceability_inventory` CTest gate requires the full Server/ROS 2/MCAP/
+behavioral-test configuration. Prepare `tests/schema-requirements.txt` in an
+isolated venv with `pip --require-hashes --only-binary=:all:` and pass its Python
+as `RODAQ_SCHEMA_PYTHON_EXECUTABLE`; both Task and ROS 2 parser/schema gates must
+be registered. An unmatched CTest pattern, missing test file or nonexistent
+script entry fails validation. A coverage group is never treated as a test ID.
+Native report pointers confer no PASS: inspect the external report, its actual
+Artifact/source SHA, case outcomes and evidence. Historical FT-R1 stays intact;
+DCC-R1 is an independent qualification session.

@@ -26,12 +26,12 @@ export interface IdentityDiffSummary {
   removedStreams: string[];
 }
 
-export function isOfficialRos2EditorSupported(pluginId: string, pluginVersion: string): boolean {
-  return pluginId === OFFICIAL_ROS2_PLUGIN_ID && SUPPORTED_ROS2_EDITOR_VERSIONS.has(pluginVersion);
+export function isOfficialRos2EditorSupported(pluginId: string, pluginVersion: string, config: Record<string, unknown>): boolean {
+  return pluginId === OFFICIAL_ROS2_PLUGIN_ID && SUPPORTED_ROS2_EDITOR_VERSIONS.has(pluginVersion) && config.format_version === '2.0';
 }
 
-export function isOfficialMcapEditorSupported(pluginId: string, pluginVersion: string): boolean {
-  return pluginId === OFFICIAL_MCAP_PLUGIN_ID && SUPPORTED_MCAP_EDITOR_VERSIONS.has(pluginVersion);
+export function isOfficialMcapEditorSupported(pluginId: string, pluginVersion: string, config: Record<string, unknown>): boolean {
+  return pluginId === OFFICIAL_MCAP_PLUGIN_ID && SUPPORTED_MCAP_EDITOR_VERSIONS.has(pluginVersion) && config.format_version === '1.0';
 }
 
 export function buildQualifiedMcapConfig(
@@ -55,11 +55,10 @@ export function buildQualifiedMcapConfig(
 
 export function buildDefaultRos2Config(streamKeys: string[]): Record<string, unknown> {
   return {
-    format_version: '1.0',
+    format_version: '2.0',
     domain_id: 0,
     executor_threads: 2,
     graph_poll_interval: { value: '500', unit: 'ms' },
-    qos_change_debounce: { value: '200', unit: 'ms' },
     streams: streamKeys.map((streamKey) => ({
       stream_key: streamKey,
       topic: `/${streamKey}`,
@@ -88,15 +87,15 @@ export function createDefaultTaskDraft(caps: CapabilitiesData | null): PortableT
   const defaultProfile = caps?.resource_profiles[0]?.name ?? 'default';
   const defaultRoot = caps?.output_roots[0]?.name ?? 'local';
 
-  const acqPluginId = acq?.plugin_id ?? 'rodaq.fake.acquisition';
-  const acqPluginVer = acq?.plugin_version ?? '1.0.0';
-  const stoPluginId = sto?.plugin_id ?? 'rodaq.fake.storage';
-  const stoPluginVer = sto?.plugin_version ?? '1.0.0';
+  const acqPluginId = acq?.plugin_id ?? '';
+  const acqPluginVer = acq?.plugin_version ?? '';
+  const stoPluginId = sto?.plugin_id ?? '';
+  const stoPluginVer = sto?.plugin_version ?? '';
 
-  const acqConfig = isOfficialRos2EditorSupported(acqPluginId, acqPluginVer)
+  const acqConfig = isOfficialRos2EditorSupported(acqPluginId, acqPluginVer, { format_version: '2.0' })
     ? buildDefaultRos2Config(['s0'])
-    : { streams: ['s0'], period_us: 2000 };
-  const stoConfig = isOfficialMcapEditorSupported(stoPluginId, stoPluginVer)
+    : {};
+  const stoConfig = isOfficialMcapEditorSupported(stoPluginId, stoPluginVer, { format_version: '1.0' })
     ? buildQualifiedMcapConfig()
     : {};
 
@@ -112,7 +111,7 @@ export function createDefaultTaskDraft(caps: CapabilitiesData | null): PortableT
       max_duration_ms: null,
       max_physical_bytes: null,
     },
-    pipelines: [
+    pipelines: acq && sto ? [
       {
         required: true,
         resource_profile: defaultProfile,
@@ -135,12 +134,16 @@ export function createDefaultTaskDraft(caps: CapabilitiesData | null): PortableT
           },
         ],
       },
-    ],
+    ] : [],
   };
 }
 
 function isPositiveInteger(n: number | null | undefined): boolean {
   return typeof n === 'number' && Number.isInteger(n) && n > 0;
+}
+
+function canonicalPositiveDecimal(value: unknown, maximum: number): boolean {
+  return typeof value === 'string' && /^[1-9][0-9]*(?![\s\S])/.test(value) && Number(value) <= maximum;
 }
 
 export function validateTaskDraft(
@@ -227,7 +230,30 @@ export function validateTaskDraft(
     if (!p.streams.length) {
       issues.push({ path: `${base}/streams`, messageKey: 'validation.streamRequired' });
     }
-    if (isOfficialMcapEditorSupported(p.storage.plugin_id, p.storage.plugin_version)) {
+    if (isOfficialRos2EditorSupported(p.acquisition.plugin_id, p.acquisition.plugin_version, p.acquisition.config)) {
+      const ros2 = p.acquisition.config;
+      const threads = ros2.executor_threads ?? 2;
+      if (typeof threads !== 'number' || !Number.isInteger(threads) || threads < 1 || threads > 8) {
+        issues.push({ path: `${base}/acquisition/config/executor_threads`, messageKey: 'validation.ros2Threads' });
+      }
+      if (ros2.graph_poll_interval !== undefined) {
+        const interval = ros2.graph_poll_interval as Record<string, unknown> | null;
+        const multiplier = interval && typeof interval.unit === 'string'
+          ? ({ ns: 1, us: 1000, ms: 1000000, s: 1000000000 } as Record<string, number>)[interval.unit]
+          : undefined;
+        if (!interval || !multiplier || !canonicalPositiveDecimal(interval.value, 60000000000 / multiplier)) {
+          issues.push({ path: `${base}/acquisition/config/graph_poll_interval`, messageKey: 'validation.ros2PollInterval' });
+        }
+      }
+      if (Array.isArray(ros2.streams)) {
+        ros2.streams.forEach((stream: { qos?: { depth?: unknown } }, index: number) => {
+          if (stream?.qos?.depth !== undefined && !canonicalPositiveDecimal(stream.qos.depth, 1000000)) {
+            issues.push({ path: `${base}/acquisition/config/streams/${index}/qos/depth`, messageKey: 'validation.ros2Depth' });
+          }
+        });
+      }
+    }
+    if (isOfficialMcapEditorSupported(p.storage.plugin_id, p.storage.plugin_version, p.storage.config)) {
       const mcapCfg = p.storage.config;
       const profile = mcapCfg.profile ?? 'ros2';
       if (profile !== 'ros2' && profile !== 'generic') {

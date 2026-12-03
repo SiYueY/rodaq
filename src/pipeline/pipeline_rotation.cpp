@@ -331,7 +331,11 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
             if (!work.ok()) {
                 return work.status();
             }
-            data_work = work.value();
+            {
+                std::lock_guard<std::mutex> lock(segments);
+                pending_commit_bytes.reset();
+                data_work = work.value();
+            }
         }
         const auto work = data_work.load();
         if (facts.unknown != 0 || facts.written == 0) {

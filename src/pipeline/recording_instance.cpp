@@ -462,6 +462,17 @@ Result<void> RecordingInstance::wait_ready(
 
 Result<void> RecordingInstance::establish_control_fence(
     std::optional<std::uint64_t> monotonic_ns) noexcept {
+    // Sample outside structural locks. Only the first fence owns the closing instant.
+    if (!monotonic_ns && !gate.admission_fenced() && gate.ever_opened()) {
+        try {
+            const auto sample = sample_();
+            if (sample.ok()) {
+                monotonic_ns = sample.value().monotonic_ns;
+            }
+        } catch (...) {
+            // Close admission regardless; the missing boundary must remain unknown.
+        }
+    }
     Result<void> result;
     {
         std::lock_guard<std::mutex> timeline(timeline_mutex_);
@@ -491,10 +502,13 @@ Result<std::optional<std::uint64_t>> RecordingInstance::recording_time_boundary(
     if (!state.control_fence) {
         return Status(StatusCode::Unavailable, {});
     }
-    if (fenced_monotonic_ && *fenced_monotonic_ < opened_monotonic_) {
+    if (!fenced_monotonic_) {
+        return Status(StatusCode::Unavailable, "Task retention closing time is unverified");
+    }
+    if (*fenced_monotonic_ < opened_monotonic_) {
         return Status(StatusCode::DataLoss, {});
     }
-    const auto elapsed = fenced_monotonic_ ? *fenced_monotonic_ - opened_monotonic_ : 0;
+    const auto elapsed = *fenced_monotonic_ - opened_monotonic_;
     if (elapsed > std::numeric_limits<std::uint64_t>::max() - recording_base_) {
         return Status(StatusCode::ResourceExhausted, {});
     }

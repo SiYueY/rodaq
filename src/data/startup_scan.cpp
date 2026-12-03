@@ -390,7 +390,7 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
                 continue;
             }
             const auto& version = parsed.value().at("format_version").get_ref<const std::string&>();
-            if (version != "2.0") {
+            if (version != "3.0") {
                 std::string safe_version;
                 safe_version.reserve(std::min<std::size_t>(version.size(), 64));
                 for (const unsigned char ch : version) {
@@ -402,7 +402,7 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
                 const std::string msg =
                     "Startup scan aborted: incompatible Data manifest format_version '" +
                     safe_version + "' in segment " + name +
-                    " (expected '2.0'); existing volume data left untouched. Select a new volume "
+                    " (expected '3.0'); existing volume data left untouched. Select a new volume "
                     "or back up and re-initialize.";
                 logging::write(logging::Level::Error, {}, msg);
                 return Status(StatusCode::Unavailable, msg);

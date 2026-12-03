@@ -62,22 +62,29 @@ const { t } = useI18n();
             <td class="num">
               {{ formatDecimalCount(p.queue.records) }} ·
               {{ formatIecBytes(p.queue.bytes) }} ·
-              HWM {{ formatDecimalCount(p.queue.high_watermark_records) }} ·
+              HWM {{ formatDecimalCount(p.queue.high_watermark_records) }} /
+              {{ formatIecBytes(p.queue.high_watermark_bytes) }} ·
               {{ formatDurationMs(p.queue.oldest_age_ms) }}
             </td>
             <td class="num">
               <div>{{ formatRatePerSec(p.writer.logical_bytes_per_second, 'B/s') }}</div>
+              <div>{{ t('runtime.pendingRecords') }}: {{ formatDecimalCount(p.writer.pending_records) }}</div>
               <div class="muted">{{ formatTimestampUtc(p.writer.last_progress_at) }}</div>
             </td>
             <td class="num">
               <div>{{ formatRatePerSec(p.storage.physical_bytes_per_second, 'B/s') }}</div>
+              <div>{{ t('runtime.pendingBytes') }}: {{ formatIecBytes(p.storage.pending_bytes) }}</div>
               <div class="muted">{{ formatTimestampUtc(p.storage.last_progress_at) }}</div>
             </td>
             <td class="num">
-              <div>{{ formatDurationMs(p.commit.lag_ms) }}</div>
+              <div>{{ formatDurationMs(p.commit.lag_ms) }} · {{ formatRatePerSec(p.commit.durable_bytes_per_second, 'B/s') }}</div>
+              <div>{{ t('runtime.pendingBytes') }}: {{ formatIecBytes(p.commit.pending_bytes) }}</div>
+              <div class="muted">{{ formatTimestampUtc(p.commit.last_progress_at) }}</div>
               <div class="muted">
                 {{
-                  p.commit.pending_segments !== 0
+                  p.commit.pending_segments === null
+                    ? '—'
+                    : p.commit.pending_segments !== 0
                     ? t('runtime.sealedPending', { count: p.commit.pending_segments })
                     : t('runtime.zeroPending')
                 }}

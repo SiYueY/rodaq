@@ -92,6 +92,7 @@ export default {
     pipelinesTitle: 'Pipelines (Receive → Admission → Queue/Writer/Storage → Commit)',
     noPipelines: 'No pipeline runtime published yet.', pipeline: 'Pipeline', conditionGate: 'Condition / Gate',
     recvRate: 'Recv Rate', acceptedRejected: 'Accepted / Rejected', queue: 'Queue (Rec / Bytes / HWM / Age)',
+    pendingRecords: 'Pending records', pendingBytes: 'Pending bytes',
     writerLogical: 'Writer Logical', storagePhysical: 'Storage Physical', commitLagPending: 'Commit Lag / Pending',
     lastCommittedData: 'Last Committed Data', viewSort: 'View sort:', serverIdentityOrder: 'Server identity order',
     nameClient: 'Name (client view)', rateClient: 'Receive Hz (client view)',
@@ -131,6 +132,7 @@ export default {
     noSelection: 'No data selected',
   },
   system: {
+    pendingDeletes: 'Pending deletion (still charged)',
     title: 'System & Capabilities', refreshRuntime: 'Refresh Runtime', refreshCapabilities: 'Refresh Capabilities',
     runtimeError: 'System Runtime Error', runtimeHealth: 'Runtime Health', serverCore: 'Server / Core',
     captured: 'Captured: {time}', resourcesBacklog: 'Process Resources & Backlog', cpuCores: 'CPU Cores',
@@ -165,6 +167,7 @@ export default {
   },
   notFound: { title: 'Page Not Found', body: 'The requested console route does not exist.' },
   editor: {
+    noBackend: 'No installed and allowed Acquisition/Storage Backend is available. A Task cannot be created.',
     messageType: 'Message type (optional)', messageTypeHint: 'Leave blank for discovery; explicit type with entry_ready allows startup before a publisher.',
     createTitle: 'Create Task', configureTitle: 'Configure Task {taskId}', loadFailed: 'Failed to Load Active Config',
     submissionFailed: 'Submission Failed', conflictTitle: 'Control Generation Conflict (409)',
@@ -198,6 +201,10 @@ export default {
     acquisitionConfigObject: 'Acquisition config must be a JSON object', storageConfigObject: 'Storage config must be a JSON object', invalidJson: 'Invalid JSON',
   },
   validation: {
+    ros2Threads: 'Executor threads must be an integer from 1 to 8.',
+    ros2PollInterval: 'Polling duration requires a canonical positive decimal string in ns/us/ms/s, at most 60 seconds.',
+    ros2Depth: 'QoS depth requires a canonical decimal string from 1 to 1000000.',
+
     formatVersion: 'format_version must be 1.0', taskName: 'Task name must be <= 128 UTF-8 bytes',
     segmentBound: 'At least one positive segment bound (max_duration_ms or max_physical_bytes) is required',
     retentionMode: 'retention_policy.mode must be keep_all or rolling',

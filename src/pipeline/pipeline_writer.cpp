@@ -46,6 +46,7 @@ Result<std::unique_ptr<PipelineWriter>> PipelineWriter::prepare(
             writer->fail(prepared.status().code());
             return prepared.status();
         }
+        writer->progress_.available = true;
         return writer;
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
@@ -59,18 +60,58 @@ void PipelineWriter::fail(StatusCode failure) noexcept {
     (void)gate_.establish_control_fence(instance_);
 }
 
+WriterProgress PipelineWriter::progress() const {
+    std::lock_guard<std::mutex> lock(progress_mutex_);
+    return progress_;
+}
+
 Result<void> PipelineWriter::observe_usage(RecordingSegment& segment) {
     auto usage = storage_.segment_usage();
     if (!usage.ok()) {
+        {
+            std::lock_guard<std::mutex> lock(progress_mutex_);
+            progress_.physical_observed = false;
+        }
         segment.invalidate_usage();
         fail(usage.status().code());
         return usage.status();
     }
     auto observed = segment.observe_usage(usage.value());
     if (!observed.ok()) {
+        {
+            std::lock_guard<std::mutex> lock(progress_mutex_);
+            progress_.physical_observed = false;
+        }
         fail(observed.status().code());
+        return observed;
     }
+    observe_physical_progress(segment.metadata.segment_id(), usage.value().physical_bytes);
     return observed;
+}
+
+void PipelineWriter::observe_physical_progress(std::uint64_t id, std::uint64_t bytes) {
+    if (observed_segment_ != id) {
+        observed_segment_ = id;
+        observed_segment_bytes_ = 0;
+    }
+    const auto delta = bytes >= observed_segment_bytes_ ? bytes - observed_segment_bytes_ : 0;
+    const auto sample = time::sample_clocks();
+    {
+        std::lock_guard<std::mutex> lock(progress_mutex_);
+        if (bytes < observed_segment_bytes_ ||
+            delta > std::numeric_limits<std::uint64_t>::max() - progress_.physical_bytes) {
+            progress_.available = false;
+            progress_.physical_observed = false;
+            return;
+        }
+        progress_.physical_bytes += delta;
+        progress_.physical_observed = progress_.available;
+        if (delta != 0 && sample.ok()) {
+            progress_.storage_last_progress =
+                WallTime{std::chrono::nanoseconds{sample.value().realtime_ns}};
+        }
+    }
+    observed_segment_bytes_ = bytes;
 }
 
 Result<void> PipelineWriter::prepare_descriptor(
@@ -170,6 +211,19 @@ Result<void> PipelineWriter::settle(WriterStep& progress, std::uint32_t prefix, 
         }
         if (kind == RecordSettlementKind::Written) {
             ++progress.written;
+            const auto sample = time::sample_clocks();
+            std::lock_guard<std::mutex> lock(progress_mutex_);
+            const auto bytes = batch_[index].payload.size();
+            if (bytes >
+                std::numeric_limits<std::uint64_t>::max() - progress_.written_logical_bytes) {
+                progress_.available = false;
+            } else {
+                progress_.written_logical_bytes += bytes;
+            }
+            if (sample.ok()) {
+                progress_.writer_last_progress =
+                    WallTime{std::chrono::nanoseconds{sample.value().realtime_ns}};
+            }
         } else if (kind == RecordSettlementKind::Unknown) {
             ++progress.unknown;
         } else {
@@ -291,6 +345,7 @@ Result<storage::SegmentSealResult> PipelineWriter::seal(
         fail(StatusCode::DataLoss);
         return Status(StatusCode::DataLoss, {});
     }
+    observe_physical_progress(segment->metadata.segment_id(), sealed.value().total_physical_bytes);
     active_.reset();
     seal_attempted_ = false;
     return sealed;

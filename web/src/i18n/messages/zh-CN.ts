@@ -83,6 +83,7 @@ export default {
     pipelinesTitle: 'Pipelines（接收 → Admission → Queue/Writer/Storage → Commit）',
     noPipelines: '尚未发布 Pipeline 运行时信息。', pipeline: 'Pipeline', conditionGate: '状态 / Gate',
     recvRate: '接收速率', acceptedRejected: '接纳 / 拒绝', queue: '队列（记录 / 字节 / HWM / Age）',
+    pendingRecords: '待写记录', pendingBytes: '待写字节',
     writerLogical: 'Writer 逻辑量', storagePhysical: 'Storage 物理量', commitLagPending: '提交延迟 / Pending',
     lastCommittedData: '最后提交数据', viewSort: '视图排序：', serverIdentityOrder: 'Server 标识顺序',
     nameClient: '名称（客户端视图）', rateClient: '接收 Hz（客户端视图）', noStreams: '尚未发布 Stream。',
@@ -117,6 +118,7 @@ export default {
     endedEarly: '数据在达到声明大小前结束。', noSelection: '尚未选择数据',
   },
   system: {
+    pendingDeletes: '待删除（仍计费）',
     title: '系统与能力', refreshRuntime: '刷新运行状态', refreshCapabilities: '刷新能力', runtimeError: '系统运行时错误',
     runtimeHealth: '运行健康状态', serverCore: 'Server / Core', captured: '采样时间：{time}',
     resourcesBacklog: '进程资源与积压', cpuCores: 'CPU 核', threads: '线程', downloads: '下载',
@@ -150,6 +152,7 @@ export default {
   },
   notFound: { title: '页面不存在', body: '请求的控制台路由不存在。' },
   editor: {
+    noBackend: '没有可用且获准的 Acquisition/Storage Backend，当前无法创建任务。',
     messageType: '消息类型（可选）', messageTypeHint: '留空时自动发现；显式类型配合 entry_ready 可先于发布者启动。',
     createTitle: '创建任务', configureTitle: '配置任务 {taskId}', loadFailed: '加载当前配置失败',
     submissionFailed: '提交失败', conflictTitle: '控制 Generation 冲突（409）',
@@ -181,6 +184,10 @@ export default {
     acquisitionConfigObject: 'Acquisition 配置必须是 JSON 对象', storageConfigObject: 'Storage 配置必须是 JSON 对象', invalidJson: '无效 JSON',
   },
   validation: {
+    ros2Threads: 'Executor 线程数必须是 1 至 8 的整数。',
+    ros2PollInterval: '轮询时长须使用规范的正十进制字符串和 ns/us/ms/s 单位，最大 60 秒。',
+    ros2Depth: 'QoS depth 须使用 1 至 1000000 的规范十进制字符串。',
+
     formatVersion: 'format_version 必须为 1.0', taskName: '任务名称必须不超过 128 UTF-8 字节',
     segmentBound: 'max_duration_ms 或 max_physical_bytes 至少需要一个正数限制',
     retentionMode: 'retention_policy.mode 必须是 keep_all 或 rolling',

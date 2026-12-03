@@ -100,7 +100,7 @@ TEST(ServerConfigTest, LocalDefaultsInitializeOrReuseWithoutResettingPartialData
     write_file(prefix / "share/rodaq/web/index.html", "<html></html>");
     write_file(
         prefix / "share/rodaq/web/web_manifest.json",
-        R"({"web_build_id":"test","api_major":2,"api_minor_min":0})");
+        R"({"web_build_id":"test","api_major":3,"api_minor_min":0})");
     fs::create_directories(prefix / "lib/rodaq/plugins");
     auto initial = make_local_deployment(prefix, data, 18080);
     ASSERT_TRUE(initial.ok()) << initial.status().message();
@@ -541,7 +541,7 @@ TEST(StaticAssetServiceTest, EnforcesManifestMajorCachePolicyAndNeverFallbacksAp
     write_file(dir.path / "assets/app.abc123.js", "console.log('ok');");
     write_file(
         dir.path / "web_manifest.json",
-        R"({"web_build_id":"build-1","api_major":2,"api_minor_min":0})");
+        R"({"web_build_id":"build-1","api_major":3,"api_minor_min":0})");
 
     const auto svc = StaticAssetService::create(dir.path, kApiMajor);
     EXPECT_TRUE(svc.usable());
@@ -656,6 +656,42 @@ TEST(ServerAppTest, SharedStartupLatchSurvivesLateAdviceAfterWaiterExitAndQuiesc
     EXPECT_TRUE(app.quiescent());
     EXPECT_TRUE(app.shutdown(std::chrono::steady_clock::now() + 1s).ok());
     EXPECT_TRUE(app.quiescent());
+}
+
+TEST(RuntimeDtoTest, ProjectsActualStageFactsAndPreservesUnknown) {
+    rodaq::TaskRuntimeSnapshot runtime;
+    rodaq::PipelineRuntimeSnapshot row;
+    row.pipeline_id = 1;
+    row.facts.emplace();
+    auto& facts = *row.facts;
+    facts.queued_records = 0;
+    facts.queue_high_water_records = 12;
+    facts.queue_high_water_bytes = 8192;
+    facts.writer_logical_bytes_per_second = 3.0;
+    facts.storage_physical_bytes_per_second = 5.0;
+    facts.durable_bytes_per_second = 7.0;
+    facts.pending_commit_bytes = 99;
+    runtime.pipelines.push_back(row);
+    const auto dto = serialize_task_runtime(runtime)["pipelines"][0];
+    EXPECT_EQ(dto["queue"]["records"], 0);
+    EXPECT_EQ(dto["queue"]["high_watermark_records"], 12);
+    EXPECT_EQ(dto["writer"]["logical_bytes_per_second"], 3.0);
+    EXPECT_EQ(dto["storage"]["physical_bytes_per_second"], 5.0);
+    EXPECT_TRUE(dto["storage"]["pending_bytes"].is_null());
+    EXPECT_EQ(dto["commit"]["durable_bytes_per_second"], 7.0);
+    EXPECT_EQ(dto["commit"]["pending_bytes"], 99);
+    EXPECT_TRUE(dto["received"]["records_per_second"].is_null());
+    runtime.pipelines[0].facts.reset();
+    const auto missing = serialize_task_runtime(runtime)["pipelines"][0];
+    EXPECT_TRUE(missing["writer"]["logical_bytes_per_second"].is_null());
+    EXPECT_TRUE(missing["queue"]["high_watermark_records"].is_null());
+    EXPECT_TRUE(missing["queue"]["records"].is_null());
+    EXPECT_TRUE(missing["writer"]["pending_records"].is_null());
+    EXPECT_TRUE(missing["commit"]["pending_bytes"].is_null());
+    runtime.pipelines[0].facts.emplace();
+    runtime.pipelines[0].facts->writer_logical_bytes_per_second = 0.0;
+    EXPECT_EQ(
+        serialize_task_runtime(runtime)["pipelines"][0]["writer"]["logical_bytes_per_second"], 0.0);
 }
 
 }  // namespace

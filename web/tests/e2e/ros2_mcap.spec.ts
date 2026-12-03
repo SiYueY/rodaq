@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
-const BUILD_DIR = path.join(REPO_ROOT, 'build/s1');
+const BUILD_DIR = process.env.RODAQ_BUILD_DIR ?? path.join(REPO_ROOT, 'build/s1');
 const WEB_DIST = path.resolve(HERE, '../../dist');
-const ROS_DOMAIN_ID = 47;
+const ROS_DOMAIN_ID = Number(process.env.RODAQ_ROS2_TEST_DOMAIN_ID ?? '47');
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -61,7 +61,7 @@ async function waitForServerReady(baseUrl: string, getLogs: () => string): Promi
   while (Date.now() < deadline) {
     try {
       const res = await fetch(`${baseUrl}/api/system`, {
-        headers: { 'RoDAQ-API-Version': '2.0' },
+        headers: { 'RoDAQ-API-Version': '3.0' },
       });
       if (res.ok) {
         const body = (await res.json()) as { data?: { server_phase?: string } };

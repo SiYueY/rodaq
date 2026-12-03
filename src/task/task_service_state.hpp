@@ -112,6 +112,11 @@ struct TaskEntry {
     ControlGeneration control_generation{1};
     std::uint64_t snapshot_sequence{1};
     std::uint64_t recording_base_ns{0};
+    std::uint64_t committed_recording_end_ns{0};
+    bool retention_baseline_verified{true};
+    std::condition_variable maintenance_settled;
+    std::uint64_t maintenance_generation{0};
+    bool maintenance_active{false};
     std::optional<OperationSnapshot> current_operation;
     OperationRegistry operations;
     std::shared_ptr<RunExecution> execution;
@@ -125,6 +130,12 @@ struct TaskEntry {
 
     explicit TaskEntry(HistoryPolicy history) : operations(history) {}
 };
+
+inline bool wait_maintenance(TaskEntry& entry, std::chrono::steady_clock::time_point deadline) {
+    std::unique_lock<std::mutex> lock(entry.control_mutex);
+    return entry.maintenance_settled.wait_until(
+        lock, deadline, [&] { return !entry.maintenance_active; });
+}
 
 Result<std::shared_ptr<const PublishedTask>> make_task_publication(
     const TaskEntry& entry, std::shared_ptr<const TaskConfig> config, std::uint64_t sequence,
@@ -166,8 +177,7 @@ struct TaskService::State : std::enable_shared_from_this<TaskService::State> {
     void start_close(
         const std::shared_ptr<task::TaskEntry>& entry,
         const std::shared_ptr<task::RunExecution>& execution,
-        std::optional<OperationId> operation_id, ControlGeneration generation, bool is_pause,
-        bool process_drain, bool internal_cleanup) noexcept;
+        std::optional<OperationId> operation_id, ControlGeneration generation) noexcept;
     void start_reset(
         const std::shared_ptr<task::TaskEntry>& entry, OperationId operation_id,
         ControlGeneration generation) noexcept;

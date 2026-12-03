@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <vector>
 
@@ -13,6 +14,15 @@
 #include "recording_segment.hpp"
 
 namespace rodaq::pipeline {
+
+struct WriterProgress {
+    bool available{false};
+    std::uint64_t written_logical_bytes{0};
+    std::uint64_t physical_bytes{0};
+    bool physical_observed{false};
+    std::optional<WallTime> writer_last_progress;
+    std::optional<WallTime> storage_last_progress;
+};
 
 struct WriterStep {
     StatusCode failure{StatusCode::Ok};
@@ -41,6 +51,7 @@ public:
     Result<storage::SegmentSealResult> seal(
         std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
     Result<void> quiesce(plugin::Deadline deadline);
+    WriterProgress progress() const;
 
 private:
     PipelineWriter(
@@ -49,6 +60,7 @@ private:
         InstanceId instance) noexcept;
     Result<void> open(std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
     Result<void> observe_usage(RecordingSegment& segment);
+    void observe_physical_progress(std::uint64_t segment_id, std::uint64_t bytes);
     void fail(StatusCode failure) noexcept;
     Result<void> settle(WriterStep& progress, std::uint32_t prefix, bool unknown);
 
@@ -65,6 +77,10 @@ private:
     StatusCode failure_{StatusCode::Ok};
     bool seal_attempted_{false};
     bool quiescent_{false};
+    mutable std::mutex progress_mutex_;
+    WriterProgress progress_;
+    std::uint64_t observed_segment_{0};
+    std::uint64_t observed_segment_bytes_{0};
 };
 
 }  // namespace rodaq::pipeline

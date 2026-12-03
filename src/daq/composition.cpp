@@ -282,6 +282,10 @@ struct Composition::State {
     std::unique_ptr<TaskService> tasks;
     std::unique_ptr<SystemService> system;
     std::vector<std::shared_ptr<ExecutionLane>> lanes;
+    std::shared_ptr<ExecutionLane> probe_lane;
+    std::shared_ptr<ExecutionLane> maintenance_lane;
+    std::atomic<bool> probe_active{false};
+    std::atomic<bool> probe_failed{false};
     std::mutex lifecycle;
     std::mutex observation;
     bool started{false};
@@ -290,11 +294,63 @@ struct Composition::State {
     bool stopped{false};
     std::atomic<std::uint64_t> last_total_bytes{0};
 
+    Result<void> probe_space() {
+        const auto& o = resources->options;
+        const auto fail = [&](Status status) -> Result<void> {
+            o.capacity->invalidate_space_sample();
+            probe_failed.store(true, std::memory_order_release);
+            return status;
+        };
+        try {
+            if (deployment_lease) {
+                auto verified = deployment_lease->verify();
+                if (!verified.ok()) {
+                    return fail(verified.status());
+                }
+            }
+            auto sample = o.sample();
+            if (!sample.ok()) {
+                return fail(sample.status());
+            }
+            auto probe = o.capacity->begin_space_sample(sample.value().monotonic_ns);
+            if (!probe.ok()) {
+                return fail(probe.status());
+            }
+            auto stats = o.space_probe ? o.space_probe() : o.volume->space_stats();
+            auto completed = o.sample();
+            if (!stats.ok()) {
+                return fail(stats.status());
+            }
+            if (!completed.ok()) {
+                return fail(completed.status());
+            }
+            if (stopping.load(std::memory_order_acquire)) {
+                return fail(Status(StatusCode::InvalidState, {}));
+            }
+            auto updated = o.capacity->finish_space_sample(
+                probe.value(), stats.value().available_bytes, completed.value().monotonic_ns);
+            if (!updated.ok()) {
+                return fail(updated.status());
+            }
+            last_total_bytes.store(stats.value().total_bytes, std::memory_order_release);
+            probe_failed.store(false, std::memory_order_release);
+            return {};
+        } catch (...) {
+            return fail(Status(StatusCode::Internal, "Volume probe failed"));
+        }
+    }
+
     ~State() noexcept {
         if (started && !stopped) {
             std::terminate();
         }
         if (!started) {
+            if (probe_lane) {
+                (void)probe_lane->shutdown(std::chrono::steady_clock::now());
+            }
+            if (maintenance_lane) {
+                (void)maintenance_lane->shutdown(std::chrono::steady_clock::now());
+            }
             for (const auto& lane : lanes) {
                 (void)lane->shutdown(std::chrono::steady_clock::now());
             }
@@ -325,6 +381,9 @@ void Composition::publish_system_observation(
         obs.backlog.commit_items = std::max<std::uint64_t>(
             cap.commit_slots, static_cast<std::uint64_t>(cat.commit_inflight));
         obs.backlog.commit_bytes = cap.commit_bytes;
+        obs.backlog.pending_deletes = cat.pending_deletes;
+        obs.backlog.pending_delete_bytes = cat.pending_delete_bytes;
+        obs.backlog.delete_failure = cat.delete_failure;
         if (!state_->system->refresh(obs).ok()) {
             state_->system->mark_observation_degraded();
         }
@@ -414,6 +473,7 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
         catalog.max_data = o.settings.max_data_per_volume;
         catalog.durability = o.settings.durability;
         catalog.manifest = catalog_manifest_limits(o.settings);
+        catalog.delete_faults = o.delete_faults;
         auto index = data::DataCatalog::create(std::move(catalog));
         if (!index.ok()) {
             return index.status();
@@ -432,6 +492,17 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
         task::ServiceOptions service;
         service.root = o.task_root;
         service.plugin_manager = o.plugins;
+        auto probe_lane = ExecutionLane::create(1, 1);
+        if (!probe_lane.ok()) {
+            return probe_lane.status();
+        }
+        state->probe_lane = std::move(probe_lane.value());
+        // One active frame per Task; workers partition slow maintenance from healthy Tasks.
+        auto maintenance_lane = ExecutionLane::create(o.settings.max_tasks, o.settings.max_tasks);
+        if (!maintenance_lane.ok()) {
+            return maintenance_lane.status();
+        }
+        state->maintenance_lane = std::move(maintenance_lane.value());
         service.create_lane = state->lanes[0];
         service.control_lane = state->lanes[1];
         service.max_tasks = o.settings.max_tasks;
@@ -444,10 +515,15 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
                 {profile.name, profile.storage.max_segment_physical_bytes});
         }
         auto execution = std::make_shared<task::RunExecutionOptions>();
+        execution->data.recording_end = [catalog = state->catalog](TaskId task) {
+            return catalog->recording_end(task);
+        };
         execution->sample = o.sample;
         execution->preparation_lane = state->lanes[2];
         execution->cleanup_lane = state->lanes[3];
         execution->pipeline_cleanup_lane = state->lanes[4];
+        execution->maintenance_lane = state->maintenance_lane;
+        execution->retention_catalog = state->catalog;
         execution->native_timeout = o.settings.native_timeout;
         execution->resolve = [resources = std::shared_ptr<const RunResources>(state->resources)](
                                  TaskId task_id, std::string_view config_version,
@@ -502,6 +578,10 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
         state->system = std::move(system.value());
 
         auto composition = std::unique_ptr<Composition>(new Composition(std::move(state)));
+        auto initial_probe = composition->state_->probe_space();
+        if (!initial_probe.ok()) {
+            return initial_probe.status();
+        }
         auto observed = composition->observe();
         if (!observed.ok()) {
             return observed.status();
@@ -535,84 +615,60 @@ Result<void> Composition::observe() {
         return Status(StatusCode::InvalidState, {});
     }
     const auto& o = state_->resources->options;
-    if (state_->deployment_lease) {
-        auto verified = state_->deployment_lease->verify();
-        if (!verified.ok()) {
-            (void)state_->tasks->refresh_execution_facts(true);
-            publish_system_observation(
-                {}, state_->last_total_bytes.load(std::memory_order_acquire), true);
-            return verified.status();
+    // Observation reads cached facts only. Slow filesystem work owns a separate lane.
+    if (state_->started && !state_->probe_active.exchange(true, std::memory_order_acq_rel)) {
+        struct ProbeJob final : Work {
+            State* owner;
+            explicit ProbeJob(State* state) : owner(state) {}
+            void run() noexcept override {
+                (void)owner->probe_space();
+                owner->probe_active.store(false, std::memory_order_release);
+            }
+        };
+        try {
+            auto submitted = state_->probe_lane->submit(std::make_shared<ProbeJob>(state_.get()));
+            if (!submitted.ok()) {
+                state_->probe_active.store(false, std::memory_order_release);
+            }
+        } catch (...) {
+            state_->probe_active.store(false, std::memory_order_release);
+            return Status(StatusCode::ResourceExhausted, {});
         }
     }
-    auto sample = o.sample();
-    if (state_->stopping.load(std::memory_order_acquire)) {
-        return Status(StatusCode::InvalidState, {});
-    }
-    if (!sample.ok()) {
-        o.capacity->invalidate_space_sample();
-        (void)state_->tasks->refresh_execution_facts(true);
-        (void)state_->tasks->reconcile_volume(data::VolumeSpaceCondition::Unknown, 0);
-        publish_system_observation(
-            {}, state_->last_total_bytes.load(std::memory_order_acquire), true);
-        return sample.status();
-    }
-    auto probe = o.capacity->begin_space_sample(sample.value().monotonic_ns);
-    if (!probe.ok()) {
-        return probe.status();
-    }
-    auto stats = o.volume->space_stats();
     auto completed = o.sample();
-    if (state_->stopping.load(std::memory_order_acquire)) {
-        o.capacity->invalidate_space_sample();
-        return Status(StatusCode::InvalidState, {});
+    if (!completed.ok()) {
+        return completed.status();
     }
-    if (!stats.ok() || !completed.ok()) {
-        o.capacity->invalidate_space_sample();
-        (void)state_->tasks->refresh_execution_facts(true);
-        (void)state_->tasks->reconcile_volume(
-            data::VolumeSpaceCondition::Unknown, sample.value().monotonic_ns);
-        publish_system_observation(
-            {}, state_->last_total_bytes.load(std::memory_order_acquire), true);
-        return !stats.ok() ? stats.status() : completed.status();
-    }
-    state_->last_total_bytes.store(stats.value().total_bytes, std::memory_order_release);
-    auto updated = o.capacity->finish_space_sample(
-        probe.value(), stats.value().available_bytes, completed.value().monotonic_ns);
-    if (!updated.ok()) {
-        o.capacity->invalidate_space_sample();
-        (void)state_->tasks->refresh_execution_facts(true, completed.value().monotonic_ns);
-        (void)state_->tasks->reconcile_volume(
-            data::VolumeSpaceCondition::Unknown, completed.value().monotonic_ns);
-        publish_system_observation({}, stats.value().total_bytes, true);
-        return updated.status();
-    }
+    const auto total_bytes = state_->last_total_bytes.load(std::memory_order_acquire);
     const auto space = o.capacity->space_snapshot(completed.value().monotonic_ns);
-    const bool protect = space.condition != data::VolumeSpaceCondition::Normal &&
-                         space.condition != data::VolumeSpaceCondition::Low;
+    const bool protect = state_->probe_failed.load(std::memory_order_acquire) ||
+                         (space.condition != data::VolumeSpaceCondition::Normal &&
+                          space.condition != data::VolumeSpaceCondition::Low);
     auto refreshed =
         state_->tasks->refresh_execution_facts(protect, completed.value().monotonic_ns);
     if (!refreshed.ok()) {
-        publish_system_observation(space, stats.value().total_bytes, true);
+        publish_system_observation(space, total_bytes, true);
         return refreshed.status();
     }
     auto cleanup = state_->tasks->drain_shutdown(true);
     if (!cleanup.ok()) {
-        publish_system_observation(space, stats.value().total_bytes, false);
+        publish_system_observation(space, total_bytes, false);
         return cleanup.status();
     }
     auto recovery =
         state_->tasks->reconcile_volume(space.condition, completed.value().monotonic_ns);
     if (!recovery.ok()) {
-        publish_system_observation(space, stats.value().total_bytes, false);
+        publish_system_observation(space, total_bytes, false);
         return recovery.status();
     }
     auto rotated = state_->tasks->schedule_rotation(completed.value().monotonic_ns);
     if (!rotated.ok()) {
-        publish_system_observation(space, stats.value().total_bytes, false);
+        publish_system_observation(space, total_bytes, false);
         return rotated.status();
     }
-    auto retained = state_->tasks->apply_retention(*state_->catalog);
-    publish_system_observation(space, stats.value().total_bytes, false);
+    auto retained =
+        state_->started ? state_->tasks->apply_retention(*state_->catalog) : Result<void>{};
+    publish_system_observation(space, total_bytes, false);
     return retained;
 }
 
@@ -629,6 +685,14 @@ Result<void> Composition::shutdown(std::chrono::steady_clock::time_point deadlin
         return closed.status();
     }
     state_->catalog->cancel_readers();
+    auto probes = state_->probe_lane->shutdown(deadline);
+    if (!probes.ok()) {
+        return probes.status();
+    }
+    auto maintenance = state_->maintenance_lane->shutdown(deadline);
+    if (!maintenance.ok()) {
+        return maintenance.status();
+    }
     // Initiate drain/seal/commit BEFORE waiting on global Create/Control idle (IC-T03).
     auto draining = state_->tasks->drain_shutdown();
     const Status initial_drain = draining.ok() ? Status{} : draining.status();

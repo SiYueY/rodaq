@@ -64,13 +64,15 @@ const SAMPLE_CAPS: CapabilitiesData = {
 };
 
 describe('Task Editor supported-plugin table & simplified Portable TaskConfig (WEB-E2E-002/013)', () => {
-  it('gates official ROS 2 and MCAP editors strictly on exact plugin_id + plugin_version', () => {
-    expect(isOfficialRos2EditorSupported(OFFICIAL_ROS2_PLUGIN_ID, '1.0.0')).toBe(true);
-    expect(isOfficialRos2EditorSupported(OFFICIAL_ROS2_PLUGIN_ID, '2.0.0')).toBe(false);
-    expect(isOfficialRos2EditorSupported('other.plugin', '1.0.0')).toBe(false);
+  it('gates official ROS 2 and MCAP editors strictly on exact plugin_id + plugin_version + private format_version', () => {
+    expect(isOfficialRos2EditorSupported(OFFICIAL_ROS2_PLUGIN_ID, '1.0.0', { format_version: '2.0' })).toBe(true);
+    expect(isOfficialRos2EditorSupported(OFFICIAL_ROS2_PLUGIN_ID, '2.0.0', { format_version: '2.0' })).toBe(false);
+    expect(isOfficialRos2EditorSupported('other.plugin', '1.0.0', { format_version: '2.0' })).toBe(false);
 
-    expect(isOfficialMcapEditorSupported(OFFICIAL_MCAP_PLUGIN_ID, '1.0.0')).toBe(true);
-    expect(isOfficialMcapEditorSupported(OFFICIAL_MCAP_PLUGIN_ID, '1.1.0')).toBe(false);
+    expect(isOfficialMcapEditorSupported(OFFICIAL_MCAP_PLUGIN_ID, '1.0.0', { format_version: '1.0' })).toBe(true);
+    expect(isOfficialMcapEditorSupported(OFFICIAL_MCAP_PLUGIN_ID, '1.1.0', { format_version: '1.0' })).toBe(false);
+    expect(isOfficialRos2EditorSupported(OFFICIAL_ROS2_PLUGIN_ID, '1.0.0', { format_version: '1.0' })).toBe(false);
+    expect(isOfficialMcapEditorSupported(OFFICIAL_MCAP_PLUGIN_ID, '1.0.0', { format_version: '2.0' })).toBe(false);
 
     const mcapDefault = buildQualifiedMcapConfig();
     expect(mcapDefault.format_version).toBe('1.0');
@@ -85,7 +87,44 @@ describe('Task Editor supported-plugin table & simplified Portable TaskConfig (W
     const mcapDistro = buildQualifiedMcapConfig('ros2', 'humble');
     expect(mcapDistro.ros_distro).toBe('humble');
 
-    expect(buildDefaultRos2Config(['cam']).format_version).toBe('1.0');
+    expect(buildDefaultRos2Config(['cam']).format_version).toBe('2.0');
+  });
+
+  it('does not invent Backend IDs or third-party private fields', () => {
+    expect(createDefaultTaskDraft(null).pipelines).toEqual([]);
+    expect(createDefaultTaskDraft({ ...SAMPLE_CAPS, backends: [] }).pipelines).toEqual([]);
+    const thirdParty = { ...SAMPLE_CAPS, backends: SAMPLE_CAPS.backends.map(b => ({ ...b, plugin_id: `third.${b.role}` })) };
+    const draft = createDefaultTaskDraft(thirdParty);
+    expect(draft.pipelines[0].acquisition.config).toEqual({});
+    expect(draft.pipelines[0].storage.config).toEqual({});
+  });
+
+  it('preserves unknown private versions and unrecognized content through serialization', () => {
+    const draft = createDefaultTaskDraft(SAMPLE_CAPS);
+    const opaque = { format_version: '99.0', future: { fields: [true, null, 'untouched'] } };
+    draft.pipelines[0].acquisition.config = opaque;
+    draft.pipelines[0].storage.config = { ...opaque, vendor: 'storage' };
+    const encoded = JSON.parse(serializePortableConfig(draft)) as PortableTaskConfig;
+    expect(encoded.pipelines[0].acquisition.config).toEqual(opaque);
+    expect(encoded.pipelines[0].storage.config).toEqual({ ...opaque, vendor: 'storage' });
+  });
+
+  it('uses the same thread, decimal and duration boundaries as ROS 2 Schema/Parser', () => {
+    const draft = createDefaultTaskDraft(SAMPLE_CAPS);
+    for (const threads of [0, 1, 8, 9]) {
+      draft.pipelines[0].acquisition.config.executor_threads = threads;
+      expect(validateTaskDraft(draft, SAMPLE_CAPS).some(i => i.path.endsWith('/executor_threads'))).toBe(threads === 0 || threads === 9);
+    }
+    draft.pipelines[0].acquisition.config.executor_threads = 2;
+    for (const depth of ['1', '1000000', '0', '01', '+1', '1\n', '1000001', 10]) {
+      const ros2 = draft.pipelines[0].acquisition.config;
+      (ros2.streams as { qos: { depth: unknown } }[])[0].qos.depth = depth;
+      expect(validateTaskDraft(draft, SAMPLE_CAPS).some(i => i.path.endsWith('/depth'))).toBe(!['1', '1000000'].includes(depth as string));
+    }
+    for (const interval of [{value:'60',unit:'s'}, {value:'60001',unit:'ms'}, {value:500,unit:'ms'}, {value:'01',unit:'ns'}]) {
+      draft.pipelines[0].acquisition.config.graph_poll_interval = interval;
+      expect(validateTaskDraft(draft, SAMPLE_CAPS).some(i => i.path.endsWith('/graph_poll_interval'))).toBe(interval.unit !== 's');
+    }
   });
 
   it('rejects ros_distro combined with generic MCAP profile in draft validation', () => {

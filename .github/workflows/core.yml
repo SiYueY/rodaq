@@ -164,6 +164,8 @@ jobs:
         run: |
           test "$(id -u)" -ne 0
           source /opt/ros/humble/setup.bash
+          python3 -m venv build/schema-venv
+          build/schema-venv/bin/python -m pip install --require-hashes --only-binary=:all: -r tests/schema-requirements.txt
           cmake -S . -B build/s1 \
             -DCMAKE_C_COMPILER=gcc-11 -DCMAKE_CXX_COMPILER=g++-11 \
             -DCMAKE_BUILD_TYPE=Debug \
@@ -174,6 +176,7 @@ jobs:
             -DRODAQ_BUILD_MCAP_STORAGE=ON \
             -DRODAQ_BUILD_ROS2_ACQUISITION=ON \
             -DRODAQ_BUILD_SERVER=ON \
+            -DRODAQ_SCHEMA_PYTHON_EXECUTABLE="$GITHUB_WORKSPACE/build/schema-venv/bin/python" \
             -DRODAQ_WEB_DIST_DIR="$GITHUB_WORKSPACE/web/dist"
           cmake --build build/s1 -j$(nproc) 2>&1 | tee build/s1/build.log
       - name: Run full CTest suite (Core + Backends + Server + OOT official plugins)

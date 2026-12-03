@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:rodaq:plugin:com.rodaq.acquisition.ros2:config:1.0",
+  "$id": "urn:rodaq:plugin:com.rodaq.acquisition.ros2:config:2.0",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -9,7 +9,7 @@
   ],
   "properties": {
     "format_version": {
-      "const": "1.0"
+      "const": "2.0"
     },
     "domain_id": {
       "type": "integer",
@@ -20,7 +20,7 @@
     "executor_threads": {
       "type": "integer",
       "minimum": 1,
-      "maximum": 16,
+      "maximum": 8,
       "default": 2
     },
     "graph_poll_interval": {
@@ -37,10 +37,11 @@
             }
           }
         }
-      ]
-    },
-    "qos_change_debounce": {
-      "$ref": "#/$defs/duration"
+      ],
+      "default": {
+        "value": "500",
+        "unit": "ms"
+      }
     },
     "streams": {
       "type": "array",

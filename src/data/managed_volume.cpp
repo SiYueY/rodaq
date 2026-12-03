@@ -163,7 +163,7 @@ Result<Marker> decode_marker(std::string_view bytes) {
             return Status(StatusCode::DataLoss, {});
         }
     }
-    if (document.at("format_version") != "2.0") {
+    if (document.at("format_version") != "3.0") {
         return Status(
             StatusCode::Unavailable,
             "Incompatible volume layout version; use a new volume or preserve the old volume with "
@@ -346,7 +346,7 @@ Result<std::shared_ptr<ManagedVolume>> ManagedVolume::open(
                 return created.status();
             }
             bytes = persistence::encode_integrity(
-                {{"format_version", "2.0"},
+                {{"format_version", "3.0"},
                  {"volume_id", uuid::format(random.value())},
                  {"created_at", created.value()}},
                 kDomain);

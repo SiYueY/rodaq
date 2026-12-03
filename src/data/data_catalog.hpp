@@ -42,6 +42,9 @@ struct CatalogSnapshot {
     std::uint32_t read_leases{0};
     std::uint32_t reads_inflight{0};
     std::uint32_t corrupt_data{0};
+    std::uint32_t pending_deletes{0};
+    std::uint64_t pending_delete_bytes{0};
+    StatusCode delete_failure{StatusCode::Ok};
 };
 
 struct CatalogState;
@@ -83,6 +86,11 @@ public:
     Result<RetentionSelection> select_retention(
         TaskId task, const RetentionPolicy& policy,
         std::uint64_t committed_recording_floor_ns = 0) const;
+    // Rebuilds the Task retention baseline from verified final Data only.
+    Result<std::uint64_t> recording_end(TaskId task) const;
+    Result<bool> retry_pending_delete(
+        TaskId task, std::chrono::steady_clock::time_point now,
+        std::chrono::steady_clock::time_point deadline);
     CatalogSnapshot snapshot() const;
 
 private:

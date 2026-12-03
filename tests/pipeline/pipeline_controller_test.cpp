@@ -1,5 +1,6 @@
 #include "pipeline/pipeline_controller.hpp"
 #include "daq/composition.hpp"
+#include "task/task_service_state.hpp"
 #include "data/data_catalog.hpp"
 #include "data/startup_scan.hpp"
 #include "persistence/atomic_file.hpp"
@@ -40,6 +41,19 @@ rodaq::Result<rodaq::time::ClockSample> test_clock() {
 }
 
 plugin::Deadline soon() { return plugin::Deadline::after(2s).value(); }
+
+bool wait_until(const std::function<bool()>& predicate) {
+    const auto deadline = std::chrono::steady_clock::now() + 2s;
+    while (std::chrono::steady_clock::now() < deadline) {
+        if (predicate()) {
+            return true;
+        }
+        std::this_thread::sleep_for(2ms);
+    }
+    return predicate();
+}
+
+std::atomic<bool> clock_failed{false};
 
 class PipelineControllerTest : public testing::Test {
 protected:
@@ -152,6 +166,36 @@ protected:
         return opts;
     }
 
+    rodaq::daq::CompositionOptions composition_options() {
+        auto pipeline = make_options(7, 1);
+        rodaq::daq::CompositionOptions options;
+        options.task_root = root_ / "composed-state";
+        fs::create_directories(options.task_root);
+        options.plugins = manager_;
+        options.volume = volume_;
+        options.capacity = std::make_shared<data::VolumeCapacity>(
+            data::VolumeCapacity::create(capacity_->policy().value()).value());
+        options.settings.qualified_runtime_profile_id = "maintenance-test";
+        options.settings.output_root = "default";
+        options.settings.max_tasks = 2;
+        options.settings.tasks.config.max_pipelines = 2;
+        options.settings.max_data_per_volume = 32;
+        options.settings.native_timeout = 100ms;
+        rodaq::daq::ResourceProfile profile;
+        profile.name = "default";
+        profile.instance = pipeline.limits;
+        profile.storage = pipeline.envelope;
+        profile.segment_reservation_bytes = pipeline.segment_reservation_bytes;
+        profile.manifest = pipeline.manifest_limits;
+        profile.max_prepared_descriptors = 16;
+        options.settings.profiles = {profile};
+        options.settings.storage = {{"rodaq.fake.storage", "1.0.0", "fake"}};
+        options.settings.allowed_plugins = {
+            {"rodaq.fake.acquisition", "1.0.0", rodaq::task::AdmissionRole::Acquisition},
+            {"rodaq.fake.storage", "1.0.0", rodaq::task::AdmissionRole::Storage}};
+        return options;
+    }
+
     rodaq::Result<std::unique_ptr<rodaq::TaskService>> open_test_task_service(
         const std::shared_ptr<rodaq::ExecutionLane>& control,
         std::shared_ptr<pipeline::PipelineController>& controller) {
@@ -203,6 +247,11 @@ protected:
             return {};
         };
         execution->abort_sealed = [this](auto& sealed) { return catalog_->abort(sealed); };
+        execution->data.volume_id = volume_->identity();
+        execution->data.reset_targets = [this](auto task) { return catalog_->reset_targets(task); };
+        execution->data.delete_for_reset = [this](auto id, auto deadline) {
+            return catalog_->delete_data(id, deadline);
+        };
         execution->allocate_segment_id = []() -> rodaq::Result<std::uint64_t> { return 8; };
         options.execution = execution;
         return rodaq::daq::Composition::open_task_service(std::move(options));
@@ -215,6 +264,270 @@ protected:
     std::shared_ptr<data::DataCatalog> catalog_;
     std::shared_ptr<rodaq::ExecutionLane> lane_;
 };
+
+TEST_F(PipelineControllerTest, UnverifiedClosingTimelineBlocksStartUntilCompleteReset) {
+    auto control_result = rodaq::ExecutionLane::create(2, 16);
+    ASSERT_TRUE(control_result.ok());
+    auto control = std::move(control_result.value());
+    struct LaneGuard {
+        std::shared_ptr<rodaq::ExecutionLane> lane;
+        ~LaneGuard() { (void)lane->shutdown(std::chrono::steady_clock::now() + 3s); }
+    } guard{control};
+    std::shared_ptr<pipeline::PipelineController> controller;
+    auto opened = open_test_task_service(control, controller);
+    ASSERT_TRUE(opened.ok());
+    auto service = std::move(opened.value());
+    rodaq::TaskConfig config;
+    config.name = "unsafe-closing-time";
+    config.segment_policy.max_duration = 1s;
+    config.pipelines = {make_options(7, 1).definition};
+    config.pipelines[0].pipeline_id = 0;
+    for (auto& stream : config.pipelines[0].streams) {
+        stream.stream_id = 0;
+    }
+    const auto created = service->create_task(config, {"create"});
+    ASSERT_TRUE(created.ok());
+    const auto id = created.value();
+    const auto started = service->start(id, {"start"}, {true, 1});
+    ASSERT_TRUE(started.ok());
+    ASSERT_TRUE(wait_until([&] {
+        return service->get_operation(id, started.value()).value().state ==
+               rodaq::OperationState::Succeeded;
+    }));
+    const std::function<void()> fail_clock = [] { throw std::runtime_error("clock failure"); };
+    struct HookGuard {
+        ~HookGuard() { clock_hook = nullptr; }
+    } hook_guard;
+    clock_hook = &fail_clock;
+    const auto stopped = service->stop(id, {"stop"}, {true, 2});
+    clock_hook = nullptr;
+    ASSERT_TRUE(stopped.ok());
+    ASSERT_TRUE(wait_until([&] {
+        return service->get_operation(id, stopped.value()).value().terminal_at.has_value();
+    }));
+    EXPECT_EQ(
+        service->get_operation(id, stopped.value()).value().state, rodaq::OperationState::Failed);
+    EXPECT_EQ(
+        service->start(id, {"unsafe-start"}, {true, 3}).status().code(), StatusCode::Unavailable);
+    const auto reset = service->reset(id, {"reset"}, {true, 3});
+    ASSERT_TRUE(reset.ok());
+    ASSERT_TRUE(wait_until(
+        [&] { return service->get_operation(id, reset.value()).value().terminal_at.has_value(); }));
+    EXPECT_EQ(
+        service->get_operation(id, reset.value()).value().state, rodaq::OperationState::Succeeded);
+    const auto restarted = service->start(id, {"start-after-reset"}, {true, 4});
+    ASSERT_TRUE(restarted.ok());
+    ASSERT_TRUE(wait_until([&] {
+        return service->get_operation(id, restarted.value()).value().terminal_at.has_value();
+    }));
+    EXPECT_EQ(
+        service->get_operation(id, restarted.value()).value().state,
+        rodaq::OperationState::Succeeded);
+    const auto final_stop = service->stop(id, {"final-stop"}, {true, 5});
+    ASSERT_TRUE(final_stop.ok());
+    EXPECT_TRUE(wait_until([&] {
+        return service->get_operation(id, final_stop.value()).value().terminal_at.has_value();
+    }));
+}
+
+TEST_F(PipelineControllerTest, FailedSamplingRetainsPreviousRuntimeAndMarksStale) {
+    clock_failed.store(false);
+    auto options = make_options(7, 1);
+    const auto definition = options.definition;
+    options.receive_clock = []() -> rodaq::Result<rodaq::time::ClockSample> {
+        if (clock_failed.load()) {
+            throw std::runtime_error("injected sample failure");
+        }
+        return test_clock();
+    };
+    auto created = pipeline::PipelineController::create(std::move(options));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    EXPECT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    EXPECT_TRUE(
+        wait_until([&] { return controller->snapshot().value().gate.accepted_records >= 2; }));
+    EXPECT_TRUE(controller->close_admission(7).ok());
+    rodaq::task::TaskEntry entry({});
+    entry.id = auth.task_id;
+    entry.execution = std::make_shared<rodaq::task::RunExecution>();
+    entry.execution->pipelines.push_back({controller, true, StatusCode::Ok, true});
+    entry.execution->preparation_returned = true;
+    entry.execution->preparing = false;
+    entry.desired_state = rodaq::DesiredState::Stopped;
+    auto config = std::make_shared<rodaq::TaskConfig>();
+    config->pipelines.push_back(definition);
+    auto first = rodaq::task::make_task_publication(entry, config, 1);
+    ASSERT_TRUE(first.ok());
+    ASSERT_TRUE(first.value()->runtime.pipelines[0].facts);
+    const auto accepted = first.value()->runtime.pipelines[0].facts->accepted_records;
+    EXPECT_GE(accepted, 2U);
+    clock_failed.store(true);
+    auto stale = rodaq::task::make_task_publication(entry, config, 2, first.value().get());
+    clock_failed.store(false);
+    ASSERT_TRUE(stale.ok());
+    EXPECT_EQ(stale.value()->runtime.freshness, rodaq::SnapshotFreshness::Stale);
+    EXPECT_EQ(stale.value()->runtime.pipelines[0].facts->accepted_records, accepted);
+    EXPECT_EQ(
+        stale.value()->runtime.pipelines[0].facts->queue_high_water_records,
+        first.value()->runtime.pipelines[0].facts->queue_high_water_records);
+    EXPECT_GE(stale.value()->runtime.age, first.value()->runtime.age);
+    auto drained = controller->drain(soon());
+    ASSERT_TRUE(drained.ok());
+    ASSERT_TRUE(drained.value());
+    const auto work = drained.value()->work_id;
+    ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
+    EXPECT_TRUE(controller->acknowledge_data(work, 7).ok());
+    EXPECT_TRUE(controller->cleanup(soon()).ok());
+}
+
+TEST_F(PipelineControllerTest, SlowVolumeProbeDoesNotBlockObservationAndShutdownRetainsOwner) {
+    std::atomic<bool> armed{false};
+    std::atomic<bool> entered{false};
+    std::atomic<bool> released{false};
+    auto options = composition_options();
+    options.space_probe = [&]() -> rodaq::Result<data::ManagedVolume::SpaceStats> {
+        if (armed.load()) {
+            entered.store(true);
+            const auto until = std::chrono::steady_clock::now() + 2s;
+            while (!released.load() && std::chrono::steady_clock::now() < until) {
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        return volume_->space_stats();
+    };
+    auto created = rodaq::daq::Composition::create(std::move(options));
+    ASSERT_TRUE(created.ok()) << created.status().message();
+    auto composition = std::move(created.value());
+    armed.store(true);
+    EXPECT_TRUE(composition->observe().ok());
+    EXPECT_TRUE(wait_until([&] { return entered.load(); }));
+    const auto started = std::chrono::steady_clock::now();
+    for (unsigned i = 0; i < 10; ++i) {
+        EXPECT_TRUE(composition->observe().ok());
+    }
+    EXPECT_LT(std::chrono::steady_clock::now() - started, 100ms);
+    const auto stop = composition->shutdown(std::chrono::steady_clock::now() + 20ms);
+    EXPECT_EQ(stop.status().code(), StatusCode::DeadlineExceeded);
+    released.store(true);
+    EXPECT_TRUE(composition->shutdown(std::chrono::steady_clock::now() + 2s).ok());
+}
+
+TEST_F(PipelineControllerTest, ConfigureWaitsForOldDeletionAndTimeoutCannotPublishLater) {
+    std::atomic<bool> deleting{false};
+    std::atomic<bool> released{false};
+    auto options = composition_options();
+    options.delete_faults = [&](data::DeleteStep step) {
+        if (step == data::DeleteStep::RemoveTree) {
+            deleting.store(true);
+            const auto until = std::chrono::steady_clock::now() + 2s;
+            while (!released.load() && std::chrono::steady_clock::now() < until) {
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        return 0;
+    };
+    auto created = rodaq::daq::Composition::create(std::move(options));
+    ASSERT_TRUE(created.ok()) << created.status().message();
+    auto composition = std::move(created.value());
+    struct ShutdownGuard {
+        rodaq::daq::Composition& composition;
+        std::atomic<bool>& released;
+        ~ShutdownGuard() {
+            released.store(true);
+            (void)composition.shutdown(std::chrono::steady_clock::now() + 3s);
+        }
+    } shutdown_guard{*composition, released};
+    rodaq::TaskConfig config;
+    config.segment_policy.max_duration = 100ms;
+    config.name = "maintenance";
+    auto definition = make_options(7, 1).definition;
+    definition.pipeline_id = 0;
+    for (auto& stream : definition.streams) {
+        stream.stream_id = 0;
+    }
+    config.pipelines = {definition};
+    const auto task = composition->tasks().create_task(config, {"create"});
+    ASSERT_TRUE(task.ok()) << task.status().message();
+    const auto id = task.value();
+    auto start = composition->tasks().start(id, {"start"}, {true, 1});
+    ASSERT_TRUE(start.ok());
+    EXPECT_TRUE(wait_until([&] {
+        (void)composition->observe();
+        auto runtime = composition->tasks().get_runtime_snapshot(id);
+        return runtime.ok() && !runtime.value().pipelines.empty() &&
+               runtime.value().pipelines[0].facts &&
+               runtime.value().pipelines[0].facts->written_records >= 4;
+    }));
+    const auto start_result = composition->tasks().get_operation(id, start.value());
+    EXPECT_EQ(start_result.value().state, rodaq::OperationState::Succeeded)
+        << start_result.value().diagnostic
+        << " code=" << static_cast<int>(start_result.value().status_code);
+    auto stop = composition->tasks().stop(id, {"stop"}, {true, 2});
+    EXPECT_TRUE(stop.ok());
+    EXPECT_TRUE(wait_until([&] {
+        (void)composition->observe();
+        return composition->tasks().get_task(id).value().execution_condition ==
+               rodaq::ExecutionCondition::Idle;
+    }));
+    auto rolling = composition->tasks().get_active_config(id).value();
+    rolling.retention_policy.mode = rodaq::RetentionMode::Rolling;
+    rolling.retention_policy.max_physical_bytes = 1;
+    auto changed = composition->tasks().configure(id, rolling, {"rolling"}, {true, 3});
+    EXPECT_TRUE(changed.ok()) << changed.status().message();
+    EXPECT_TRUE(composition->observe().ok());
+    EXPECT_TRUE(wait_until([&] { return deleting.load(); }));
+    auto replacement = rolling;
+    replacement.name = "late-config-must-not-publish";
+    const auto timed_out = composition->tasks().configure(id, replacement, {"timeout"}, {true, 4});
+    EXPECT_EQ(timed_out.status().code(), StatusCode::DeadlineExceeded);
+    EXPECT_EQ(composition->tasks().get_active_config(id).value().name, rolling.name);
+    // Reset and Retire also fence the same in-flight deletion before touching durable state.
+    auto reset = composition->tasks().reset(id, {"reset-during-delete"}, {true, 4});
+    EXPECT_TRUE(reset.ok());
+    if (reset.ok()) {
+        EXPECT_TRUE(wait_until([&] {
+            return composition->tasks().get_operation(id, reset.value()).value().state ==
+                   rodaq::OperationState::Failed;
+        }));
+        EXPECT_EQ(
+            composition->tasks().get_operation(id, reset.value()).value().status_code,
+            StatusCode::DeadlineExceeded);
+    }
+    auto retire = composition->tasks().retire(id, {"retire-during-delete"}, {true, 5});
+    EXPECT_TRUE(retire.ok());
+    if (retire.ok()) {
+        EXPECT_TRUE(wait_until([&] {
+            return composition->tasks().get_operation(id, retire.value()).value().state ==
+                   rodaq::OperationState::Failed;
+        }));
+        EXPECT_EQ(
+            composition->tasks().get_operation(id, retire.value()).value().status_code,
+            StatusCode::DeadlineExceeded);
+    }
+    auto healthy = config;
+    healthy.name = "independent-task";
+    const auto other = composition->tasks().create_task(healthy, {"healthy-create"});
+    EXPECT_TRUE(other.ok());
+    if (other.ok()) {
+        const auto query_started = std::chrono::steady_clock::now();
+        EXPECT_TRUE(composition->tasks().get_task(other.value()).ok());
+        EXPECT_LT(std::chrono::steady_clock::now() - query_started, 50ms);
+    }
+    released.store(true);
+    std::this_thread::sleep_for(30ms);
+    EXPECT_EQ(composition->tasks().get_active_config(id).value().name, rolling.name);
+    EXPECT_EQ(composition->tasks().get_task(id).value().control_generation, 6U);
+    EXPECT_TRUE(composition->shutdown(std::chrono::steady_clock::now() + 2s).ok());
+}
 
 TEST_F(PipelineControllerTest, FullPrepareOpenRotateDrainCommitAndCleanupLifecycle) {
     auto created = pipeline::PipelineController::create(make_options(7, 1));
@@ -528,8 +841,20 @@ TEST_F(PipelineControllerTest, GenericAcquisitionThroughMcapAndDataCommit) {
     ASSERT_TRUE(drained.ok()) << drained.status().message();
     ASSERT_TRUE(drained.value());
     const auto work = drained.value()->work_id;
+    const auto physical = drained.value()->files.total_physical_bytes;
+    controller->begin_commit(physical);
+    drained.value()->on_committed = [controller](const rodaq::DataSummary& summary) {
+        controller->observe_committed(summary);
+    };
+    EXPECT_EQ(controller->snapshot().value().pending_commit_bytes, physical);
+    EXPECT_EQ(controller->snapshot().value().committed_bytes, 0U);
     ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
+    const auto committed = catalog_->get(rodaq::DataId{15}).value().summary;
+    EXPECT_EQ(controller->snapshot().value().committed_bytes, committed.physical_bytes);
+    controller->observe_committed(committed);
+    EXPECT_EQ(controller->snapshot().value().committed_bytes, committed.physical_bytes);
     ASSERT_TRUE(controller->acknowledge_data(work, 15).ok());
+    EXPECT_EQ(controller->snapshot().value().pending_commit_bytes, 0U);
     ASSERT_TRUE(controller->cleanup(soon()).ok());
     EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
     auto info = catalog_->get(rodaq::DataId{15});

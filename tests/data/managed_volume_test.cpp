@@ -208,13 +208,13 @@ TEST_F(ManagedVolumeTest, VolumeMarkerContentDigestMatchesFixedVector) {
     constexpr std::string_view kCreatedAt = "2026-11-27T00:00:00.000000000Z";
     // SHA-256("rodaq.volume.v1\0" ||
     //   "{\"created_at\":\"2026-11-27T00:00:00.000000000Z\","
-    //   "\"format_version\":\"2.0\","
+    //   "\"format_version\":\"3.0\","
     //   "\"volume_id\":\"01234567-89ab-4cde-8fab-0123456789ab\"}")
     constexpr std::string_view kExpectedDigest =
-        "sha256:312267ce0d475b07a26b9e0a881bd7d35a9ef0d243e8bb96ce1c236606808c59";
+        "sha256:3a57a6f59ab60728c38f3ac12f25ad902abc47aa87801cee93cb16e06f8d1764";
 
     persistence::Json doc = {
-        {"format_version", "2.0"},
+        {"format_version", "3.0"},
         {"volume_id", kVolumeId},
         {"created_at", kCreatedAt},
     };
@@ -229,7 +229,7 @@ TEST_F(ManagedVolumeTest, VolumeMarkerContentDigestMatchesFixedVector) {
     ASSERT_TRUE(fs::create_directory(root_ / ".rodaq/data"));
     const std::string reordered = std::string(R"({"volume_id":")") + std::string(kVolumeId) +
                                   R"(","content_digest":")" + std::string(kExpectedDigest) +
-                                  R"(","format_version":"2.0","created_at":")" +
+                                  R"(","format_version":"3.0","created_at":")" +
                                   std::string(kCreatedAt) + R"("})";
     ASSERT_TRUE(
         persistence::publish_file(
@@ -303,4 +303,30 @@ TEST_F(ManagedVolumeTest, LegacyLayoutIsRejectedWithoutCreatingDataDirectory) {
     EXPECT_EQ(marker(), legacy.value());
     EXPECT_TRUE(fs::exists(root_ / ".rodaq/artifacts/canary"));
     EXPECT_FALSE(fs::exists(root_ / ".rodaq/data"));
+}
+
+TEST_F(ManagedVolumeTest, LegacyTimelineVolumeWithoutFinalManifestFailsBeforeAnyCleanup) {
+    fs::create_directories(root_ / ".rodaq/data/7.tmp");
+    fs::create_directories(root_ / ".rodaq/data/8.deleting");
+    std::ofstream(root_ / ".rodaq/data/7.tmp/canary") << "uncommitted old tail";
+    std::ofstream(root_ / ".rodaq/data/8.deleting/canary") << "old pending deletion";
+    const auto old = persistence::encode_integrity(
+        {{"format_version", "2.0"},
+         {"volume_id", "01234567-89ab-4cde-8fab-0123456789ab"},
+         {"created_at", "2026-11-27T00:00:00.000000000Z"}},
+        "rodaq.volume.v1");
+    ASSERT_TRUE(old.ok());
+    ASSERT_TRUE(persistence::publish_file(
+                    root_ / ".rodaq", "volume.json", old.value(),
+                    persistence::FilePublishMode::Create, 4096)
+                    .status.ok());
+    for (const auto mode : {VolumeOpenMode::Existing, VolumeOpenMode::Initialize}) {
+        const auto opened = ManagedVolume::open(
+            root_, mode, data::parse_volume_id("01234567-89ab-4cde-8fab-0123456789ab").value());
+        EXPECT_EQ(opened.status().code(), StatusCode::Unavailable);
+        EXPECT_NE(opened.status().message().find("new volume"), std::string_view::npos);
+        EXPECT_EQ(marker(), old.value());
+        EXPECT_TRUE(fs::is_regular_file(root_ / ".rodaq/data/7.tmp/canary"));
+        EXPECT_TRUE(fs::is_regular_file(root_ / ".rodaq/data/8.deleting/canary"));
+    }
 }

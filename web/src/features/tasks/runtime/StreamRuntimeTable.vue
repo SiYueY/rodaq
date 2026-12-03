@@ -58,7 +58,7 @@ const flatRows = computed<FlatStreamRow[]>(() => {
   }
   if (sortBy.value === 'rate') {
     return [...rows].sort(
-      (a, b) => b.stream.received.records_per_second - a.stream.received.records_per_second,
+      (a, b) => (b.stream.received.records_per_second ?? -1) - (a.stream.received.records_per_second ?? -1),
     );
   }
   return rows;

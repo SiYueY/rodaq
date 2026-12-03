@@ -34,19 +34,10 @@ bool fields(const Json& value, std::initializer_list<std::string_view> allowed) 
     return true;
 }
 
-Result<std::uint64_t> decimal_or_uint(const Json& value, std::uint64_t maximum) {
-    if (value.is_number_unsigned()) {
-        const auto number = value.get<std::uint64_t>();
-        if (number <= maximum) {
-            return number;
-        }
-        return Status(
-            StatusCode::InvalidArgument, "ROS 2 numeric value exceeds its allowed maximum");
-    }
+Result<std::uint64_t> decimal_string(const Json& value, std::uint64_t maximum) {
     if (!value.is_string()) {
         return Status(
-            StatusCode::InvalidArgument,
-            "ROS 2 numeric value must be an unsigned integer or decimal string");
+            StatusCode::InvalidArgument, "ROS 2 value must be a canonical decimal string");
     }
     const auto& text = value.get_ref<const std::string&>();
     std::uint64_t result = 0;
@@ -59,7 +50,7 @@ Result<std::uint64_t> decimal_or_uint(const Json& value, std::uint64_t maximum) 
     return result;
 }
 
-Result<std::chrono::nanoseconds> duration(const Json& value, bool zero) {
+Result<std::chrono::nanoseconds> duration(const Json& value) {
     if (!fields(value, {"value", "unit"}) || !value.contains("value") || !value.contains("unit") ||
         !value["unit"].is_string()) {
         return Status(StatusCode::InvalidArgument, "ROS 2 duration requires value and unit");
@@ -73,8 +64,8 @@ Result<std::chrono::nanoseconds> duration(const Json& value, bool zero) {
     if (multiplier == 0) {
         return Status(StatusCode::InvalidArgument, "ROS 2 duration unit must be ns, us, ms or s");
     }
-    const auto parsed = decimal_or_uint(value["value"], 60000000000ULL / multiplier);
-    if (!parsed.ok() || (!zero && parsed.value() == 0)) {
+    const auto parsed = decimal_string(value["value"], 60000000000ULL / multiplier);
+    if (!parsed.ok() || parsed.value() == 0) {
         return Status(StatusCode::InvalidArgument, "ROS 2 duration is out of range");
     }
     return std::chrono::nanoseconds(static_cast<std::int64_t>(parsed.value() * multiplier));
@@ -156,11 +147,11 @@ Result<StreamConfig> stream_config(const Json& input) {
         return Status(StatusCode::InvalidArgument, "ROS 2 qos mode must be adapt or explicit");
     }
     if (qos.contains("depth")) {
-        auto depth = decimal_or_uint(qos["depth"], 1000000);
+        auto depth = decimal_string(qos["depth"], 1000000);
         if (!depth.ok() || depth.value() == 0) {
             return Status(
                 StatusCode::InvalidArgument,
-                "ROS 2 qos depth must be an integer between 1 and 1000000");
+                "ROS 2 qos depth must be a canonical decimal string between 1 and 1000000");
         }
         config.requested.depth = depth.value();
     }
@@ -181,13 +172,14 @@ Result<Config> parse_config(std::string_view input) {
         const auto& value = parsed.value();
         if (!fields(
                 value, {"format_version", "domain_id", "executor_threads", "graph_poll_interval",
-                        "qos_change_debounce", "streams"}) ||
-            !value.contains("format_version") || value["format_version"] != "1.0" ||
+                        "streams"}) ||
+            !value.contains("format_version") || value["format_version"] != "2.0" ||
             !value.contains("streams") || !value["streams"].is_array() ||
             value["streams"].empty() || value["streams"].size() > 256) {
             return Status(
                 StatusCode::InvalidArgument,
-                "ROS 2 config requires format_version 1.0 and 1 to 256 streams; unknown fields are "
+                "ROS 2 config requires format_version 2.0 and 1 to 256 streams; update old private "
+                "configuration explicitly; unknown fields are "
                 "not allowed");
         }
         Config config;
@@ -209,22 +201,13 @@ Result<Config> parse_config(std::string_view input) {
                 static_cast<std::uint32_t>(value["executor_threads"].get<double>());
         }
         if (value.contains("graph_poll_interval")) {
-            auto interval = duration(value["graph_poll_interval"], false);
+            auto interval = duration(value["graph_poll_interval"]);
             if (!interval.ok()) {
                 return Status(
                     interval.status().code(), "Invalid ROS 2 graph_poll_interval: " +
                                                   std::string(interval.status().message()));
             }
             config.graph_poll_interval = interval.value();
-        }
-        if (value.contains("qos_change_debounce")) {
-            auto interval = duration(value["qos_change_debounce"], true);
-            if (!interval.ok()) {
-                return Status(
-                    interval.status().code(), "Invalid ROS 2 qos_change_debounce: " +
-                                                  std::string(interval.status().message()));
-            }
-            config.qos_change_debounce = interval.value();
         }
         std::set<std::string> keys;
         for (const auto& entry : value["streams"]) {

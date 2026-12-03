@@ -117,6 +117,21 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                 facts.queued_records = source.queue.queued_records;
                 facts.queued_logical_bytes = source.queue.queued_logical_bytes;
                 facts.commit_items = source.quiescence.commit_inflight;
+                facts.queue_high_water_records = source.queue.high_water_records;
+                facts.queue_high_water_bytes = source.queue.high_water_logical_bytes;
+                facts.queue_oldest_age = source.queue_oldest_age;
+                facts.written_logical_bytes = source.writer.written_logical_bytes;
+                facts.writer_progress_observed = source.writer.available;
+                facts.storage_physical_bytes = source.writer.physical_bytes;
+                facts.storage_physical_observed = source.writer.physical_observed;
+                facts.committed_physical_bytes = source.committed_bytes;
+                facts.commit_progress_observed = source.commit_progress_observed;
+                facts.pending_commit_bytes = source.pending_commit_bytes;
+                facts.writer_last_progress_at = source.writer.writer_last_progress;
+                facts.storage_last_progress_at = source.writer.storage_last_progress;
+                facts.commit_last_progress_at = source.commit_last_progress;
+                facts.last_committed_data_id = source.last_committed_data;
+                facts.commit_lag = source.commit_lag;
                 if (facts.persistence_unknown_records != 0 ||
                     source.records.unresolved_owners != 0 ||
                     (source.failure != StatusCode::Ok && source.records.accepted != 0 &&
@@ -156,6 +171,8 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
         return result;
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
+    } catch (...) {
+        return Status(StatusCode::Internal, "Runtime observation failed");
     }
 }
 
@@ -187,6 +204,22 @@ void project_runtime_rates(PublishedTask& current, const PublishedTask* previous
             continue;
         }
         accepted += row.facts->accepted_records - old.facts->accepted_records;
+        if (row.facts->writer_progress_observed && old.facts->writer_progress_observed &&
+            row.facts->written_logical_bytes >= old.facts->written_logical_bytes) {
+            row.facts->writer_logical_bytes_per_second = static_cast<double>(
+                (row.facts->written_logical_bytes - old.facts->written_logical_bytes) / seconds);
+        }
+        if (row.facts->storage_physical_observed && old.facts->storage_physical_observed &&
+            row.facts->storage_physical_bytes >= old.facts->storage_physical_bytes) {
+            row.facts->storage_physical_bytes_per_second = static_cast<double>(
+                (row.facts->storage_physical_bytes - old.facts->storage_physical_bytes) / seconds);
+        }
+        if (row.facts->commit_progress_observed && old.facts->commit_progress_observed &&
+            row.facts->committed_physical_bytes >= old.facts->committed_physical_bytes) {
+            row.facts->durable_bytes_per_second = static_cast<double>(
+                (row.facts->committed_physical_bytes - old.facts->committed_physical_bytes) /
+                seconds);
+        }
         for (std::size_t j = 0; j < row.streams.size(); ++j) {
             auto& stream = row.streams[j];
             const auto& before = old.streams[j];
@@ -248,6 +281,12 @@ Result<std::shared_ptr<const PublishedTask>> make_task_publication(
                 snap.freshness = pub->runtime.freshness;
             } else if (!previous) {
                 return rt.status();
+            } else if (previous->runtime.active_config_version == snap.active_config_version) {
+                pub->runtime = previous->runtime;
+                pub->runtime.freshness = SnapshotFreshness::Stale;
+                pub->runtime.age += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                    pub->observed_at - previous->observed_at);
+                snap.freshness = SnapshotFreshness::Stale;
             }
         }
         project_runtime_rates(*pub, previous);

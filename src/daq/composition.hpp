@@ -15,6 +15,7 @@
 #include <rodaq/task/task_service.hpp>
 
 #include "../data/managed_volume.hpp"
+#include "../data/data_catalog.hpp"
 #include "../data/volume_capacity.hpp"
 #include "../pipeline/recording_instance.hpp"
 #include "../task/task_service.hpp"
@@ -68,6 +69,9 @@ struct CompositionOptions {
     DeploymentSettings settings;
     pipeline::ReceiveClock sample{&time::sample_clocks};
     persistence::FileFaultHook task_file_faults;
+    // Private deterministic I/O seams; never exposed by deployment configuration.
+    std::function<Result<data::ManagedVolume::SpaceStats>()> space_probe;
+    std::function<int(data::DeleteStep)> delete_faults;
 };
 
 // Private Commit lane submission. The caller retains the handoff on admission

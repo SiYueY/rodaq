@@ -47,6 +47,7 @@ struct RunInputs {
 
 struct DataOperations {
     data::VolumeId volume_id;
+    std::function<Result<std::uint64_t>(TaskId)> recording_end;
     std::function<Result<std::vector<DataId>>(TaskId)> reset_targets;
     std::function<Result<void>(DataId, std::chrono::steady_clock::time_point)> delete_for_reset;
     std::function<Result<bool>(TaskId)> retire_eligible;
@@ -57,6 +58,8 @@ struct RunExecutionOptions {
     std::shared_ptr<ExecutionLane> preparation_lane;
     std::shared_ptr<ExecutionLane> cleanup_lane;
     std::shared_ptr<ExecutionLane> pipeline_cleanup_lane;
+    std::shared_ptr<ExecutionLane> maintenance_lane;
+    std::shared_ptr<data::DataCatalog> retention_catalog;
     std::chrono::nanoseconds native_timeout{std::chrono::seconds{5}};
     // Composition resolves frozen Deployment/profile/Volume facts and returns
     // closed Core PipelineControllers (no Native creation/prepare/open here).

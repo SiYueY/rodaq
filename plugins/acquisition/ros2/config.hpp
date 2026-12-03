@@ -25,7 +25,6 @@ struct Config {
     std::uint32_t domain_id{0};
     std::uint32_t executor_threads{2};
     std::chrono::nanoseconds graph_poll_interval{std::chrono::milliseconds{500}};
-    std::chrono::nanoseconds qos_change_debounce{std::chrono::milliseconds{500}};
     std::vector<StreamConfig> streams;
 };
 

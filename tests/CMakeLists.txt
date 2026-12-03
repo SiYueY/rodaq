@@ -91,6 +91,9 @@ if(TARGET rodaq_ros2_config)
     target_link_libraries(rodaq_ros2_support_test PRIVATE rodaq_ros2_support GTest::gtest_main)
     rodaq_enable_project_warnings(rodaq_ros2_support_test)
     gtest_discover_tests(rodaq_ros2_support_test PROPERTIES TIMEOUT 30)
+    add_executable(rodaq_ros2_config_probe ros2/config_probe.cpp)
+    target_link_libraries(rodaq_ros2_config_probe PRIVATE rodaq_ros2_config)
+    rodaq_enable_project_warnings(rodaq_ros2_config_probe)
     add_executable(rodaq_ros2_config_test ros2/config_test.cpp)
     target_link_libraries(rodaq_ros2_config_test PRIVATE rodaq_ros2_config GTest::gtest_main
         nlohmann_json::nlohmann_json)
@@ -261,8 +264,23 @@ foreach(header IN LISTS abi_headers)
 endforeach()
 
 find_package(Python3 3.10 REQUIRED COMPONENTS Interpreter)
+if(RODAQ_BUILD_SERVER AND RODAQ_BUILD_ROS2_ACQUISITION AND RODAQ_BUILD_MCAP_STORAGE
+        AND RODAQ_BUILD_BEHAVIORAL_FAKES)
+    add_test(NAME rodaq_traceability_inventory
+        COMMAND ${Python3_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tools/check_traceability.py
+            --build ${PROJECT_BINARY_DIR})
+    set_tests_properties(rodaq_traceability_inventory PROPERTIES TIMEOUT 90)
+endif()
+
 set(RODAQ_SCHEMA_PYTHON_EXECUTABLE "" CACHE FILEPATH "Prepared jsonschema 4.25.1 qualification interpreter")
 if(RODAQ_SCHEMA_PYTHON_EXECUTABLE)
+    if(TARGET rodaq_ros2_config_probe)
+        add_test(NAME rodaq_ros2_schema_conformance
+            COMMAND ${RODAQ_SCHEMA_PYTHON_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/ros2/schema_test.py
+                --schema ${PROJECT_SOURCE_DIR}/plugins/acquisition/ros2/config.schema.json
+                --fixtures ${CMAKE_CURRENT_SOURCE_DIR}/ros2/fixtures
+                --probe $<TARGET_FILE:rodaq_ros2_config_probe>)
+    endif()
     add_test(NAME rodaq_task_schema_conformance
         COMMAND ${RODAQ_SCHEMA_PYTHON_EXECUTABLE} ${PROJECT_SOURCE_DIR}/tests/task/schema_test.py
             --schema ${PROJECT_SOURCE_DIR}/schemas/task_config.schema.json
@@ -462,7 +480,7 @@ if(RODAQ_BUILD_BEHAVIORAL_FAKES)
     gtest_discover_tests(rodaq_task_service_test PROPERTIES TIMEOUT 30)
 
     add_executable(rodaq_task_reset_retire_test task/reset_retire_test.cpp)
-    target_link_libraries(rodaq_task_reset_retire_test PRIVATE rodaq::daq GTest::gtest_main Threads::Threads)
+    target_link_libraries(rodaq_task_reset_retire_test PRIVATE rodaq::daq GTest::gtest_main Threads::Threads nlohmann_json::nlohmann_json)
     target_compile_definitions(rodaq_task_reset_retire_test PRIVATE
         RODAQ_RESET_STORAGE_PACKAGE="${PROJECT_BINARY_DIR}/plugins/fake_storage/rodaq-plugins"
         RODAQ_RESET_ACQUISITION_PACKAGE="${PROJECT_BINARY_DIR}/plugins/fake_acquisition/rodaq-plugins")

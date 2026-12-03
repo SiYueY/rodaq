@@ -45,6 +45,9 @@ struct VolumeStatus {
 struct SystemBacklogSnapshot {
     std::uint64_t commit_items{0};
     std::uint64_t commit_bytes{0};
+    std::uint64_t pending_deletes{0};
+    std::uint64_t pending_delete_bytes{0};
+    StatusCode delete_failure{StatusCode::Ok};
 };
 
 // Immutable point-in-time projection of Core health, process resources,

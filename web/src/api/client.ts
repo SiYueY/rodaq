@@ -8,8 +8,8 @@ import type {
 import type { ConfigExportResult, HeadMetadata } from './types';
 import { ApiFailure, classifyFailureKind, parseApiVersionHeader, parseRetryAfterMs } from './errors';
 
-export const CLIENT_API_MAJOR = 2;
-export const CLIENT_API_VERSION_HEADER = '2.0';
+export const CLIENT_API_MAJOR = 3;
+export const CLIENT_API_VERSION_HEADER = '3.0';
 
 export const CLIENT_TIMEOUTS = {
   system: 5_000,

@@ -31,8 +31,12 @@ using namespace std::chrono_literals;
 
 std::atomic<std::uint64_t> receive_mono{200};
 std::atomic<std::int64_t> receive_real{1100};
+std::atomic<bool> sample_failed{false};
 
 rodaq::Result<rodaq::time::ClockSample> sample() {
+    if (sample_failed.load()) {
+        return rodaq::Status(StatusCode::Unavailable, {});
+    }
     return rodaq::time::ClockSample{receive_mono.load(), receive_real.load(), 1};
 }
 
@@ -41,6 +45,7 @@ plugin::Deadline soon() { return plugin::Deadline::after(2s).value(); }
 class RecordingInstanceTest : public testing::Test {
 protected:
     void SetUp() override {
+        sample_failed = false;
         receive_mono = 200;
         receive_real = 1100;
         std::array<char, 40> pattern{};
@@ -254,6 +259,41 @@ TEST_F(RecordingInstanceTest, BindOnceDescriptorRejectsSecondBindAndSupportsClea
     ASSERT_TRUE(boundary.ok());
     ASSERT_TRUE(boundary.value().has_value());
     EXPECT_GE(*boundary.value(), 50ULL);
+}
+
+TEST_F(RecordingInstanceTest, SilentOpenTimeAccumulatesIndependentlyOfWallClockJumps) {
+    prepare();
+    ASSERT_TRUE(state_->freeze_open_timeline(200, 5000).ok());
+    ASSERT_EQ(
+        state_->gate.open_admission(state_->identity.instance_id, 7),
+        pipeline::GateOpenResult::Opened);
+    const auto playback = state_->playback_anchor();
+    receive_mono = 900;
+    receive_real = -9000000000000LL;
+    ASSERT_TRUE(state_->establish_control_fence().ok());
+    const auto boundary = state_->recording_time_boundary();
+    ASSERT_TRUE(boundary.ok());
+    ASSERT_TRUE(boundary.value());
+    EXPECT_EQ(*boundary.value(), 5700U);
+    EXPECT_EQ(
+        rodaq::time::project_recording_time(playback, 900).value(),
+        static_cast<std::uint64_t>(playback.realtime_ns) + 900 - playback.monotonic_ns);
+    receive_mono = 1900;
+    receive_real = 9000000000000LL;
+    ASSERT_TRUE(state_->establish_control_fence().ok());
+    EXPECT_EQ(*state_->recording_time_boundary().value(), 5700U);
+}
+
+TEST_F(RecordingInstanceTest, MissingFenceClockNeverFallsBackToZeroElapsedTime) {
+    prepare();
+    ASSERT_TRUE(state_->freeze_open_timeline(200, 5000).ok());
+    ASSERT_EQ(
+        state_->gate.open_admission(state_->identity.instance_id, 7),
+        pipeline::GateOpenResult::Opened);
+    sample_failed = true;
+    (void)state_->establish_control_fence();
+    sample_failed = false;
+    EXPECT_EQ(state_->recording_time_boundary().status().code(), StatusCode::Unavailable);
 }
 
 TEST_F(RecordingInstanceTest, ReadinessPoliciesDistinguishEntryReadyAndSourceReady) {

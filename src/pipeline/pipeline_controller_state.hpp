@@ -254,6 +254,12 @@ struct PipelineController::State {
     std::atomic<bool> data_handed_off{false};
     std::atomic<bool> empty_settled{false};
     mutable std::mutex segments;
+    std::uint64_t committed_bytes{0};
+    bool commit_progress_observed{true};
+    std::optional<std::uint64_t> pending_commit_bytes;
+    std::optional<DataId> last_committed_data;
+    std::optional<WallTime> commit_last_progress;
+    std::optional<std::uint64_t> commit_started_monotonic;
     std::shared_ptr<RecordingSegment> successor;
     std::shared_ptr<RotatedSegment> retained;
     SegmentMetadataSnapshot completed;

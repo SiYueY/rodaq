@@ -13,7 +13,7 @@ import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, '../../..');
-const BUILD_DIR = path.join(REPO_ROOT, 'build/s1');
+const BUILD_DIR = process.env.RODAQ_BUILD_DIR ?? path.join(REPO_ROOT, 'build/s1');
 const WEB_DIST = path.resolve(HERE, '../../dist');
 
 function getFreePort(): Promise<number> {
@@ -65,7 +65,7 @@ async function waitForServerReady(baseUrl: string): Promise<void> {
   while (Date.now() < deadline) {
     try {
       const res = await fetch(`${baseUrl}/api/system`, {
-        headers: { 'RoDAQ-API-Version': '2.0' },
+        headers: { 'RoDAQ-API-Version': '3.0' },
       });
       if (res.ok) {
         const body = (await res.json()) as { data?: { server_phase?: string } };
@@ -190,7 +190,7 @@ test('1280x720 sustained 1 Hz multi-stream runtime polling keeps bounded DOM and
   const createRes = await fetch(`${baseUrl}/api/tasks`, {
     method: 'POST',
     headers: {
-      'RoDAQ-API-Version': '2.0',
+      'RoDAQ-API-Version': '3.0',
       'Content-Type': 'application/json',
       'Idempotency-Key': 'perf-create-1',
     },
@@ -229,7 +229,7 @@ test('1280x720 sustained 1 Hz multi-stream runtime polling keeps bounded DOM and
   const startRes = await fetch(`${baseUrl}/api/tasks/${created.task_id}/operations`, {
     method: 'POST',
     headers: {
-      'RoDAQ-API-Version': '2.0',
+      'RoDAQ-API-Version': '3.0',
       'Content-Type': 'application/json',
       'Idempotency-Key': 'perf-start-1',
     },

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <rodaq/task/types.hpp>
+#include <rodaq/data/data_service.hpp>
 
 namespace rodaq {
 
@@ -70,6 +71,24 @@ struct PipelineRuntimeFacts {
     std::uint64_t queued_records{0};
     std::uint64_t queued_logical_bytes{0};
     std::uint32_t commit_items{0};
+    std::uint64_t queue_high_water_records{0};
+    std::uint64_t queue_high_water_bytes{0};
+    std::optional<std::chrono::nanoseconds> queue_oldest_age;
+    std::uint64_t written_logical_bytes{0};
+    bool writer_progress_observed{false};
+    std::uint64_t storage_physical_bytes{0};
+    bool storage_physical_observed{false};
+    std::uint64_t committed_physical_bytes{0};
+    bool commit_progress_observed{true};
+    std::optional<std::uint64_t> pending_commit_bytes;
+    std::optional<WallTime> writer_last_progress_at;
+    std::optional<WallTime> storage_last_progress_at;
+    std::optional<WallTime> commit_last_progress_at;
+    std::optional<DataId> last_committed_data_id;
+    std::optional<std::chrono::nanoseconds> commit_lag;
+    std::optional<double> writer_logical_bytes_per_second;
+    std::optional<double> storage_physical_bytes_per_second;
+    std::optional<double> durable_bytes_per_second;
     DataImpact data_impact{DataImpact::None};
 };
 

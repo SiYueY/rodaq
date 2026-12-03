@@ -142,6 +142,14 @@ onBeforeUnmount(() => {
       </div>
     </article>
 
+    <article v-if="system" class="card">
+      <h2 class="card-title">{{ t('system.pendingDeletes') }}</h2>
+      <div>{{ system.backlog.pending_deletes }} · {{ formatIecBytes(system.backlog.pending_delete_bytes) }}</div>
+      <p v-if="system.backlog.delete_failure" role="status" class="muted">
+        {{ system.backlog.delete_failure.code }}: {{ system.backlog.delete_failure.message }}
+      </p>
+    </article>
+
     <article class="card">
       <h2 class="card-title">{{ t('system.volumes') }}</h2>
       <DataTable

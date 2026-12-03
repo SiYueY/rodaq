@@ -2,7 +2,7 @@ import { expect, it, vi } from 'vitest';
 import { createAppStore } from '../../src/composables/useApp';
 
 const response = (data: object) =>
-  Response.json({ api_version: { major: 2, minor: 0 }, request_id: 'req-test', data });
+  Response.json({ api_version: { major: 3, minor: 0 }, request_id: 'req-test', data });
 const ready = () => response({ server_phase: 'ready' });
 const capabilities = () => response({ api_limits: { recommended_polling_floor_ms: 750 } });
 
@@ -21,7 +21,7 @@ it('enters the local application directly without credentials', async () => {
     const headers = init?.headers as Record<string, string>;
     expect(headers.Authorization).toBeUndefined();
     expect(headers.Cookie).toBeUndefined();
-    expect(headers['RoDAQ-API-Version']).toBe('2.0');
+    expect(headers['RoDAQ-API-Version']).toBe('3.0');
   }
 });
 

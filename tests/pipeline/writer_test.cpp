@@ -206,6 +206,15 @@ TEST_F(PipelineWriterTest, WritesDrainsSealsAndCommitsCleanSegment) {
     EXPECT_EQ(step.value().unknown, 0U);
     EXPECT_EQ(budget_->snapshot().records, 0U);
     EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
+    const auto progress = writer_->progress();
+    EXPECT_TRUE(progress.available);
+    EXPECT_EQ(progress.written_logical_bytes, 8U);
+    EXPECT_TRUE(progress.physical_observed);
+    EXPECT_GT(progress.physical_bytes, 0U);
+    EXPECT_TRUE(progress.writer_last_progress);
+    const auto queue = queue_->snapshot();
+    EXPECT_EQ(queue.queued_records, 0U);
+    EXPECT_GE(queue.high_water_records, 2U);
 
     close_segment();
     auto sealed = writer_->seal(segment_, soon());

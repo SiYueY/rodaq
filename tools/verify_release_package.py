@@ -146,7 +146,7 @@ def http_json(
     body: dict | None = None,
     idem_key: str | None = None,
 ) -> tuple[int, dict, float]:
-    headers = {"RoDAQ-API-Version": "2.0"}
+    headers = {"RoDAQ-API-Version": "3.0"}
     data = None
     if body is not None:
         headers["Content-Type"] = "application/json"
@@ -167,7 +167,7 @@ def http_json(
 
 
 def http_bytes(base_url: str, path: str, byte_range: str | None = None) -> tuple[int, bytes, dict]:
-    headers = {"RoDAQ-API-Version": "2.0"}
+    headers = {"RoDAQ-API-Version": "3.0"}
     if byte_range:
         headers["Range"] = byte_range
     req = urllib.request.Request(f"{base_url}{path}", headers=headers, method="GET")
@@ -877,7 +877,7 @@ finally:
 
         # Create multi-stream ROS 2 -> MCAP Task under frozen simplified TaskConfig.
         task_cfg = {
-            "format_version": "1.0",
+            "format_version": "2.0",
             "name": f"rel-{ROS_DISTRO}-mcap-qual",
             "segment_policy": {
                 "max_duration_ms": 2000,
@@ -897,11 +897,10 @@ finally:
                         "plugin_id": "com.rodaq.acquisition.ros2",
                         "plugin_version": "1.0.0",
                         "config": {
-                            "format_version": "1.0",
+                            "format_version": "2.0",
                             "domain_id": ROS_DOMAIN_ID,
                             "executor_threads": 2,
                             "graph_poll_interval": {"value": "200", "unit": "ms"},
-                            "qos_change_debounce": {"value": "100", "unit": "ms"},
                             "streams": [
                                 {"stream_key": "chatter", "topic": "/rel_chatter", "qos": {"mode": "adapt", "depth": "50"}},
                                 {"stream_key": "telemetry", "topic": "/rel_telemetry", "qos": {"mode": "adapt", "depth": "50"}},
@@ -1074,7 +1073,7 @@ finally:
                 for file in detail["data"]["files"]:
                     req = urllib.request.Request(
                         base_url + file["download_url"],
-                        headers={"RoDAQ-API-Version": "2.0"})
+                        headers={"RoDAQ-API-Version": "3.0"})
                     digest = hashlib.sha256()
                     size = 0
                     with urllib.request.urlopen(req, timeout=15) as response:
@@ -1156,7 +1155,7 @@ finally:
         raw_req = (
             f"GET {mcap_file['download_url']} HTTP/1.1\r\n"
             f"Host: 127.0.0.1:{port}\r\n"
-            f"RoDAQ-API-Version: 2.0\r\n"
+            f"RoDAQ-API-Version: 3.0\r\n"
             f"Connection: close\r\n\r\n"
         ).encode("ascii")
         raw_sock.sendall(raw_req)

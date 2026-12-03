@@ -48,6 +48,7 @@ const rawJsonParseErrors = ref<Record<string, string>>({});
 
 const acqBackends = computed(() => eligibleBackendsForRole(app.capabilities, 'acquisition'));
 const stoBackends = computed(() => eligibleBackendsForRole(app.capabilities, 'storage'));
+const backendsAvailable = computed(() => acqBackends.value.length > 0 && stoBackends.value.length > 0);
 const diffSummary = computed(() => computeIdentityDiff(originalConfig.value, draft.value));
 
 function parseOptionalPositiveInt(raw: string): number | null {
@@ -95,16 +96,20 @@ function onPluginChange(pIdx: number, role: 'acquisition' | 'storage'): void {
     if (!versions.includes(p.acquisition.plugin_version) && versions.length > 0) {
       p.acquisition.plugin_version = versions[0];
     }
-    if (isOfficialRos2EditorSupported(p.acquisition.plugin_id, p.acquisition.plugin_version)) {
+    if (isOfficialRos2EditorSupported(p.acquisition.plugin_id, p.acquisition.plugin_version, { format_version: '2.0' })) {
       p.acquisition.config = buildDefaultRos2Config(p.streams.map((s) => s.stream_key));
+    } else {
+      p.acquisition.config = {};
     }
     acqRawJson.value[pIdx] = JSON.stringify(p.acquisition.config, null, 2);
   } else {
     if (!versions.includes(p.storage.plugin_version) && versions.length > 0) {
       p.storage.plugin_version = versions[0];
     }
-    if (isOfficialMcapEditorSupported(p.storage.plugin_id, p.storage.plugin_version)) {
+    if (isOfficialMcapEditorSupported(p.storage.plugin_id, p.storage.plugin_version, { format_version: '1.0' })) {
       p.storage.config = buildQualifiedMcapConfig();
+    } else {
+      p.storage.config = {};
     }
     stoRawJson.value[pIdx] = JSON.stringify(p.storage.config, null, 2);
   }
@@ -113,7 +118,7 @@ function onPluginChange(pIdx: number, role: 'acquisition' | 'storage'): void {
 function addPipeline(): void {
   dirty.value = true;
   const template = createDefaultTaskDraft(app.capabilities).pipelines[0];
-  draft.value.pipelines.push(template);
+  if (template) draft.value.pipelines.push(template);
   syncRawBuffersFromDraft();
 }
 
@@ -148,7 +153,7 @@ function replaceStream(p: PortablePipelineConfig, pIdx: number, sIdx: number): v
 }
 
 function syncRos2StreamsIfOfficial(p: PortablePipelineConfig, pIdx: number): void {
-  if (!isOfficialRos2EditorSupported(p.acquisition.plugin_id, p.acquisition.plugin_version)) {
+  if (!isOfficialRos2EditorSupported(p.acquisition.plugin_id, p.acquisition.plugin_version, p.acquisition.config)) {
     return;
   }
   const existing = Array.isArray(p.acquisition.config.streams)
@@ -226,7 +231,7 @@ function parseRawPluginConfigs(): boolean {
   rawJsonParseErrors.value = {};
   let ok = true;
   draft.value.pipelines.forEach((p, idx) => {
-    if (!isOfficialRos2EditorSupported(p.acquisition.plugin_id, p.acquisition.plugin_version)) {
+    if (!isOfficialRos2EditorSupported(p.acquisition.plugin_id, p.acquisition.plugin_version, p.acquisition.config)) {
       try {
         const parsed = JSON.parse(acqRawJson.value[idx] ?? '{}') as unknown;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -239,7 +244,7 @@ function parseRawPluginConfigs(): boolean {
         ok = false;
       }
     }
-    if (!isOfficialMcapEditorSupported(p.storage.plugin_id, p.storage.plugin_version)) {
+    if (!isOfficialMcapEditorSupported(p.storage.plugin_id, p.storage.plugin_version, p.storage.config)) {
       try {
         const parsed = JSON.parse(stoRawJson.value[idx] ?? '{}') as unknown;
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -402,6 +407,8 @@ onBeforeUnmount(() => {
     </section>
 
     <div v-if="loading" class="skeleton" aria-hidden="true" />
+
+    <p v-else-if="mode === 'create' && !backendsAvailable" role="status" class="card">{{ t('editor.noBackend') }}</p>
 
     <form v-else @submit.prevent="submit" @input="dirty = true">
       <article class="card">
@@ -573,7 +580,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          v-if="isOfficialRos2EditorSupported(p.acquisition.plugin_id, p.acquisition.plugin_version)"
+          v-if="isOfficialRos2EditorSupported(p.acquisition.plugin_id, p.acquisition.plugin_version, p.acquisition.config)"
           class="card"
           style="background: var(--bg-subtle)"
         >
@@ -585,7 +592,7 @@ onBeforeUnmount(() => {
             </div>
             <div class="form-field">
               <label>{{ t('editor.executorThreads') }}</label>
-              <input v-model.number="p.acquisition.config.executor_threads" type="number" min="1" max="16" />
+              <input v-model.number="p.acquisition.config.executor_threads" type="number" min="1" max="8" />
             </div>
           </div>
           <div style="margin-top: 8px">
@@ -691,7 +698,7 @@ onBeforeUnmount(() => {
         </div>
 
         <div
-          v-if="isOfficialMcapEditorSupported(p.storage.plugin_id, p.storage.plugin_version)"
+          v-if="isOfficialMcapEditorSupported(p.storage.plugin_id, p.storage.plugin_version, p.storage.config)"
           class="card"
           style="background: var(--bg-subtle)"
         >
@@ -796,7 +803,7 @@ onBeforeUnmount(() => {
       </article>
 
       <div class="row-actions" style="margin-bottom: 16px">
-        <button type="button" class="btn" @click="addPipeline">{{ t('editor.addPipeline') }}</button>
+        <button type="button" class="btn" @click="addPipeline" :disabled="!backendsAvailable">{{ t('editor.addPipeline') }}</button>
       </div>
 
       <article class="card">

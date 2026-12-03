@@ -1,341 +1,710 @@
 {
+  "schema_version": "2.0",
   "authority": "https://app.notion.com/p/417da2b2a80f816592c1e898187cb69c",
-  "baseline": "S6-20261126-01",
-  "note": "Coverage inventory only. Test labels in planned_tests are coverage groups, not executable IDs. Test results and stage status live only in Notion 00.",
+  "baseline": "RoDAQ-V1-DCC-20261203-01",
+  "note": "Coverage groups are not executable IDs. Executable references are checked against a newly built full-application CTest inventory and actual repository entries. Native report locations do not imply PASS or current qualification; inspect their own source/artifact identities and case results. Current progress and exit status live only in Notion 00.",
+  "native_evidence_sources": {
+    "FT-R1": {
+      "role": "historical_only",
+      "session_id": "20261203T003542",
+      "source_commit": "2ac1eebce0eecf717834d7b4091c6bdb20d642f9",
+      "report": "/home/siyuey/Downloads/rodaq-test/runs/20261203T003542/reports/TEST_REPORT.md",
+      "results": "/home/siyuey/Downloads/rodaq-test/runs/20261203T003542/reports/test-results.json",
+      "interpretation": "Original 38 PASS / 1 FAIL / 4 BLOCKED preserved; not DCC qualification. RD-001 remains historical with its original expectation."
+    },
+    "DCC-R1": {
+      "role": "qualification_report_location",
+      "session_id": "dcc-20261203T093459",
+      "report": "/home/siyuey/Downloads/rodaq-test/runs/dcc-20261203T093459/reports/TEST_REPORT.md",
+      "results": "/home/siyuey/Downloads/rodaq-test/runs/dcc-20261203T093459/reports/test-results.json",
+      "interpretation": "A location, not a result. Qualification requires the actual report, case evidence and matching final source/release SHA. Missing or incomplete reports confer no qualification.",
+      "status_owner": "https://app.notion.com/p/418da2b2a80f8141a08ae0cc08a73962"
+    }
+  },
   "requirements": [
     {
       "requirement": "FUNC-01",
       "modules": "Application/Server/Plugin/Volume",
-      "gates": [
-        "S5",
-        "S7"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "deployment_e2e"
       ],
-      "implemented_tests": [
-        "ServerConfigTest.*",
-        "StaticAssetServiceTest.*",
-        "ServerHttpIntegrationTest.DaemonBinaryStartupLifecycleRestartPersistenceAndSigterm",
-        "web/tests/e2e/console.spec.ts",
-        "web/tests/e2e/ros2_mcap.spec.ts",
-        "web/tests/e2e/perf_stability.spec.ts",
-        "tools/verify_release_package.py"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "ServerConfigTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "StaticAssetServiceTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ServerHttpIntegrationTest.DaemonBinaryRestartResetsTasksToStoppedClearsOldOpsAndRebuildsCatalog"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/console.spec.ts"
+        },
+        {
+          "kind": "python",
+          "path": "tools/verify_release_package.py",
+          "entry": "main"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-02",
       "modules": "Task/Plugin/Pipeline",
-      "gates": [
-        "S2",
-        "S4A",
-        "S5",
-        "S6"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "task_configuration_contract"
       ],
-      "implemented_tests": [
-        "TaskConfig.*",
-        "ConfigIdentity.*",
-        "rodaq_task_schema_conformance",
-        "StrictJsonCodecTest.*",
-        "rodaq_server_openapi_test",
-        "ServerHttpIntegrationTest.FullLifecycleSecurityDownloadRangeAndStaticSpa",
-        "web/tests/unit/task_editor_logic.test.ts",
-        "web/tests/unit/format_and_errors.test.ts",
-        "web/tests/e2e/console.spec.ts",
-        "web/tests/e2e/ros2_mcap.spec.ts",
-        "web/tests/e2e/perf_stability.spec.ts"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "TaskConfig.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "TaskIdentity.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "TaskConfigStoreTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "BoundedJsonCodecTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_server_openapi_test"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_task_schema_conformance"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_ros2_schema_conformance"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/unit/task_editor_logic.test.ts"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/component/task_editor_contract.test.ts"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/unit/api_contract.test.ts"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-03",
       "modules": "Task/Pipeline",
-      "gates": [
-        "S4A",
-        "S7"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "multi_task_isolation"
       ],
-      "implemented_tests": [
-        "TaskServiceTest.*",
-        "RequiredAndPolicy/CompositionPolicyTest.*",
-        "StreamTable.*",
-        "StreamIdentityStoreTest.*",
-        "SharedTaskTime/RecordingTimelineTest.*",
-        "OneOrTwoPipelines/AutomaticVolumeRecoveryTest.*"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "TaskServiceTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ResetRetireTest.PipelinesShareTimelineAndPauseDoesNotAccumulateRecordingTime"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "StreamTable.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "Ros2Runtime.*"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/ros2_mcap.spec.ts"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-04",
       "modules": "Task/Pipeline/Server",
-      "gates": [
-        "S2",
-        "S4A",
-        "S5"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "task_control_contract"
       ],
-      "implemented_tests": [
-        "TaskControllerTest.*",
-        "TaskControlRecord.*",
-        "TaskRequest.*",
-        "OperationHistory.*",
-        "ActualPublicationBoundaries/SupersedingPublicationTest.*",
-        "ServiceCallExecutorTest.*",
-        "ServerHttpIntegrationTest.FullLifecycleSecurityDownloadRangeAndStaticSpa",
-        "web/tests/component/core_components.test.ts",
-        "web/tests/e2e/console.spec.ts",
-        "web/tests/e2e/ros2_mcap.spec.ts",
-        "web/tests/e2e/perf_stability.spec.ts"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "TaskServiceTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "TaskRequest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "OperationRegistry.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "CreateRegistry.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ControlExecutorTest.*"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/component/core_components.test.ts"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/console.spec.ts"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-05",
       "modules": "Task/Pipeline/Data",
-      "gates": [
-        "S4B",
-        "S7"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "recording_rotation_retention"
       ],
-      "implemented_tests": [
-        "PipelineControllerTest.*",
-        "SegmentCapacityTest.*",
-        "DurationAndPhysical/Ros2SegmentRuntime.*",
-        "ContinuousHistory/AutomaticRetentionTest.*",
-        "tools/verify_release_package.py"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "PipelineControllerTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "SegmentMetadata.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "SegmentCommitterTest.RetentionUsesTaskTimelineInsteadOfCommitWallClock"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ResetRetireTest.RollingTimelineSurvivesStopStartAndDaemonRestart"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "DurationAndPhysical/Ros2SegmentRuntime.*"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/ros2_mcap.spec.ts"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-06",
       "modules": "ROS2/Pipeline/Task",
-      "gates": [
-        "S3",
-        "S6"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "ros2_readiness_schema_qos"
       ],
-      "implemented_tests": [
-        "Ros2Config.*",
-        "Ros2SchemaTest.*",
-        "Ros2Qos.*",
-        "Ros2TypeName.*",
-        "Ros2Runtime.*",
-        "web/tests/component/core_components.test.ts",
-        "web/tests/unit/task_editor_logic.test.ts",
-        "web/tests/e2e/ros2_mcap.spec.ts"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "Ros2Config.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "Ros2SchemaTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "Ros2Qos.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "Ros2TypeName.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "Ros2Runtime.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_ros2_schema_conformance"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/unit/task_editor_logic.test.ts"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/component/task_editor_contract.test.ts"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/ros2_mcap.spec.ts"
+        },
+        {
+          "kind": "python",
+          "path": "tools/verify_release_package.py",
+          "entry": "main"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-07",
       "modules": "Pipeline/Storage/Data",
-      "gates": [
-        "S2",
-        "S3",
-        "S7"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "data_impact_settlement"
       ],
-      "implemented_tests": [
-        "AdmissionGate.*",
-        "AdmissionTest.*",
-        "PipelineWriterTest.*",
-        "RecordingInstanceTest.*",
-        "RecordQueueTest.*",
-        "CompositeIo/McapCompositeFaultTest.*",
-        "Faults/FakeStorageFailureTest.*",
-        "Faults/FakeAcquisitionFailureTest.*",
-        "SegmentCommitterTest.*"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "AdmissionGate.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "AdmissionTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "PipelineWriterTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "RecordingInstanceTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "RecordQueueTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "McapStorageTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "Faults/FakeStorageFailureTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "Faults/FakeAcquisitionFailureTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "SegmentCommitterTest.*"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-08",
       "modules": "Data/Server",
-      "gates": [
-        "S4B",
-        "S5"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "data_query_read_download"
       ],
-      "implemented_tests": [
-        "LedgerStoreTest.*",
-        "SegmentManifest.*",
-        "SealedFilesTest.*",
-        "RangeAndDispositionTest.*",
-        "DownloadRegistryTest.*",
-        "ServerHttpIntegrationTest.FullLifecycleSecurityDownloadRangeAndStaticSpa",
-        "ServerHttpIntegrationTest.DaemonBinaryStartupLifecycleRestartPersistenceAndSigterm",
-        "web/tests/e2e/console.spec.ts",
-        "web/tests/e2e/ros2_mcap.spec.ts",
-        "web/tests/e2e/perf_stability.spec.ts"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "SegmentManifest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "SealedFilesTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ManagedVolumeTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "RangeAndDispositionTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "DownloadRegistryTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ServerHttpIntegrationTest.*"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/console.spec.ts"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/ros2_mcap.spec.ts"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/component/data_download.test.ts"
+        },
+        {
+          "kind": "python",
+          "path": "tools/verify_release_package.py",
+          "entry": "main"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-09",
       "modules": "ROS2/MCAP/Data",
-      "gates": [
-        "S3",
-        "S7"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "ros2_mcap_interoperability"
       ],
-      "implemented_tests": [
-        "RodaqMeta.*",
-        "Ros2Runtime.SeparatelyInstalledCustomMessageRecordsWithoutCompiledMessageHeaders",
-        "Ros2Runtime.FormalTaskRecordsRos2ThroughMcapCommitAndDataRead",
-        "Ros2Runtime.RepresentativeCameraAndLateJointsSurviveRotationPauseResumeAndCommit",
-        "web/tests/e2e/ros2_mcap.spec.ts",
-        "tools/verify_release_package.py"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "Ros2Runtime.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "McapStorageTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "Ros2SchemaTest.*"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/ros2_mcap.spec.ts"
+        },
+        {
+          "kind": "python",
+          "path": "tools/verify_release_package.py",
+          "entry": "main"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-10",
       "modules": "Task/Pipeline/Volume",
-      "gates": [
-        "S4A",
-        "S4B",
-        "S7"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "resource_bounds_faults"
       ],
-      "implemented_tests": [
-        "PayloadPool.*",
-        "RecordBudget.*",
-        "ManagedVolumeTest.*",
-        "VolumeCapacity.*",
-        "VolumeWatermarks.*",
-        "StopOrUnknownSpace/VolumeAdmissionProtectionTest.*",
-        "ActiveOrSilentSource/TaskVolumeProtectionTest.*",
-        "PauseAndStop/SupersededVolumeRecoveryTest.*",
-        "CleanupSchedulingTest.*"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "PayloadPool.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "RecordBudget.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "RecordQueueTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ManagedVolumeTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "VolumeCapacity.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "VolumeWatermarks.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "PipelineControllerTest.*"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/perf_stability.spec.ts"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-11",
       "modules": "Task/Data",
-      "gates": [
-        "S4C",
-        "S7"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "crash_recovery"
       ],
-      "implemented_tests": [
-        "BootReconciliationTest.*",
-        "TaskCreateStoreTest.*",
-        "CreateCrashBoundaries/ServiceCrashTest.*",
-        "ConfigureCrashBoundaries/ConfigureCrashTest.*",
-        "TaskRecoveryTest.*",
-        "PlaybackAnchorStoreTest.*",
-        "SegmentCommitterTest.*",
-        "PhaseAndCrashBoundary/QuarantineCrashTest.*",
-        "PhaseAndDurabilityBoundary/CommitRecoverySyncTest.*",
-        "StagingOrFinal/CommitRecoveryTest.*",
-        "DeletedOnlyOrMixedCommitted/FormalTombstoneStartupTest.*",
-        "tools/verify_release_package.py"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "TaskConfigStoreTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ResetRetireTest.ResetDeletesDataRetireFreesTaskSlotAndRestartRebuildsCatalog"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ManagedVolumeTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "SegmentCommitterTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ServerHttpIntegrationTest.DaemonBinaryRestartResetsTasksToStoppedClearsOldOpsAndRebuildsCatalog"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/console.spec.ts"
+        },
+        {
+          "kind": "python",
+          "path": "tools/verify_release_package.py",
+          "entry": "main"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-12",
       "modules": "Task/Data",
-      "gates": [
-        "S4C",
-        "S5"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "reset_retire_contract"
       ],
-      "implemented_tests": [
-        "RetirementStoreTest.*",
-        "ResetRetireTest.*",
-        "DeletePublicationBoundaries/DataDeletePublicationTest.*",
-        "PartialDeletionWindows/DeleteRecoveryWindowTest.*",
-        "TaskControllerTest.ResetSetsIntentBlocksOtherOperationsAndClearsOnTerminal",
-        "TaskControllerTest.RetireAcceptedFromStoppedIdleBlocksConcurrentOps",
-        "ServerHttpIntegrationTest.FullLifecycleSecurityDownloadRangeAndStaticSpa",
-        "web/tests/e2e/console.spec.ts"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "ResetRetireTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "SegmentCommitterTest.DeleteFailuresKeepChargesAndRetryUntilPhysicalSettlement"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "PipelineControllerTest.ConfigureWaitsForOldDeletionAndTimeoutCannotPublishLater"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/console.spec.ts"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-13",
       "modules": "Core/Server/Web",
-      "gates": [
-        "S5",
-        "S6",
-        "S7"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "application_observability_e2e"
       ],
-      "implemented_tests": [
-        "SystemServiceTest.*",
-        "ServerHttpIntegrationTest.FullLifecycleSecurityDownloadRangeAndStaticSpa",
-        "rodaq_server_openapi_test",
-        "web/tests/unit/api_contract.test.ts",
-        "web/tests/unit/polling_and_request.test.ts",
-        "web/tests/component/core_components.test.ts",
-        "web/tests/e2e/console.spec.ts",
-        "web/tests/e2e/ros2_mcap.spec.ts",
-        "web/tests/e2e/perf_stability.spec.ts"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "SystemServiceTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "RuntimeRatesTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "RuntimeDtoTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "PipelineControllerTest.FailedSamplingRetainsPreviousRuntimeAndMarksStale"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ServerHttpIntegrationTest.*"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/unit/api_contract.test.ts"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/unit/polling_and_request.test.ts"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/component/core_components.test.ts"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/perf_stability.spec.ts"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-14",
       "modules": "Server/Core/Deployment",
-      "gates": [
-        "S5",
-        "S7"
+      "coverage_groups": [
+        "local_access_and_resource_isolation"
       ],
-      "planned_tests": [
-        "security_isolation_endurance"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "ServerConfigTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "BoundedJsonCodecTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ControlExecutorTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "DownloadRegistryTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "ServerHttpIntegrationTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "PipelineControllerTest.SlowVolumeProbeDoesNotBlockObservationAndShutdownRetainsOwner"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/unit/polling_and_request.test.ts"
+        },
+        {
+          "kind": "vitest",
+          "path": "web/tests/component/core_components.test.ts"
+        },
+        {
+          "kind": "playwright",
+          "path": "web/tests/e2e/console.spec.ts"
+        }
       ],
-      "implemented_tests": [
-        "AuthStateTest.*",
-        "ServiceCallExecutorTest.*",
-        "DownloadRegistryTest.*",
-        "ServerHttpIntegrationTest.FullLifecycleSecurityDownloadRangeAndStaticSpa",
-        "ServerHttpIntegrationTest.DaemonBinaryStartupLifecycleRestartPersistenceAndSigterm",
-        "web/tests/unit/pending_mutations.test.ts",
-        "web/tests/e2e/console.spec.ts",
-        "tools/verify_release_package.py"
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     },
     {
       "requirement": "FUNC-15",
       "modules": "Plugin/SDK",
-      "gates": [
-        "S1",
-        "S7"
-      ],
-      "planned_tests": [
+      "coverage_groups": [
         "plugin_out_of_tree_sdk"
       ],
-      "implemented_tests": [
-        "rodaq_counter_binary_matrix",
-        "rodaq_domain_binary_matrix",
-        "rodaq_counter_independent_projects",
-        "rodaq_runtime_sdk_consumer",
-        "rodaq_package_contract",
-        "rodaq_abi_manifest_comparator",
-        "rodaq_plugin_metadata",
-        "AbiErrorBuffer.*",
-        "AbiVtable.*",
-        "AuthoringTest.*",
-        "PluginAuthoring.*",
-        "PluginCatalogTest.*",
-        "PluginResolver.*",
-        "PluginSemVer.*",
-        "tools/verify_release_package.py"
+      "executable_tests": [
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_counter_binary_matrix"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_domain_binary_matrix"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_counter_independent_projects"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_runtime_sdk_consumer"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_package_contract"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_oot_official_plugins_contract"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_sdk_boundary"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_abi_manifest_comparator"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "rodaq_plugin_metadata"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "AbiErrorBuffer.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "AbiVtable.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "AuthoringTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "PluginAuthoring.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "PluginCatalogTest.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "PluginResolver.*"
+        },
+        {
+          "kind": "ctest",
+          "pattern": "PluginSemVer.*"
+        },
+        {
+          "kind": "python",
+          "path": "tools/verify_release_package.py",
+          "entry": "main"
+        }
+      ],
+      "native_evidence_refs": [
+        "FT-R1",
+        "DCC-R1"
       ]
     }
   ]
