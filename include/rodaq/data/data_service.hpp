@@ -20,6 +20,7 @@ class Composition;
 namespace data {
 class DataCatalog;
 struct ReadBacking;
+struct TreeReadBacking;
 }  // namespace data
 
 enum class DurabilityProfile { Normal, PowerLossHardened };
@@ -64,8 +65,16 @@ struct DataSummary {
     DataImpact data_impact{DataImpact::None};
 };
 
+struct OutputSummary {
+    std::string unit_name;
+    std::uint64_t output_units{0};
+    std::uint64_t policy_unused{0};
+    std::uint64_t output_failures{0};
+};
+
 struct DataFileInfo {
     DataFileId file_id;
+    std::string relative_path;
     std::string display_name;
     std::uint64_t size{0};
     std::string media_type;
@@ -74,9 +83,11 @@ struct DataFileInfo {
 
 struct DataStreamCoverage {
     StreamId stream_id{0};
+    std::string channel_name;
+    std::string schema_name;
     std::uint64_t accepted{0};
-    std::uint64_t written{0};
-    std::uint64_t known_failed{0};
+    std::uint64_t consumed{0};
+    std::uint64_t known_unconsumed{0};
     std::uint64_t unknown{0};
     std::uint64_t first_sequence{0};
     std::uint64_t last_sequence{0};
@@ -84,6 +95,7 @@ struct DataStreamCoverage {
 
 struct DataInfo {
     DataSummary summary;
+    OutputSummary output_summary;
     std::vector<DataFileInfo> files;
     // Accepted-set evidence; does not claim complete source/network coverage.
     std::vector<DataStreamCoverage> coverage;
@@ -127,8 +139,27 @@ public:
 
 private:
     friend class data::DataCatalog;
+    friend class DataTreeReadHandle;
     explicit DataReadHandle(std::shared_ptr<data::ReadBacking> backing) noexcept;
     std::shared_ptr<data::ReadBacking> backing_;
+};
+
+class DataTreeReadHandle {
+public:
+    DataTreeReadHandle(const DataTreeReadHandle&) = delete;
+    DataTreeReadHandle& operator=(const DataTreeReadHandle&) = delete;
+    RODAQ_API DataTreeReadHandle(DataTreeReadHandle&&) noexcept;
+    RODAQ_API DataTreeReadHandle& operator=(DataTreeReadHandle&&) noexcept;
+    RODAQ_API ~DataTreeReadHandle() noexcept;
+
+    RODAQ_API const std::vector<DataFileInfo>& files() const noexcept;
+    RODAQ_API Result<DataReadHandle> open_file(DataFileId file_id);
+    RODAQ_API void request_cancel() noexcept;
+
+private:
+    friend class data::DataCatalog;
+    explicit DataTreeReadHandle(std::shared_ptr<data::TreeReadBacking> backing) noexcept;
+    std::shared_ptr<data::TreeReadBacking> backing_;
 };
 
 class DataService {
@@ -140,6 +171,7 @@ public:
     RODAQ_API Result<DataInfo> get_data(DataId data_id) const;
     // Filesystem work: execute on read capacity, never a control/event-loop lane.
     RODAQ_API Result<DataReadHandle> acquire_read(DataId data_id, DataFileId file_id);
+    RODAQ_API Result<DataTreeReadHandle> acquire_tree_read(DataId data_id);
 
 private:
     friend class daq::Composition;

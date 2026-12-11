@@ -23,17 +23,34 @@
 #include "../persistence/decimal.hpp"
 #include "../persistence/file_descriptor.hpp"
 #include "../persistence/json.hpp"
+#include "../persistence/safe_tree.hpp"
 
 namespace rodaq::data {
 namespace {
 
 using persistence::FileDescriptor;
 
+constexpr std::string_view kExpectedManifestVersion = "4.0";
+
 std::string media_type_for(std::string_view relative_path) {
     if (relative_path.size() >= 5 && relative_path.substr(relative_path.size() - 5) == ".json") {
         return "application/json";
     }
+    if (relative_path.size() >= 8 && relative_path.substr(relative_path.size() - 8) == ".parquet") {
+        return "application/vnd.apache.parquet";
+    }
+    if (relative_path.size() >= 4 && relative_path.substr(relative_path.size() - 4) == ".mp4") {
+        return "video/mp4";
+    }
     return "application/octet-stream";
+}
+
+std::string display_name_for(std::string_view relative_path) {
+    const auto slash = relative_path.rfind('/');
+    if (slash == std::string_view::npos) {
+        return std::string(relative_path);
+    }
+    return std::string(relative_path.substr(slash + 1));
 }
 
 std::string make_etag(
@@ -53,6 +70,40 @@ bool parse_segment_name(std::string_view stem, std::uint64_t& segment_id) {
     }
     segment_id = parsed.value();
     return true;
+}
+
+Result<std::string> read_regular_fd_bounded(
+    int fd, std::size_t expected_size, std::size_t max_bytes) {
+    if (expected_size == 0 || expected_size > max_bytes) {
+        return Status(StatusCode::DataLoss, {});
+    }
+    std::string buffer;
+    buffer.resize(expected_size);
+    std::size_t offset = 0;
+    while (offset < expected_size) {
+        ssize_t got = 0;
+        do {
+            got = pread(
+                fd, buffer.data() + offset, expected_size - offset, static_cast<off_t>(offset));
+        } while (got < 0 && errno == EINTR);
+        if (got < 0) {
+            return Status(StatusCode::Unavailable, {});
+        }
+        if (got == 0) {
+            return Status(StatusCode::DataLoss, {});
+        }
+        offset += static_cast<std::size_t>(got);
+    }
+    // Check for unexpected trailing growth.
+    char extra = 0;
+    ssize_t tail = 0;
+    do {
+        tail = pread(fd, &extra, 1, static_cast<off_t>(expected_size));
+    } while (tail < 0 && errno == EINTR);
+    if (tail != 0) {
+        return Status(StatusCode::DataLoss, {});
+    }
+    return buffer;
 }
 
 }  // namespace
@@ -81,73 +132,7 @@ Result<FileDescriptor> open_final_directory(
         return Status(StatusCode::Unavailable, {});
     }
     const auto name = std::to_string(segment);
-    FileDescriptor directory(
-        openat(parent.get(), name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-    if (directory.get() < 0) {
-        if (errno == ENOENT || errno == ELOOP || errno == ENOTDIR) {
-            return Status(StatusCode::DataLoss, {});
-        }
-        return Status(StatusCode::Unavailable, {});
-    }
-    return directory;
-}
-
-Result<void> remove_tree_bounded(
-    int parent_fd, const char* name, std::uint32_t depth, std::uint32_t& remaining) {
-    if (remaining == 0) {
-        return Status(StatusCode::ResourceExhausted, {});
-    }
-    --remaining;
-    struct stat info {};
-    if (fstatat(parent_fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
-        return errno == ENOENT ? Result<void>{} : Result<void>(Status(StatusCode::Unavailable, {}));
-    }
-    if (S_ISREG(info.st_mode) || S_ISLNK(info.st_mode)) {
-        return unlinkat(parent_fd, name, 0) == 0 || errno == ENOENT
-                   ? Result<void>{}
-                   : Result<void>(Status(StatusCode::Unavailable, {}));
-    }
-    if (!S_ISDIR(info.st_mode) || depth == 0) {
-        return Status(StatusCode::DataLoss, {});
-    }
-    FileDescriptor opened(openat(parent_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-    if (opened.get() < 0) {
-        return errno == ENOENT ? Result<void>{} : Result<void>(Status(StatusCode::Unavailable, {}));
-    }
-    const auto close_dir = [](DIR* value) noexcept { (void)closedir(value); };
-    std::unique_ptr<DIR, decltype(close_dir)> entries(fdopendir(opened.get()), close_dir);
-    if (!entries) {
-        return Status(StatusCode::Unavailable, {});
-    }
-    (void)opened.release();
-    const int child_fd = dirfd(entries.get());
-    std::vector<std::string> children;
-    errno = 0;
-    while (const auto* item = readdir(entries.get())) {
-        const std::string_view child(item->d_name);
-        if (child == "." || child == "..") {
-            continue;
-        }
-        children.emplace_back(child);
-        if (children.size() > remaining) {
-            return Status(StatusCode::ResourceExhausted, {});
-        }
-        errno = 0;
-    }
-    if (errno != 0) {
-        return Status(StatusCode::Unavailable, {});
-    }
-    for (const auto& child : children) {
-        auto removed = remove_tree_bounded(child_fd, child.c_str(), depth - 1, remaining);
-        if (!removed.ok()) {
-            return removed.status();
-        }
-    }
-    entries.reset();
-    if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
-        return Status(StatusCode::Unavailable, {});
-    }
-    return {};
+    return persistence::open_beneath_dir(parent.get(), name, 1);
 }
 
 Result<std::shared_ptr<CatalogEntry>> verify_final_data(
@@ -161,25 +146,21 @@ Result<std::shared_ptr<CatalogEntry>> verify_final_data(
         if (fstat(directory.value().get(), &dir_stat) != 0 || !S_ISDIR(dir_stat.st_mode)) {
             return Status(StatusCode::DataLoss, {});
         }
-        FileDescriptor manifest_fd(openat(
-            directory.value().get(), "manifest.json",
-            O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-        if (manifest_fd.get() < 0) {
-            return (errno == ENOENT || errno == ELOOP || errno == ENOTDIR)
-                       ? Result<std::shared_ptr<CatalogEntry>>(Status(StatusCode::DataLoss, {}))
-                       : Result<std::shared_ptr<CatalogEntry>>(Status(StatusCode::Unavailable, {}));
-        }
         struct stat manifest_stat {};
-        if (fstat(manifest_fd.get(), &manifest_stat) != 0 || !S_ISREG(manifest_stat.st_mode) ||
-            manifest_stat.st_nlink != 1 || manifest_stat.st_size <= 0 ||
+        auto manifest_fd = persistence::open_beneath_regular(
+            directory.value().get(), "manifest.json", 1, &manifest_stat);
+        if (!manifest_fd.ok()) {
+            return manifest_fd.status();
+        }
+        if (manifest_stat.st_size <= 0 ||
             static_cast<std::uint64_t>(manifest_stat.st_size) > options.manifest.max_bytes) {
             return Status(StatusCode::DataLoss, {});
         }
-        const auto data_dir = options.volume->data_directory() / std::to_string(segment_id);
-        auto bytes = persistence::read_file(data_dir, "manifest.json", options.manifest.max_bytes);
+        auto bytes = read_regular_fd_bounded(
+            manifest_fd.value().get(), static_cast<std::size_t>(manifest_stat.st_size),
+            options.manifest.max_bytes);
         if (!bytes.ok()) {
-            return bytes.status().code() == StatusCode::NotFound ? Status(StatusCode::DataLoss, {})
-                                                                 : bytes.status();
+            return bytes.status();
         }
         auto manifest = decode_manifest(bytes.value(), options.manifest);
         if (!manifest.ok()) {
@@ -187,38 +168,25 @@ Result<std::shared_ptr<CatalogEntry>> verify_final_data(
         }
         const auto& m = manifest.value();
         if (m.identity.segment_id != segment_id ||
-            !(m.identity.volume_id == options.volume->identity())) {
+            !(m.identity.volume_id == options.volume->identity()) ||
+            m.output_summary.output_units == 0 || m.output_summary.output_failures != 0 ||
+            std::any_of(m.input_coverage.begin(), m.input_coverage.end(), [](const auto& item) {
+                return item.accepted == 0 || item.consumed != item.accepted ||
+                       item.known_unconsumed != 0 || item.unknown != 0;
+            })) {
             return Status(StatusCode::DataLoss, {});
         }
-        // Reject any unexpected entries in the flat data directory.
-        FileDescriptor scan_fd(
-            openat(directory.value().get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        if (scan_fd.get() < 0) {
-            return Status(StatusCode::Unavailable, {});
+
+        // Bounded safe-tree reverse completeness scan via openat2.
+        const auto tree_limits = safe_tree_limits_from(options.manifest);
+        auto scanned = persistence::scan_safe_tree(
+            directory.value().get(), tree_limits, /*allow_root_manifest=*/true);
+        if (!scanned.ok()) {
+            return scanned.status();
         }
-        const auto close_dir = [](DIR* value) noexcept { (void)closedir(value); };
-        std::unique_ptr<DIR, decltype(close_dir)> entries(fdopendir(scan_fd.get()), close_dir);
-        if (!entries) {
-            return Status(StatusCode::Unavailable, {});
-        }
-        (void)scan_fd.release();
-        std::vector<std::string> observed_names;
-        errno = 0;
-        while (const auto* item = readdir(entries.get())) {
-            const std::string_view name(item->d_name);
-            if (name == "." || name == "..") {
-                continue;
-            }
-            if (observed_names.size() >= m.files.size() + 1) {
-                return Status(StatusCode::DataLoss, {});
-            }
-            observed_names.emplace_back(name);
-            errno = 0;
-        }
-        if (errno != 0) {
-            return Status(StatusCode::Unavailable, {});
-        }
-        if (observed_names.size() != m.files.size() + 1) {
+        const auto& tree = scanned.value();
+        if (!tree.root_manifest || !same_regular_file(manifest_stat, *tree.root_manifest) ||
+            tree.files.size() != m.files.size()) {
             return Status(StatusCode::DataLoss, {});
         }
 
@@ -227,52 +195,33 @@ Result<std::shared_ptr<CatalogEntry>> verify_final_data(
         entry->manifest = manifest_stat;
         entry->config_version = m.identity.config_version;
 
-        // Sort files bytewise by relative_path to assign stable 1-based DataFileId.
-        std::vector<FileEvidence> sorted_files = m.files;
-        std::sort(sorted_files.begin(), sorted_files.end(), [](const auto& a, const auto& b) {
-            return a.relative_path < b.relative_path;
-        });
-
+        // m.files and tree.files are both bytewise-sorted; verify exact 1-to-1 match.
         std::uint64_t total_physical = static_cast<std::uint64_t>(manifest_stat.st_size);
-        entry->files.reserve(sorted_files.size());
-        entry->info.files.reserve(sorted_files.size());
+        entry->files.reserve(m.files.size());
+        entry->info.files.reserve(m.files.size());
 
-        for (std::size_t i = 0; i < sorted_files.size(); ++i) {
-            const auto& file = sorted_files[i];
-            struct stat file_stat {};
-            if (fstatat(
-                    directory.value().get(), file.relative_path.c_str(), &file_stat,
-                    AT_SYMLINK_NOFOLLOW) != 0 ||
-                !S_ISREG(file_stat.st_mode) || file_stat.st_nlink != 1 || file_stat.st_size < 0 ||
-                static_cast<std::uint64_t>(file_stat.st_size) != file.physical_size) {
+        for (std::size_t i = 0; i < m.files.size(); ++i) {
+            const auto& declared = m.files[i];
+            const auto& actual = tree.files[i];
+            if (actual.relative_path != declared.relative_path || actual.identity.st_size < 0 ||
+                static_cast<std::uint64_t>(actual.identity.st_size) != declared.physical_size) {
                 return Status(StatusCode::DataLoss, {});
             }
-            if (file.physical_size > std::numeric_limits<std::uint64_t>::max() - total_physical) {
+            if (declared.physical_size >
+                std::numeric_limits<std::uint64_t>::max() - total_physical) {
                 return Status(StatusCode::DataLoss, {});
             }
-            total_physical += file.physical_size;
-            entry->files.push_back(CatalogFile{file.relative_path, file_stat});
+            total_physical += declared.physical_size;
+            entry->files.push_back(CatalogFile{declared.relative_path, actual.identity});
             const auto file_id = static_cast<std::uint32_t>(i + 1);
             entry->info.files.push_back(DataFileInfo{
                 DataFileId{file_id},
-                file.relative_path,
-                file.physical_size,
-                media_type_for(file.relative_path),
-                make_etag(segment_id, file_id, file.physical_size),
+                declared.relative_path,
+                display_name_for(declared.relative_path),
+                declared.physical_size,
+                media_type_for(declared.relative_path),
+                make_etag(segment_id, file_id, declared.physical_size),
             });
-        }
-
-        // Verify all observed names were accounted for (manifest.json + sorted_files).
-        for (const auto& name : observed_names) {
-            if (name == "manifest.json") {
-                continue;
-            }
-            const bool found = std::any_of(
-                sorted_files.begin(), sorted_files.end(),
-                [&](const auto& file) { return file.relative_path == name; });
-            if (!found) {
-                return Status(StatusCode::DataLoss, {});
-            }
         }
 
         auto& summary = entry->info.summary;
@@ -290,20 +239,27 @@ Result<std::shared_ptr<CatalogEntry>> verify_final_data(
         summary.logical_bytes = m.logical_bytes;
         summary.physical_bytes = total_physical;
         summary.data_impact = DataImpact::None;
+        entry->info.output_summary = m.output_summary;
 
-        entry->info.coverage.reserve(m.coverage.size());
-        for (const auto& cov : m.coverage) {
-            if (cov.unknown != 0) {
+        // Single projection (§6.3): join Manifest descriptors with input_coverage by stream_id.
+        if (m.descriptors.size() != m.input_coverage.size()) {
+            return Status(StatusCode::DataLoss, {});
+        }
+        entry->info.coverage.reserve(m.input_coverage.size());
+        for (const auto& cov : m.input_coverage) {
+            const auto desc = std::find_if(
+                m.descriptors.begin(), m.descriptors.end(),
+                [&](const auto& item) { return item.stream_id == cov.stream_id; });
+            if (desc == m.descriptors.end()) {
                 return Status(StatusCode::DataLoss, {});
-            }
-            if (cov.known_failed != 0) {
-                summary.data_impact = DataImpact::AcceptedKnownFailed;
             }
             entry->info.coverage.push_back(DataStreamCoverage{
                 cov.stream_id,
+                desc->channel_name,
+                desc->schema_name,
                 cov.accepted,
-                cov.written,
-                cov.known_failed,
+                cov.consumed,
+                cov.known_unconsumed,
                 cov.unknown,
                 cov.first_sequence,
                 cov.last_sequence,
@@ -364,8 +320,7 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
 
         StartupScanReport report;
         bool modified_parent = false;
-        constexpr std::uint32_t kMaxCleanupDepth = 4;
-        constexpr std::uint32_t kMaxCleanupEntries = 1024;
+        const auto tree_limits = safe_tree_limits_from(options.manifest);
 
         // Pre-check format_version on existing final data BEFORE performing any
         // .tmp / .deleting cleanup so an incompatible legacy volume is never mutated on disk.
@@ -374,9 +329,20 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
             if (!parse_segment_name(name, segment_id)) {
                 continue;
             }
-            const auto data_dir = options.volume->data_directory() / std::to_string(segment_id);
-            auto bytes =
-                persistence::read_file(data_dir, "manifest.json", options.manifest.max_bytes);
+            auto dir_fd = persistence::open_beneath_dir(parent.get(), name, 1);
+            if (!dir_fd.ok()) {
+                continue;
+            }
+            struct stat mstat {};
+            auto mfd =
+                persistence::open_beneath_regular(dir_fd.value().get(), "manifest.json", 1, &mstat);
+            if (!mfd.ok() || mstat.st_size <= 0 ||
+                static_cast<std::uint64_t>(mstat.st_size) > options.manifest.max_bytes) {
+                continue;
+            }
+            auto bytes = read_regular_fd_bounded(
+                mfd.value().get(), static_cast<std::size_t>(mstat.st_size),
+                options.manifest.max_bytes);
             if (!bytes.ok()) {
                 continue;
             }
@@ -390,7 +356,7 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
                 continue;
             }
             const auto& version = parsed.value().at("format_version").get_ref<const std::string&>();
-            if (version != "3.0") {
+            if (version != kExpectedManifestVersion) {
                 std::string safe_version;
                 safe_version.reserve(std::min<std::size_t>(version.size(), 64));
                 for (const unsigned char ch : version) {
@@ -402,7 +368,7 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
                 const std::string msg =
                     "Startup scan aborted: incompatible Data manifest format_version '" +
                     safe_version + "' in segment " + name +
-                    " (expected '3.0'); existing volume data left untouched. Select a new volume "
+                    " (expected '4.0'); existing volume data left untouched. Select a new volume "
                     "or back up and re-initialize.";
                 logging::write(logging::Level::Error, {}, msg);
                 return Status(StatusCode::Unavailable, msg);
@@ -413,9 +379,8 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
             std::uint64_t segment_id = 0;
             if (ends_with(name, ".tmp") &&
                 parse_segment_name(std::string_view(name).substr(0, name.size() - 4), segment_id)) {
-                std::uint32_t remaining = kMaxCleanupEntries;
                 auto removed =
-                    remove_tree_bounded(parent.get(), name.c_str(), kMaxCleanupDepth, remaining);
+                    persistence::remove_safe_tree_bounded(parent.get(), name.c_str(), tree_limits);
                 if (!removed.ok()) {
                     logging::write(
                         logging::Level::Error, {},
@@ -428,9 +393,8 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
             }
             if (ends_with(name, ".deleting") &&
                 parse_segment_name(std::string_view(name).substr(0, name.size() - 9), segment_id)) {
-                std::uint32_t remaining = kMaxCleanupEntries;
                 auto removed =
-                    remove_tree_bounded(parent.get(), name.c_str(), kMaxCleanupDepth, remaining);
+                    persistence::remove_safe_tree_bounded(parent.get(), name.c_str(), tree_limits);
                 if (!removed.ok()) {
                     logging::write(
                         logging::Level::Error, {},

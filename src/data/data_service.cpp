@@ -64,4 +64,8 @@ Result<DataReadHandle> DataService::acquire_read(DataId id, DataFileId file) {
     return catalog_->acquire(id, file);
 }
 
+Result<DataTreeReadHandle> DataService::acquire_tree_read(DataId id) {
+    return catalog_->acquire_tree(id);
+}
+
 }  // namespace rodaq

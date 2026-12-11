@@ -800,10 +800,10 @@ TEST_F(PipelineControllerTest, TaskStopSettlesBothSegmentsAfterInterruptedRotati
         }
         std::uint64_t segment_records = 0;
         for (const auto& coverage : data.value().coverage) {
-            EXPECT_EQ(coverage.accepted, coverage.written);
-            EXPECT_EQ(coverage.known_failed, 0ULL);
+            EXPECT_EQ(coverage.accepted, coverage.consumed);
+            EXPECT_EQ(coverage.known_unconsumed, 0ULL);
             EXPECT_EQ(coverage.unknown, 0ULL);
-            segment_records += coverage.written;
+            segment_records += coverage.consumed;
         }
         EXPECT_GT(segment_records, 0ULL);
         persisted += segment_records;
@@ -887,7 +887,7 @@ TEST_F(PipelineControllerTest, GenericAcquisitionThroughMcapAndDataCommit) {
     ASSERT_TRUE(decoded.ok());
     ASSERT_FALSE(decoded.value().descriptors.empty());
     EXPECT_EQ(decoded.value().descriptors[0].message_encoding, "raw");
-    EXPECT_GT(decoded.value().coverage[0].written, 0U);
+    EXPECT_GT(decoded.value().input_coverage[0].consumed, 0U);
 }
 #endif
 

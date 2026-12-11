@@ -409,8 +409,12 @@ target_link_libraries(rodaq_segment_metadata_test PRIVATE rodaq_daq_whitebox GTe
 rodaq_enable_project_warnings(rodaq_segment_metadata_test)
 gtest_discover_tests(rodaq_segment_metadata_test PROPERTIES TIMEOUT 30)
 
-add_executable(rodaq_segment_committer_test data/segment_committer_test.cpp)
-target_include_directories(rodaq_segment_committer_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+add_executable(rodaq_segment_committer_test
+    data/segment_committer_test.cpp
+    ${PROJECT_SOURCE_DIR}/server/src/download/tar_stream.cpp)
+target_include_directories(rodaq_segment_committer_test PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/server/src)
 target_link_libraries(rodaq_segment_committer_test PRIVATE rodaq_daq_whitebox GTest::gtest_main)
 rodaq_enable_project_warnings(rodaq_segment_committer_test)
 gtest_discover_tests(rodaq_segment_committer_test PROPERTIES TIMEOUT 30)

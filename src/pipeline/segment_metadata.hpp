@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "../data/manifest.hpp"
@@ -125,7 +126,8 @@ public:
     void close_admission();
     SegmentMetadataSnapshot snapshot() const;
     Result<data::SegmentManifest> capture_manifest(
-        std::vector<data::FileEvidence> files, WallTime committed_at) const;
+        std::vector<data::FileEvidence> files, WallTime committed_at,
+        std::optional<OutputSummary> output_summary = std::nullopt) const;
     std::uint64_t segment_id() const noexcept;
     TaskId task_id() const noexcept;
     const data::ManifestLimits& limits() const noexcept;

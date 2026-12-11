@@ -112,7 +112,7 @@ void settle_pipeline_close(
                   snap.value().quiescence.commit_inflight != 0))) {
                 impact = combine_impact(impact, DataImpact::PersistenceUnknown);
             } else if (snap.value().records.known_failed != 0) {
-                impact = combine_impact(impact, DataImpact::AcceptedKnownFailed);
+                impact = combine_impact(impact, DataImpact::AcceptedKnownUnconsumed);
             }
         }
     } catch (...) {
@@ -775,7 +775,9 @@ void TaskService::State::start_close(
                 if (aggregate_failure == StatusCode::Ok && settled) {
                     entry->current_operation->state = OperationState::Succeeded;
                     entry->current_operation->status_code = StatusCode::Ok;
-                } else if (settled && aggregate_impact == DataImpact::AcceptedKnownFailed) {
+                } else if (
+                    settled && (aggregate_impact == DataImpact::AcceptedKnownUnconsumed ||
+                                aggregate_impact == DataImpact::OutputFailure)) {
                     entry->current_operation->state = OperationState::PartiallySucceeded;
                     entry->current_operation->status_code = aggregate_failure;
                 } else {

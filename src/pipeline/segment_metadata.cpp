@@ -114,11 +114,11 @@ Result<void> RecordSettlement::finish(RecordSettlementKind kind, std::uint64_t l
     switch (kind) {
         case RecordSettlementKind::Written:
             state->facts.logical_bytes += logical_bytes;
-            ++coverage.written;
+            ++coverage.consumed;
             ++state->facts.written;
             break;
         case RecordSettlementKind::KnownFailed:
-            ++coverage.known_failed;
+            ++coverage.known_unconsumed;
             ++state->facts.known_failed;
             break;
         case RecordSettlementKind::Unknown:
@@ -247,8 +247,14 @@ Result<SegmentMetadata> SegmentMetadata::create(
             std::adjacent_find(streams.begin(), streams.end()) != streams.end()) {
             return Status(StatusCode::InvalidArgument, {});
         }
-        auto base_bytes = data::manifest_base_upper_bound(
-            identity, streams.size(), envelope.max_files, envelope.max_relative_path_bytes);
+        data::ManifestLimits effective_limits = limits;
+        effective_limits.max_files = envelope.max_files;
+        effective_limits.max_dirs = envelope.max_dirs;
+        effective_limits.max_tree_depth = envelope.max_tree_depth;
+        effective_limits.max_relative_path_bytes = envelope.max_relative_path_bytes;
+        effective_limits.max_total_path_bytes = envelope.max_total_path_bytes;
+        auto base_bytes =
+            data::manifest_base_upper_bound(identity, streams.size(), effective_limits);
         if (!base_bytes.ok()) {
             return base_bytes.status();
         }
@@ -406,11 +412,11 @@ Result<void> SegmentMetadata::attribute_record(
     switch (kind) {
         case RecordSettlementKind::Written:
             state_->facts.logical_bytes += logical_bytes;
-            ++stream->written;
+            ++stream->consumed;
             ++state_->facts.written;
             break;
         case RecordSettlementKind::KnownFailed:
-            ++stream->known_failed;
+            ++stream->known_unconsumed;
             ++state_->facts.known_failed;
             break;
         case RecordSettlementKind::Unknown:
@@ -464,7 +470,8 @@ SegmentMetadataSnapshot SegmentMetadata::snapshot() const {
 }
 
 Result<data::SegmentManifest> SegmentMetadata::capture_manifest(
-    std::vector<data::FileEvidence> files, WallTime committed_at) const {
+    std::vector<data::FileEvidence> files, WallTime committed_at,
+    std::optional<OutputSummary> output_summary) const {
     try {
         if (files.size() > state_->max_files ||
             std::any_of(files.begin(), files.end(), [&](const auto& file) {
@@ -472,6 +479,9 @@ Result<data::SegmentManifest> SegmentMetadata::capture_manifest(
             })) {
             return Status(StatusCode::DataLoss, {});
         }
+        std::sort(files.begin(), files.end(), [](const auto& a, const auto& b) {
+            return a.relative_path < b.relative_path;
+        });
         data::SegmentManifest manifest;
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
@@ -489,7 +499,7 @@ Result<data::SegmentManifest> SegmentMetadata::capture_manifest(
             manifest.files = std::move(files);
             for (const auto& stream : state_->streams) {
                 if (stream.accepted != 0) {
-                    manifest.coverage.push_back(stream);
+                    manifest.input_coverage.push_back(stream);
                 }
             }
             for (const auto& descriptor : state_->descriptors) {
@@ -497,6 +507,8 @@ Result<data::SegmentManifest> SegmentMetadata::capture_manifest(
                     manifest.descriptors.push_back(*descriptor.facts);
                 }
             }
+            manifest.output_summary = output_summary ? std::move(*output_summary)
+                                                     : OutputSummary{"record", facts.written, 0, 0};
             manifest.first_receive_monotonic = state_->first_receive;
             manifest.last_receive_monotonic = state_->last_receive;
             manifest.min_receive_realtime = state_->min_realtime;

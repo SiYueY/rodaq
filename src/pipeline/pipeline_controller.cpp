@@ -340,7 +340,11 @@ Result<data::SealedSegment> build_sealed_segment(
         for (const auto& file : seal.files) {
             evidence.push_back({file.relative_path, file.physical_size});
         }
-        auto manifest = segment->metadata.capture_manifest(std::move(evidence), WallTime{});
+        OutputSummary output_summary{
+            seal.final_output.unit_name, seal.final_output.output_units,
+            seal.final_output.policy_unused, seal.final_output.output_failures};
+        auto manifest = segment->metadata.capture_manifest(
+            std::move(evidence), WallTime{}, std::move(output_summary));
         if (!manifest.ok()) {
             return manifest.status();
         }

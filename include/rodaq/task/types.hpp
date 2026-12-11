@@ -83,7 +83,8 @@ enum class FailureDomain {
 enum class DataImpact {
     None,
     PreAdmissionOnly,
-    AcceptedKnownFailed,
+    AcceptedKnownUnconsumed,
+    OutputFailure,
     PersistenceUnknown,
     DataUnavailableOrCorrupt
 };

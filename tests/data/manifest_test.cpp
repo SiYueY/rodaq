@@ -43,7 +43,8 @@ data::SegmentManifest make_manifest() {
     descriptor.schema_digest =
         "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
     result.descriptors.push_back(std::move(descriptor));
-    result.coverage = {{1, 2, 1, 1, 0, 10, 11}};
+    result.input_coverage = {{1, 2, 1, 1, 0, 10, 11}};
+    result.output_summary = {"record", 1, 0, 0};
     result.first_receive_monotonic = 100;
     result.last_receive_monotonic = 200;
     result.min_receive_realtime = 1100;
@@ -62,7 +63,9 @@ TEST(SegmentManifest, RoundTripPreservesIdentityFilesDescriptorsCoverageAndPlayb
     EXPECT_EQ(decoded.value().identity.segment_id, 7ULL);
     EXPECT_EQ(decoded.value().identity.acquisition.plugin_id, "rodaq.fake.acquisition");
     EXPECT_EQ(decoded.value().identity.storage.plugin_version, "1.0.0");
-    EXPECT_EQ(decoded.value().coverage[0].known_failed, 1ULL);
+    EXPECT_EQ(decoded.value().input_coverage[0].known_unconsumed, 1ULL);
+    EXPECT_EQ(decoded.value().output_summary.unit_name, "record");
+    EXPECT_EQ(decoded.value().output_summary.output_units, 1ULL);
     EXPECT_EQ(decoded.value().identity.playback_anchor.monotonic_ns, 10ULL);
     EXPECT_EQ(decoded.value().identity.playback_anchor.realtime_ns, 1000LL);
     EXPECT_EQ(decoded.value().descriptors[0].schema_digest, value.descriptors[0].schema_digest);
@@ -98,7 +101,7 @@ TEST(SegmentManifest, CoverageAndDescriptorCountsMustDescribeExactlyTheSameAccep
     ++value.descriptors[0].accepted_records;
     EXPECT_EQ(data::validate_manifest(value, {}).status().code(), StatusCode::InvalidArgument);
     value = make_manifest();
-    ++value.coverage[0].written;
+    ++value.input_coverage[0].consumed;
     EXPECT_EQ(data::validate_manifest(value, {}).status().code(), StatusCode::InvalidArgument);
     value = make_manifest();
     value.descriptors.push_back(value.descriptors[0]);
@@ -107,24 +110,24 @@ TEST(SegmentManifest, CoverageAndDescriptorCountsMustDescribeExactlyTheSameAccep
 
 TEST(SegmentManifest, UnknownSettlementIsPreservedAsEvidence) {
     auto value = make_manifest();
-    value.coverage[0].known_failed = 0;
-    value.coverage[0].unknown = 1;
+    value.input_coverage[0].known_unconsumed = 0;
+    value.input_coverage[0].unknown = 1;
     auto encoded = data::encode_manifest(value, {});
     ASSERT_TRUE(encoded.ok());
     auto decoded = data::decode_manifest(encoded.value(), {});
     ASSERT_TRUE(decoded.ok());
-    EXPECT_EQ(decoded.value().coverage[0].unknown, 1ULL);
+    EXPECT_EQ(decoded.value().input_coverage[0].unknown, 1ULL);
 }
 
 TEST(SegmentManifest, ClosedSchemaRejectsUnknownFieldsAndUnsupportedVersions) {
     auto encoded = data::encode_manifest(make_manifest(), {});
     ASSERT_TRUE(encoded.ok());
     auto document = persistence::parse_json(encoded.value()).value();
-    ASSERT_EQ(document["format_version"], "3.0");
+    ASSERT_EQ(document["format_version"], "4.0");
     document["extra"] = nullptr;
     EXPECT_EQ(data::decode_manifest(document.dump(), {}).status().code(), StatusCode::DataLoss);
     document = persistence::parse_json(encoded.value()).value();
-    // Legacy pre-reset 1.0 manifest with old descriptor shape must fail closed with Unavailable
+    // Legacy pre-U1 1.0/2.0/3.0 manifests must fail closed with Unavailable
     // (checked BEFORE schema validation), never misclassified as DataLoss / corrupt.
     document["format_version"] = "1.0";
     document["descriptors"][0]["data_profile"] = 2;
@@ -132,8 +135,11 @@ TEST(SegmentManifest, ClosedSchemaRejectsUnknownFieldsAndUnsupportedVersions) {
     document = persistence::parse_json(encoded.value()).value();
     document["format_version"] = "2.0";
     EXPECT_EQ(data::decode_manifest(document.dump(), {}).status().code(), StatusCode::Unavailable);
+    document = persistence::parse_json(encoded.value()).value();
+    document["format_version"] = "3.0";
+    EXPECT_EQ(data::decode_manifest(document.dump(), {}).status().code(), StatusCode::Unavailable);
     // Duplicate JSON object key must be rejected fail-closed.
-    const std::string dup_json = R"({"format_version":"3.0","format_version":"3.0"})";
+    const std::string dup_json = R"({"format_version":"4.0","format_version":"4.0"})";
     EXPECT_EQ(data::decode_manifest(dup_json, {}).status().code(), StatusCode::DataLoss);
 }
 
@@ -237,7 +243,7 @@ TEST(SegmentManifest, MultiDescriptorManifestExceeding65536NodesRoundTripsCleanl
     auto value = make_manifest();
     const auto base_desc = value.descriptors.front();
     value.descriptors.clear();
-    value.coverage.clear();
+    value.input_coverage.clear();
     for (std::uint64_t i = 1; i <= 5; ++i) {
         auto desc = base_desc;
         desc.stream_id = i;
@@ -246,7 +252,7 @@ TEST(SegmentManifest, MultiDescriptorManifestExceeding65536NodesRoundTripsCleanl
         desc.metadata_format = "custom/1.0";
         desc.metadata_json = array_json;
         value.descriptors.push_back(std::move(desc));
-        value.coverage.push_back({i, 1, 1, 0, 0, 1, 1});
+        value.input_coverage.push_back({i, 1, 1, 0, 0, 1, 1});
     }
 
     data::ManifestLimits limits;

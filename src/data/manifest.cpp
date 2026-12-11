@@ -5,6 +5,7 @@
 #include <initializer_list>
 #include <limits>
 #include <new>
+#include <set>
 #include <utility>
 
 #include <rodaq/canonical/validation.hpp>
@@ -22,7 +23,7 @@ namespace {
 
 using persistence::Json;
 
-constexpr std::string_view kManifestFormatVersion = "3.0";
+constexpr std::string_view kManifestFormatVersion = "4.0";
 constexpr std::string_view kEmptySchema =
     "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -76,43 +77,35 @@ const std::string& text(const Json& object, const char* field) {
     return value.get_ref<const std::string&>();
 }
 
-std::uint64_t unsigned_value(const Json& object, const char* field) {
+// Manifest 4.0: all uint64 values are canonical decimal strings.
+std::uint64_t unsigned_string(const Json& object, const char* field) {
     const auto& value = object.at(field);
-    if (value.is_string()) {
-        return take(persistence::unsigned_decimal(value.get_ref<const std::string&>()));
-    }
+    require(value.is_string());
+    return take(persistence::unsigned_decimal(value.get_ref<const std::string&>()));
+}
+
+// Manifest 4.0: all int64 time values are canonical decimal strings.
+std::int64_t signed_string(const Json& object, const char* field) {
+    const auto& value = object.at(field);
+    require(value.is_string());
+    return take(persistence::signed_decimal(value.get_ref<const std::string&>()));
+}
+
+// Manifest 4.0: schema_size is a uint32 JSON number.
+std::uint32_t narrow_unsigned_number(const Json& object, const char* field) {
+    const auto& value = object.at(field);
+    std::uint64_t parsed = 0;
     if (value.is_number_unsigned()) {
-        return value.get<std::uint64_t>();
-    }
-    if (value.is_number_integer()) {
+        parsed = value.get<std::uint64_t>();
+    } else if (value.is_number_integer()) {
         const auto signed_val = value.get<std::int64_t>();
         require(signed_val >= 0);
-        return static_cast<std::uint64_t>(signed_val);
+        parsed = static_cast<std::uint64_t>(signed_val);
+    } else {
+        throw InvalidManifest{Status(StatusCode::InvalidArgument, {})};
     }
-    throw InvalidManifest{Status(StatusCode::InvalidArgument, {})};
-}
-
-std::uint32_t narrow_unsigned(const Json& object, const char* field) {
-    const auto value = unsigned_value(object, field);
-    require(value <= std::numeric_limits<std::uint32_t>::max());
-    return static_cast<std::uint32_t>(value);
-}
-
-std::int64_t signed_value(const Json& object, const char* field) {
-    const auto& value = object.at(field);
-    if (value.is_string()) {
-        return take(persistence::signed_decimal(value.get_ref<const std::string&>()));
-    }
-    if (value.is_number_integer()) {
-        return value.get<std::int64_t>();
-    }
-    if (value.is_number_unsigned()) {
-        const auto unsigned_val = value.get<std::uint64_t>();
-        require(
-            unsigned_val <= static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()));
-        return static_cast<std::int64_t>(unsigned_val);
-    }
-    throw InvalidManifest{Status(StatusCode::InvalidArgument, {})};
+    require(parsed <= std::numeric_limits<std::uint32_t>::max());
+    return static_cast<std::uint32_t>(parsed);
 }
 
 void add(std::uint64_t& total, std::uint64_t value) {
@@ -124,6 +117,15 @@ bool valid_text(const std::string& value, std::size_t max_bytes, bool allow_empt
     return (allow_empty || !value.empty()) && value.size() <= max_bytes &&
            value.find('\0') == std::string::npos &&
            plugin::abi::utf8_prefix(value, value.size()) == value.size();
+}
+
+bool valid_ascii_token(const std::string& value, std::size_t max_bytes, bool allow_empty = false) {
+    if (!valid_text(value, max_bytes, allow_empty)) {
+        return false;
+    }
+    return std::all_of(value.begin(), value.end(), [](unsigned char byte) {
+        return byte >= 0x21 && byte <= 0x7e;
+    });
 }
 
 void validate_plugin(const plugin::PluginInfo& identity) {
@@ -164,17 +166,12 @@ Json parse_metadata_object(
 void validate_descriptor(const ManifestDescriptor& descriptor, const ManifestLimits& limits) {
     require(
         descriptor.stream_id != 0 && descriptor.descriptor_id != 0 &&
-        valid_text(descriptor.channel_name, 1024) && valid_text(descriptor.message_encoding, 64) &&
+        valid_text(descriptor.channel_name, 1024) &&
+        valid_ascii_token(descriptor.message_encoding, 64) &&
         valid_text(descriptor.schema_name, 1024, true) &&
-        valid_text(descriptor.schema_encoding, 64, true) &&
+        valid_ascii_token(descriptor.schema_encoding, 64, true) &&
         persistence::valid_digest(descriptor.schema_digest) &&
         (descriptor.schema_size != 0 || descriptor.schema_digest == kEmptySchema));
-    const auto token = [](const std::string& value) {
-        return std::all_of(value.begin(), value.end(), [](unsigned char byte) {
-            return byte >= 0x21 && byte <= 0x7e;
-        });
-    };
-    require(token(descriptor.message_encoding) && token(descriptor.schema_encoding));
     if (!descriptor.metadata_format.empty() || !descriptor.metadata_json.empty()) {
         const auto obj = parse_metadata_object(
             descriptor.metadata_format, descriptor.metadata_json,
@@ -196,66 +193,93 @@ void validate_identity(const ManifestIdentity& identity) {
     validate_plugin(identity.storage);
 }
 
+void validate_file_tree(const std::vector<FileEvidence>& files, const ManifestLimits& limits) {
+    require(!files.empty() && files.size() <= limits.max_files);
+    std::uint64_t file_bytes = 0;
+    std::uint64_t total_path_bytes = 0;
+    std::set<std::string> dirs;
+    for (std::size_t index = 0; index < files.size(); ++index) {
+        const auto& file = files[index];
+        require(
+            file.relative_path.size() <= limits.max_relative_path_bytes &&
+            storage::abi::valid_relative_path(file.relative_path, limits.max_tree_depth));
+        if (index > 0) {
+            // Manifest 4.0 requires bytewise-sorted unique relative_path entries.
+            require(files[index - 1].relative_path < file.relative_path);
+        }
+        add(file_bytes, file.physical_size);
+        add(total_path_bytes, file.relative_path.size());
+        std::size_t slash = file.relative_path.find('/');
+        while (slash != std::string::npos) {
+            const auto dir_path = file.relative_path.substr(0, slash);
+            if (dirs.insert(dir_path).second) {
+                require(dirs.size() <= limits.max_dirs);
+                add(total_path_bytes, dir_path.size());
+            }
+            slash = file.relative_path.find('/', slash + 1);
+        }
+        require(total_path_bytes <= limits.max_total_path_bytes);
+    }
+    // Reject any file/directory prefix collision (e.g. "a" and "a/b").
+    for (const auto& file : files) {
+        require(dirs.find(file.relative_path) == dirs.end());
+    }
+}
+
 void validate(const SegmentManifest& manifest, const ManifestLimits& limits) {
     valid_limits(limits);
     validate_identity(manifest.identity);
+    validate_file_tree(manifest.files, limits);
     require(
-        !manifest.files.empty() && manifest.files.size() <= limits.max_files &&
         !manifest.descriptors.empty() && manifest.descriptors.size() <= limits.max_descriptors &&
-        !manifest.coverage.empty() && manifest.coverage.size() <= limits.max_streams);
-    std::uint64_t file_bytes = 0;
-    for (std::size_t index = 0; index < manifest.files.size(); ++index) {
-        const auto& file = manifest.files[index];
-        require(
-            file.relative_path.size() <= 4096 &&
-            storage::abi::valid_relative_path(file.relative_path) &&
-            file.relative_path != "manifest.json");
-        add(file_bytes, file.physical_size);
-        for (std::size_t previous = 0; previous < index; ++previous) {
-            require(manifest.files[previous].relative_path != file.relative_path);
-        }
-    }
+        !manifest.input_coverage.empty() && manifest.input_coverage.size() <= limits.max_streams &&
+        manifest.descriptors.size() == manifest.input_coverage.size());
     require(
         manifest.first_receive_monotonic >= manifest.identity.playback_anchor.monotonic_ns &&
         manifest.first_receive_monotonic <= manifest.last_receive_monotonic &&
         manifest.min_receive_realtime <= manifest.max_receive_realtime &&
         manifest.recording_begin_ns <= manifest.recording_end_ns);
-    std::uint64_t accepted = 0;
-    for (std::size_t index = 0; index < manifest.coverage.size(); ++index) {
-        const auto& coverage = manifest.coverage[index];
+    std::uint64_t total_accepted = 0;
+    std::uint64_t total_consumed = 0;
+    for (std::size_t index = 0; index < manifest.input_coverage.size(); ++index) {
+        const auto& coverage = manifest.input_coverage[index];
         require(
             coverage.stream_id != 0 && coverage.accepted != 0 && coverage.first_sequence != 0 &&
             coverage.first_sequence <= coverage.last_sequence &&
             coverage.accepted - 1 <= coverage.last_sequence - coverage.first_sequence &&
-            coverage.written <= coverage.accepted &&
-            coverage.known_failed <= coverage.accepted - coverage.written &&
-            coverage.unknown == coverage.accepted - coverage.written - coverage.known_failed);
+            coverage.consumed <= coverage.accepted &&
+            coverage.known_unconsumed <= coverage.accepted - coverage.consumed &&
+            coverage.unknown == coverage.accepted - coverage.consumed - coverage.known_unconsumed);
         for (std::size_t previous = 0; previous < index; ++previous) {
-            require(manifest.coverage[previous].stream_id != coverage.stream_id);
+            require(manifest.input_coverage[previous].stream_id != coverage.stream_id);
         }
-        add(accepted, coverage.accepted);
+        add(total_accepted, coverage.accepted);
+        add(total_consumed, coverage.consumed);
+        std::size_t matches = 0;
         std::uint64_t descriptor_records = 0;
         for (const auto& descriptor : manifest.descriptors) {
             if (descriptor.stream_id == coverage.stream_id) {
+                ++matches;
                 add(descriptor_records, descriptor.accepted_records);
             }
         }
-        require(descriptor_records == coverage.accepted);
+        // U1: single immutable Descriptor per stream per instance.
+        require(matches == 1 && descriptor_records == coverage.accepted);
     }
     for (std::size_t index = 0; index < manifest.descriptors.size(); ++index) {
         const auto& descriptor = manifest.descriptors[index];
         validate_descriptor(descriptor, limits);
         require(descriptor.accepted_records != 0);
         require(std::any_of(
-            manifest.coverage.begin(), manifest.coverage.end(),
+            manifest.input_coverage.begin(), manifest.input_coverage.end(),
             [&](const auto& coverage) { return coverage.stream_id == descriptor.stream_id; }));
         for (std::size_t previous = 0; previous < index; ++previous) {
-            const auto& old = manifest.descriptors[previous];
-            require(
-                old.stream_id != descriptor.stream_id ||
-                old.descriptor_id != descriptor.descriptor_id);
+            require(manifest.descriptors[previous].stream_id != descriptor.stream_id);
         }
     }
+    require(
+        valid_ascii_token(manifest.output_summary.unit_name, 64) &&
+        manifest.output_summary.policy_unused <= total_consumed);
 }
 
 Json plugin_document(const plugin::PluginInfo& value) {
@@ -294,15 +318,15 @@ ManifestDescriptor read_descriptor(const Json& value, const ManifestLimits& limi
          "schema_name", "schema_encoding", "schema_digest", "schema_size"},
         {"metadata"});
     ManifestDescriptor result;
-    result.stream_id = unsigned_value(value, "stream_id");
-    result.descriptor_id = unsigned_value(value, "descriptor_id");
-    result.accepted_records = unsigned_value(value, "accepted_records");
+    result.stream_id = unsigned_string(value, "stream_id");
+    result.descriptor_id = unsigned_string(value, "descriptor_id");
+    result.accepted_records = unsigned_string(value, "accepted_records");
     result.channel_name = text(value, "channel_name");
     result.message_encoding = text(value, "message_encoding");
     result.schema_name = text(value, "schema_name");
     result.schema_encoding = text(value, "schema_encoding");
     result.schema_digest = text(value, "schema_digest");
-    result.schema_size = narrow_unsigned(value, "schema_size");
+    result.schema_size = narrow_unsigned_number(value, "schema_size");
     if (value.contains("metadata")) {
         const auto& meta = value.at("metadata");
         fields(meta, {"format", "json"});
@@ -329,17 +353,22 @@ Json document(const SegmentManifest& manifest, const ManifestLimits& limits) {
     for (const auto& value : manifest.descriptors) {
         descriptors.push_back(descriptor_document(value, limits.max_descriptor_metadata_bytes));
     }
-    Json coverage = Json::array();
-    for (const auto& value : manifest.coverage) {
-        coverage.push_back(
+    Json input_coverage = Json::array();
+    for (const auto& value : manifest.input_coverage) {
+        input_coverage.push_back(
             {{"stream_id", std::to_string(value.stream_id)},
              {"accepted", std::to_string(value.accepted)},
-             {"written", std::to_string(value.written)},
-             {"known_failed", std::to_string(value.known_failed)},
+             {"consumed", std::to_string(value.consumed)},
+             {"known_unconsumed", std::to_string(value.known_unconsumed)},
              {"unknown", std::to_string(value.unknown)},
              {"first_sequence", std::to_string(value.first_sequence)},
              {"last_sequence", std::to_string(value.last_sequence)}});
     }
+    Json output_summary{
+        {"unit_name", manifest.output_summary.unit_name},
+        {"output_units", std::to_string(manifest.output_summary.output_units)},
+        {"policy_unused", std::to_string(manifest.output_summary.policy_unused)},
+        {"output_failures", std::to_string(manifest.output_summary.output_failures)}};
     return {
         {"format_version", std::string(kManifestFormatVersion)},
         {"segment_id", std::to_string(manifest.identity.segment_id)},
@@ -360,7 +389,8 @@ Json document(const SegmentManifest& manifest, const ManifestLimits& limits) {
         {"logical_bytes", std::to_string(manifest.logical_bytes)},
         {"files", std::move(files)},
         {"descriptors", std::move(descriptors)},
-        {"coverage", std::move(coverage)},
+        {"input_coverage", std::move(input_coverage)},
+        {"output_summary", std::move(output_summary)},
         {"playback_anchor_monotonic",
          std::to_string(manifest.identity.playback_anchor.monotonic_ns)},
         {"playback_anchor_realtime", std::to_string(manifest.identity.playback_anchor.realtime_ns)},
@@ -430,10 +460,11 @@ Result<ManifestDescriptor> capture_manifest_descriptor(
 }
 
 Result<std::size_t> manifest_base_upper_bound(
-    const ManifestIdentity& identity, std::size_t stream_count, std::uint32_t max_files,
-    std::uint32_t max_path_bytes) {
+    const ManifestIdentity& identity, std::size_t stream_count, const ManifestLimits& limits) {
     try {
+        valid_limits(limits);
         validate_identity(identity);
+        require(stream_count <= limits.max_streams);
         SegmentManifest skeleton;
         skeleton.identity = identity;
         skeleton.identity.committed_at =
@@ -445,9 +476,14 @@ Result<std::size_t> manifest_base_upper_bound(
         skeleton.max_receive_realtime = std::numeric_limits<std::int64_t>::min();
         skeleton.recording_begin_ns = std::numeric_limits<std::uint64_t>::max();
         skeleton.recording_end_ns = std::numeric_limits<std::uint64_t>::max();
-        skeleton.coverage.reserve(stream_count);
+        // Worst-case OutputSummary (64-byte ASCII unit_name, max 2x JSON escape for quotes).
+        skeleton.output_summary.unit_name.assign(64, '"');
+        skeleton.output_summary.output_units = std::numeric_limits<std::uint64_t>::max();
+        skeleton.output_summary.policy_unused = std::numeric_limits<std::uint64_t>::max();
+        skeleton.output_summary.output_failures = std::numeric_limits<std::uint64_t>::max();
+        skeleton.input_coverage.reserve(stream_count);
         for (std::size_t i = 0; i < stream_count; ++i) {
-            skeleton.coverage.push_back(StreamCoverage{
+            skeleton.input_coverage.push_back(StreamCoverage{
                 std::numeric_limits<std::uint64_t>::max(),
                 std::numeric_limits<std::uint64_t>::max(),
                 std::numeric_limits<std::uint64_t>::max(),
@@ -456,17 +492,23 @@ Result<std::size_t> manifest_base_upper_bound(
                 std::numeric_limits<std::uint64_t>::max(),
                 std::numeric_limits<std::uint64_t>::max()});
         }
-        ManifestLimits dummy;
-        std::size_t total = document(skeleton, dummy).dump().size();
-        // Worst-case FileEvidence entry:
-        // {"physical_size":"18446744073709551615","relative_path":"..."} Account for up to 6x JSON
-        // escaping for any control byte in max_path_bytes.
-        const std::size_t per_file = 64U + static_cast<std::size_t>(max_path_bytes) * 6U;
-        if (max_files > 0 && per_file > (std::numeric_limits<std::size_t>::max() - total) /
-                                            static_cast<std::size_t>(max_files)) {
+        std::size_t total = document(skeleton, limits).dump().size();
+        // Worst-case FileEvidence array:
+        // Fixed JSON overhead per file entry is < 64 bytes:
+        // {"physical_size":"18446744073709551615","relative_path":""},
+        // Valid relative paths forbid ASCII control bytes (<0x20) and backslash,
+        // so nlohmann::json::dump() expands at most 2x (for '"').
+        const std::size_t max_files_overhead = static_cast<std::size_t>(limits.max_files) * 64U;
+        const std::size_t per_file_cap = static_cast<std::size_t>(limits.max_files) *
+                                         static_cast<std::size_t>(limits.max_relative_path_bytes);
+        const std::size_t path_budget =
+            std::min<std::size_t>(per_file_cap, limits.max_total_path_bytes);
+        const std::size_t worst_paths = path_budget * 2U;
+        if (max_files_overhead > std::numeric_limits<std::size_t>::max() - total ||
+            worst_paths > std::numeric_limits<std::size_t>::max() - (total + max_files_overhead)) {
             return Status(StatusCode::ResourceExhausted, {});
         }
-        total += static_cast<std::size_t>(max_files) * per_file;
+        total += max_files_overhead + worst_paths;
         return total;
     } catch (InvalidManifest& failure) {
         return std::move(failure.status);
@@ -544,7 +586,7 @@ Result<SegmentManifest> decode_manifest(std::string_view encoded, const Manifest
         const auto value =
             take(persistence::parse_json(encoded, {limits.max_bytes, 48, max_nodes}));
         // Check format_version FIRST before validating version-specific fields so
-        // pre-reset 1.0 manifests fail closed with Unavailable rather than DataLoss.
+        // pre-U1 1.0/2.0/3.0 manifests fail closed with Unavailable rather than DataLoss.
         if (!value.is_object() || !value.contains("format_version") ||
             !value.at("format_version").is_string()) {
             return Status(StatusCode::DataLoss, "Manifest missing string format_version");
@@ -562,7 +604,7 @@ Result<SegmentManifest> decode_manifest(std::string_view encoded, const Manifest
             return Status(
                 StatusCode::Unavailable,
                 "Incompatible Data manifest format_version '" + safe_version +
-                    "' (expected '2.0'); retain existing volume data and select a new volume or "
+                    "' (expected '4.0'); retain existing volume data and select a new volume or "
                     "re-initialize after backup");
         }
         fields(
@@ -584,7 +626,8 @@ Result<SegmentManifest> decode_manifest(std::string_view encoded, const Manifest
                     "logical_bytes",
                     "files",
                     "descriptors",
-                    "coverage",
+                    "input_coverage",
+                    "output_summary",
                     "playback_anchor_monotonic",
                     "playback_anchor_realtime",
                     "first_receive_monotonic",
@@ -594,57 +637,65 @@ Result<SegmentManifest> decode_manifest(std::string_view encoded, const Manifest
                     "recording_begin_ns",
                     "recording_end_ns"});
         SegmentManifest manifest;
-        manifest.identity.segment_id = unsigned_value(value, "segment_id");
+        manifest.identity.segment_id = unsigned_string(value, "segment_id");
         manifest.identity.task_id = take(parse_task_id(text(value, "task_id")));
-        manifest.identity.pipeline_id = unsigned_value(value, "pipeline_id");
+        manifest.identity.pipeline_id = unsigned_string(value, "pipeline_id");
         manifest.identity.instance_id = text(value, "instance_id");
-        manifest.identity.segment_sequence = unsigned_value(value, "segment_sequence");
+        manifest.identity.segment_sequence = unsigned_string(value, "segment_sequence");
         manifest.identity.committed_at =
-            WallTime{std::chrono::nanoseconds{signed_value(value, "committed_at_ns")}};
+            WallTime{std::chrono::nanoseconds{signed_string(value, "committed_at_ns")}};
         manifest.identity.config_version = text(value, "config_version");
         manifest.identity.deployment_generation = text(value, "deployment_generation");
-        manifest.identity.control_generation = unsigned_value(value, "control_generation");
+        manifest.identity.control_generation = unsigned_string(value, "control_generation");
         manifest.identity.volume_id = take(parse_volume_id(text(value, "volume_id")));
         manifest.identity.acquisition = read_plugin(value.at("acquisition"));
         manifest.identity.storage = read_plugin(value.at("storage"));
         manifest.identity.qualified_runtime_profile_id =
             text(value, "qualified_runtime_profile_id");
         manifest.identity.format = text(value, "format");
-        manifest.logical_bytes = unsigned_value(value, "logical_bytes");
-        for (const auto* list : {"files", "descriptors", "coverage"}) {
+        manifest.logical_bytes = unsigned_string(value, "logical_bytes");
+        for (const auto* list : {"files", "descriptors", "input_coverage"}) {
             require(value.at(list).is_array());
         }
         require(
             value.at("files").size() <= limits.max_files &&
             value.at("descriptors").size() <= limits.max_descriptors &&
-            value.at("coverage").size() <= limits.max_streams);
+            value.at("input_coverage").size() <= limits.max_streams);
         for (const auto& file : value.at("files")) {
             fields(file, {"relative_path", "physical_size"});
             manifest.files.push_back(
-                {text(file, "relative_path"), unsigned_value(file, "physical_size")});
+                {text(file, "relative_path"), unsigned_string(file, "physical_size")});
         }
         for (const auto& descriptor : value.at("descriptors")) {
             manifest.descriptors.push_back(read_descriptor(descriptor, limits));
         }
-        for (const auto& coverage : value.at("coverage")) {
+        for (const auto& coverage : value.at("input_coverage")) {
             fields(
-                coverage, {"stream_id", "accepted", "written", "known_failed", "unknown",
+                coverage, {"stream_id", "accepted", "consumed", "known_unconsumed", "unknown",
                            "first_sequence", "last_sequence"});
-            manifest.coverage.push_back(
-                {unsigned_value(coverage, "stream_id"), unsigned_value(coverage, "accepted"),
-                 unsigned_value(coverage, "written"), unsigned_value(coverage, "known_failed"),
-                 unsigned_value(coverage, "unknown"), unsigned_value(coverage, "first_sequence"),
-                 unsigned_value(coverage, "last_sequence")});
+            manifest.input_coverage.push_back(
+                {unsigned_string(coverage, "stream_id"), unsigned_string(coverage, "accepted"),
+                 unsigned_string(coverage, "consumed"),
+                 unsigned_string(coverage, "known_unconsumed"),
+                 unsigned_string(coverage, "unknown"), unsigned_string(coverage, "first_sequence"),
+                 unsigned_string(coverage, "last_sequence")});
         }
+        const auto& out_summary = value.at("output_summary");
+        fields(out_summary, {"unit_name", "output_units", "policy_unused", "output_failures"});
+        manifest.output_summary.unit_name = text(out_summary, "unit_name");
+        manifest.output_summary.output_units = unsigned_string(out_summary, "output_units");
+        manifest.output_summary.policy_unused = unsigned_string(out_summary, "policy_unused");
+        manifest.output_summary.output_failures = unsigned_string(out_summary, "output_failures");
+
         manifest.identity.playback_anchor = {
-            unsigned_value(value, "playback_anchor_monotonic"),
-            signed_value(value, "playback_anchor_realtime")};
-        manifest.first_receive_monotonic = unsigned_value(value, "first_receive_monotonic");
-        manifest.last_receive_monotonic = unsigned_value(value, "last_receive_monotonic");
-        manifest.min_receive_realtime = signed_value(value, "min_receive_realtime");
-        manifest.max_receive_realtime = signed_value(value, "max_receive_realtime");
-        manifest.recording_begin_ns = unsigned_value(value, "recording_begin_ns");
-        manifest.recording_end_ns = unsigned_value(value, "recording_end_ns");
+            unsigned_string(value, "playback_anchor_monotonic"),
+            signed_string(value, "playback_anchor_realtime")};
+        manifest.first_receive_monotonic = unsigned_string(value, "first_receive_monotonic");
+        manifest.last_receive_monotonic = unsigned_string(value, "last_receive_monotonic");
+        manifest.min_receive_realtime = signed_string(value, "min_receive_realtime");
+        manifest.max_receive_realtime = signed_string(value, "max_receive_realtime");
+        manifest.recording_begin_ns = unsigned_string(value, "recording_begin_ns");
+        manifest.recording_end_ns = unsigned_string(value, "recording_end_ns");
         validate(manifest, limits);
         return manifest;
     } catch (InvalidManifest& failure) {

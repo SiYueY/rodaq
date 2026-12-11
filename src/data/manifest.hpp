@@ -6,6 +6,7 @@
 #include <string_view>
 #include <vector>
 
+#include <rodaq/data/data_service.hpp>
 #include <rodaq/plugin/types.hpp>
 #include <rodaq/storage/types.hpp>
 #include <rodaq/task/types.hpp>
@@ -40,8 +41,8 @@ struct ManifestDescriptor {
 struct StreamCoverage {
     StreamId stream_id{0};
     std::uint64_t accepted{0};
-    std::uint64_t written{0};
-    std::uint64_t known_failed{0};
+    std::uint64_t consumed{0};
+    std::uint64_t known_unconsumed{0};
     std::uint64_t unknown{0};
     std::uint64_t first_sequence{0};
     std::uint64_t last_sequence{0};
@@ -69,7 +70,8 @@ struct SegmentManifest {
     ManifestIdentity identity;
     std::vector<FileEvidence> files;
     std::vector<ManifestDescriptor> descriptors;
-    std::vector<StreamCoverage> coverage;
+    std::vector<StreamCoverage> input_coverage;
+    OutputSummary output_summary;
     std::uint64_t first_receive_monotonic{0};
     std::uint64_t last_receive_monotonic{0};
     std::int64_t min_receive_realtime{0};
@@ -80,7 +82,7 @@ struct SegmentManifest {
 };
 
 struct ManifestLimits {
-    std::size_t max_bytes{4 * 1024 * 1024};
+    std::size_t max_bytes{1024 * 1024};
     std::uint32_t max_files{256};
     std::uint32_t max_dirs{256};
     std::uint32_t max_tree_depth{8};
@@ -101,8 +103,7 @@ Result<ManifestDescriptor> capture_manifest_descriptor(
     std::uint32_t max_metadata_bytes = kDefaultMaxDescriptorMetadataBytes);
 
 Result<std::size_t> manifest_base_upper_bound(
-    const ManifestIdentity& identity, std::size_t stream_count, std::uint32_t max_files,
-    std::uint32_t max_path_bytes);
+    const ManifestIdentity& identity, std::size_t stream_count, const ManifestLimits& limits);
 
 Result<std::size_t> manifest_descriptor_upper_bound(
     const ManifestDescriptor& descriptor, const ManifestLimits& limits);

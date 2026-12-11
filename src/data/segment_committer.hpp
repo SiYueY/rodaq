@@ -26,10 +26,14 @@ public:
 
     Result<void> commit();
     Result<DataCharge> take_committed_charge();
+    // For a failed post-rename operation, only after independent final-tree
+    // verification has proved physical existence. Does not assert durability.
+    Result<DataCharge> take_verified_published_charge();
     Result<void> abort_after_cleanup();
     std::uint64_t storage_bytes() const noexcept { return files_->storage_bytes(); }
     std::uint64_t manifest_bytes() const noexcept { return encoded_manifest_.size(); }
     bool committed() const noexcept { return committed_; }
+    bool rename_published() const noexcept { return files_ && files_->rename_published(); }
 
 private:
     SegmentCommitter(

@@ -18,6 +18,7 @@
 
 #include "../persistence/file_descriptor.hpp"
 #include "../persistence/json.hpp"
+#include "../persistence/safe_tree.hpp"
 #include "../time/clock.hpp"
 #include "../time/wall_time.hpp"
 #include "../uuid.hpp"
@@ -163,11 +164,11 @@ Result<Marker> decode_marker(std::string_view bytes) {
             return Status(StatusCode::DataLoss, {});
         }
     }
-    if (document.at("format_version") != "3.0") {
+    if (document.at("format_version") != "4.0") {
         return Status(
             StatusCode::Unavailable,
-            "Incompatible volume layout version; use a new volume or preserve the old volume with "
-            "its original RoDAQ version");
+            "Incompatible volume layout version (expected '4.0'); use a new volume or preserve "
+            "the old volume with its original RoDAQ version");
     }
     const auto text = [&](const char* key) -> const std::string& {
         return document.at(key).get_ref<const std::string&>();
@@ -291,11 +292,31 @@ Result<std::shared_ptr<ManagedVolume>> ManagedVolume::open(
         if (state->root_fd < 0) {
             return filesystem_failure();
         }
+        auto openat2_ok = persistence::probe_openat2_support(state->root_fd);
+        if (!openat2_ok.ok()) {
+            return openat2_ok.status();
+        }
         auto runtime = data::runtime_identity(state->root_fd);
         if (!runtime.ok()) {
             return runtime.status();
         }
         state->runtime = std::move(runtime.value());
+        // Pre-check existing volume marker version before touching .rodaq, .volume.lock, or data/
+        // so legacy 1.0/2.0/3.0 volumes fail closed with Unavailable and zero disk mutation.
+        {
+            FileDescriptor existing_meta(
+                openat(state->root_fd, ".rodaq", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+            if (existing_meta.get() >= 0) {
+                auto existing_bytes =
+                    persistence::read_file(state->metadata, "volume.json", limits().max_bytes);
+                if (existing_bytes.ok()) {
+                    auto precheck = decode_marker(existing_bytes.value());
+                    if (!precheck.ok() && precheck.status().code() == StatusCode::Unavailable) {
+                        return precheck.status();
+                    }
+                }
+            }
+        }
         if (mode == VolumeOpenMode::Initialize) {
             auto prepared = prepare_directory(state->root, ".rodaq", state->faults);
             if (!prepared.ok()) {
@@ -346,7 +367,7 @@ Result<std::shared_ptr<ManagedVolume>> ManagedVolume::open(
                 return created.status();
             }
             bytes = persistence::encode_integrity(
-                {{"format_version", "3.0"},
+                {{"format_version", "4.0"},
                  {"volume_id", uuid::format(random.value())},
                  {"created_at", created.value()}},
                 kDomain);

@@ -8,10 +8,14 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <string>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
+
+#include "../persistence/safe_tree.hpp"
+#include "../uuid.hpp"
 
 #ifndef RENAME_NOREPLACE
 #define RENAME_NOREPLACE (1 << 0)
@@ -22,35 +26,64 @@ namespace {
 
 using persistence::FileDescriptor;
 
-constexpr std::uint32_t kMaxDeleteDepth = 4;
-constexpr std::uint32_t kMaxDeleteEntries = 1024;
-
 int rename_noreplace(int dir_fd, const char* from, const char* to) noexcept {
     return static_cast<int>(syscall(SYS_renameat2, dir_fd, from, dir_fd, to, RENAME_NOREPLACE));
 }
 
-}  // namespace
-
-Result<void> DataCatalog::delete_data(DataId id, std::chrono::steady_clock::time_point deadline) {
+Result<void> execute_delete_impl(
+    const std::shared_ptr<CatalogState>& state, DataId id,
+    std::chrono::steady_clock::time_point deadline, std::optional<TaskId> user_task) {
     if (id.value == 0) {
         return Status(StatusCode::InvalidArgument, {});
     }
-    auto state = state_;
+    const bool is_user_request = user_task.has_value();
+    if (is_user_request && !uuid::nonzero(user_task->value)) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+
     std::size_t at = 0;
     std::shared_ptr<CatalogEntry> entry;
     bool already_renamed = false;
     {
         std::lock_guard<std::mutex> lock(state->index);
+        if (is_user_request) {
+            if (state->options.volume->protection() != StatusCode::Ok) {
+                return Status(state->options.volume->protection(), {});
+            }
+            if (state->startup_health != StatusCode::Ok) {
+                return Status(state->startup_health, {});
+            }
+        }
         at = state->find(id.value);
         if (at == state->slots.size() || !state->slots[at].entry) {
             return Status(StatusCode::NotFound, {});
         }
         auto& slot = state->slots[at];
-        if (state->scanning || slot.work != CatalogWork::None || slot.frame) {
-            return Status(StatusCode::Conflict, {});
-        }
-        if (!slot.visible && !slot.deleting_pending) {
-            return Status(StatusCode::NotFound, {});
+        if (is_user_request) {
+            if (!(slot.entry->info.summary.task_id == *user_task)) {
+                return Status(StatusCode::NotFound, {});
+            }
+            if (state->scanning || slot.work != CatalogWork::None || slot.frame) {
+                return Status(StatusCode::Conflict, {});
+            }
+            if (!slot.visible || slot.deleting_pending) {
+                return Status(
+                    slot.failure == StatusCode::DataLoss ? StatusCode::DataLoss
+                                                         : StatusCode::NotFound,
+                    {});
+            }
+            // User single-Data delete (§6.2 & §7): active reader immediately returns
+            // Conflict; never wait on or cancel a user download.
+            if (slot.entry->readers != 0 || slot.entry->read_blocked) {
+                return Status(StatusCode::Conflict, "Data has an active reader");
+            }
+        } else {
+            if (state->scanning || slot.work != CatalogWork::None || slot.frame) {
+                return Status(StatusCode::Conflict, {});
+            }
+            if (!slot.visible && !slot.deleting_pending) {
+                return Status(StatusCode::NotFound, {});
+            }
         }
         slot.work = CatalogWork::Delete;
         entry = slot.entry;
@@ -65,27 +98,43 @@ Result<void> DataCatalog::delete_data(DataId id, std::chrono::steady_clock::time
         std::shared_ptr<CatalogState> state;
         std::size_t at;
         std::shared_ptr<CatalogEntry> entry;
+        bool is_user_request;
         bool& renamed;
         bool& cleared;
         StatusCode& failure;
         ~DeleteFlight() {
             std::lock_guard<std::mutex> lock(state->index);
             if (!cleared) {
-                state->slots[at].work = CatalogWork::None;
                 auto& slot = state->slots[at];
-                slot.delete_failure = failure;
-                const auto seconds =
-                    std::min<std::uint32_t>(1u << std::min(slot.delete_attempts, 6u), 60u);
-                slot.delete_retry_after =
-                    std::chrono::steady_clock::now() + std::chrono::seconds{seconds};
-                slot.delete_attempts = std::min(slot.delete_attempts + 1, 7u);
-                if (!renamed && entry) {
-                    // Rename never occurred: data stays intact and readable.
-                    entry->read_blocked = false;
+                slot.work = CatalogWork::None;
+                if (!renamed) {
+                    // Rename never occurred: data stays intact and readable (unless marked
+                    // corrupt).
+                    if (entry && slot.failure != StatusCode::DataLoss) {
+                        entry->read_blocked = false;
+                    }
+                    // User delete pre-rename failure must NOT register background retry (§7).
+                    if (!is_user_request) {
+                        slot.delete_failure = failure;
+                        const auto seconds =
+                            std::min<std::uint32_t>(1u << std::min(slot.delete_attempts, 6u), 60u);
+                        slot.delete_retry_after =
+                            std::chrono::steady_clock::now() + std::chrono::seconds{seconds};
+                        slot.delete_attempts = std::min(slot.delete_attempts + 1, 7u);
+                    }
+                } else {
+                    // Rename succeeded: data exited normal visibility; schedule bounded cleanup
+                    // retry.
+                    slot.delete_failure = failure;
+                    const auto seconds =
+                        std::min<std::uint32_t>(1u << std::min(slot.delete_attempts, 6u), 60u);
+                    slot.delete_retry_after =
+                        std::chrono::steady_clock::now() + std::chrono::seconds{seconds};
+                    slot.delete_attempts = std::min(slot.delete_attempts + 1, 7u);
                 }
             }
         }
-    } flight{state, at, entry, renamed, cleared, failure};
+    } flight{state, at, entry, is_user_request, renamed, cleared, failure};
     const auto failed = [&](Status status) -> Result<void> {
         failure = status.code();
         return status;
@@ -96,10 +145,13 @@ Result<void> DataCatalog::delete_data(DataId id, std::chrono::steady_clock::time
         if (!volume_ok.ok()) {
             return failed(volume_ok.status());
         }
-        if (!already_renamed) {
-            auto readers = wait_readers(id, deadline);
-            if (!readers.ok()) {
-                return failed(readers.status());
+        if (!already_renamed && !is_user_request) {
+            auto readers = state->options.volume ? Result<void>{} : Result<void>{};
+            (void)readers;
+            std::unique_lock<std::mutex> lock(state->index);
+            if (!state->reader_changed.wait_until(
+                    lock, deadline, [&] { return state->slots[at].entry->readers == 0; })) {
+                return failed(Status(StatusCode::DeadlineExceeded, {}));
             }
         }
         FileDescriptor parent(open(
@@ -134,15 +186,15 @@ Result<void> DataCatalog::delete_data(DataId id, std::chrono::steady_clock::time
             }
         }
 
-        // Physical deletion of <id>.deleting tree.
+        // Physical deletion of <id>.deleting tree using unified safe-tree openat2 bounds.
         if (state->options.delete_faults &&
             state->options.delete_faults(DeleteStep::RemoveTree) != 0) {
             return failed(
                 Status(StatusCode::Unavailable, "Physical Data deletion failed; retry pending"));
         }
-        std::uint32_t remaining = kMaxDeleteEntries;
+        const auto tree_limits = safe_tree_limits_from(state->options.manifest);
         auto removed =
-            remove_tree_bounded(parent.get(), deleting_name.c_str(), kMaxDeleteDepth, remaining);
+            persistence::remove_safe_tree_bounded(parent.get(), deleting_name.c_str(), tree_limits);
         if (!removed.ok()) {
             return failed(removed.status());
         }
@@ -173,6 +225,17 @@ Result<void> DataCatalog::delete_data(DataId id, std::chrono::steady_clock::time
     } catch (...) {
         return failed(Status(StatusCode::Internal, "Data deletion failed unexpectedly"));
     }
+}
+
+}  // namespace
+
+Result<void> DataCatalog::delete_data(DataId id, std::chrono::steady_clock::time_point deadline) {
+    return execute_delete_impl(state_, id, deadline, std::nullopt);
+}
+
+Result<void> DataCatalog::delete_user_data(
+    TaskId task, DataId id, std::chrono::steady_clock::time_point deadline) {
+    return execute_delete_impl(state_, id, deadline, task);
 }
 
 }  // namespace rodaq::data

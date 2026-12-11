@@ -1,4 +1,5 @@
 #include "data/sealed_files.hpp"
+#include "persistence/safe_tree.hpp"
 
 #include <gtest/gtest.h>
 
@@ -10,6 +11,7 @@
 #include <fstream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/mount.h>
 
 namespace {
 
@@ -196,6 +198,58 @@ TEST_F(SealedFilesTest, UncertainManifestPublicationNeverRetriesOrPretendsTreeDu
     EXPECT_FALSE(opened.value()->install_manifest(manifest).ok());
     EXPECT_FALSE(opened.value()->sync_tree().ok());
     EXPECT_FALSE(opened.value()->durable_tree());
+}
+
+TEST_F(SealedFilesTest, NestedTreeBudgetsAreEnforcedAtExactLimits) {
+    fs::remove(staging_ / "metadata");
+    ASSERT_TRUE(fs::create_directory(staging_ / "sub"));
+    write("sub/metadata", "");
+    seal_.files = {{"data.mcap", 3}, {"sub/metadata", 0}};
+    limits_.max_files = 2;
+    limits_.max_dirs = 1;
+    limits_.max_tree_depth = 2;
+    limits_.max_relative_path_bytes = 12;
+    limits_.max_total_path_bytes = 24;  // data.mcap (9) + sub (3) + sub/metadata (12)
+    limits_.max_segment_file_bytes = 3;
+    ASSERT_TRUE(open().ok());
+    limits_.max_total_path_bytes = 23;
+    EXPECT_FALSE(open().ok());
+    limits_.max_total_path_bytes = 24;
+    limits_.max_dirs = 0;
+    EXPECT_FALSE(open().ok());
+    limits_.max_dirs = 1;
+    limits_.max_tree_depth = 1;
+    EXPECT_FALSE(open().ok());
+    limits_.max_tree_depth = 2;
+    limits_.max_segment_file_bytes = 2;
+    EXPECT_FALSE(open().ok());
+}
+
+TEST_F(SealedFilesTest, SameDeviceMountIsRejectedInIsolatedNamespace) {
+    if (std::getenv("RODAQ_RUN_MOUNT_QUALIFICATION") == nullptr) {
+        GTEST_SKIP() << "Run this fixture in a private user/mount namespace";
+    }
+    // Both fixture directories are disposable and on the same local filesystem.
+    const auto source = root_ / "mount-source";
+    const auto target = staging_ / "mount-target";
+    ASSERT_TRUE(fs::create_directory(source));
+    ASSERT_TRUE(fs::create_directory(target));
+    std::ofstream(source / "sample.bin", std::ios::binary) << "abc";
+    struct stat source_stat {};
+    struct stat target_stat {};
+    ASSERT_EQ(stat(source.c_str(), &source_stat), 0);
+    ASSERT_EQ(stat(target.c_str(), &target_stat), 0);
+    ASSERT_EQ(source_stat.st_dev, target_stat.st_dev);
+    ASSERT_EQ(mount(source.c_str(), target.c_str(), nullptr, MS_BIND, nullptr), 0)
+        << "Private bind-mount qualification requires a mount namespace";
+    struct UnmountGuard {
+        fs::path target;
+        ~UnmountGuard() { (void)umount2(target.c_str(), MNT_DETACH); }
+    } mounted{target};
+    seal_.files.push_back({"mount-target/sample.bin", 3});
+    seal_.total_physical_bytes += 3;
+    EXPECT_FALSE(open().ok());
+    EXPECT_TRUE(fs::exists(source / "sample.bin"));
 }
 
 }  // namespace

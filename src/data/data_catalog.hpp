@@ -32,6 +32,7 @@ struct CatalogOptions {
     // Private deterministic fault seams, executed outside the index lock.
     std::function<int(ReadStep)> read_faults;
     std::function<int(DeleteStep)> delete_faults;
+    persistence::FileFaultHook commit_faults;
 };
 
 struct CatalogSnapshot {
@@ -71,13 +72,20 @@ public:
     Result<DataPage> query(const DataQuery& query) const;
     Result<DataInfo> get(DataId id) const;
     Result<DataReadHandle> acquire(DataId id, DataFileId file);
+    Result<DataTreeReadHandle> acquire_tree(DataId id);
     Result<void> block_reads(DataId id);
     void cancel_readers(std::optional<DataId> id = {}) noexcept;
     Result<void> wait_readers(DataId id, std::chrono::steady_clock::time_point deadline);
-    // Rename-then-delete execution: blocks new reads, waits for active leases,
-    // atomically renames <id> -> <id>.deleting, removes from Catalog, and runs
-    // bounded physical tree deletion.
+    // Rename-then-delete execution for Retention/Reset: blocks new reads, waits
+    // for active leases, atomically renames <id> -> <id>.deleting, removes from
+    // Catalog, and runs bounded safe physical tree deletion.
     Result<void> delete_data(DataId id, std::chrono::steady_clock::time_point deadline);
+    // User single-Data deletion (PA R1 / §6.2 & §7): atomically verifies task
+    // ownership, visibility, readers == 0, and no conflicting work under index
+    // lock; immediately returns Conflict on active reader without waiting or
+    // cancelling; does not register background retry on pre-rename failure.
+    Result<void> delete_user_data(
+        TaskId task, DataId id, std::chrono::steady_clock::time_point deadline);
     // Read-only data-side predicate for Task retirement.
     Result<bool> retire_eligible(TaskId task) const;
     // Snapshot of currently visible final Data IDs belonging to task.
@@ -86,8 +94,14 @@ public:
     Result<RetentionSelection> select_retention(
         TaskId task, const RetentionPolicy& policy,
         std::uint64_t committed_recording_floor_ns = 0) const;
+    // Per-(TaskId, PipelineId) retention selection (§7).
+    Result<RetentionSelection> select_retention(
+        TaskId task, PipelineId pipeline, const RetentionPolicy& policy,
+        std::uint64_t committed_recording_floor_ns = 0) const;
     // Rebuilds the Task retention baseline from verified final Data only.
     Result<std::uint64_t> recording_end(TaskId task) const;
+    // Rebuilds the per-(TaskId, PipelineId) retention baseline from verified final Data only.
+    Result<std::uint64_t> recording_end(TaskId task, PipelineId pipeline) const;
     Result<bool> retry_pending_delete(
         TaskId task, std::chrono::steady_clock::time_point now,
         std::chrono::steady_clock::time_point deadline);

@@ -90,7 +90,8 @@ add_library(rodaq_daq_obj OBJECT
     src/work_id.cpp
     src/uuid.cpp
     src/persistence/atomic_file.cpp
-    src/persistence/digest.cpp)
+    src/persistence/digest.cpp
+    src/persistence/safe_tree.cpp)
 target_sources(rodaq_daq_obj PRIVATE
     src/daq/composition.cpp src/daq/run_configuration.cpp src/daq/runtime.cpp src/daq/startup.cpp
     src/system/system_service.cpp

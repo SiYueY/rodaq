@@ -26,14 +26,17 @@ Result<std::unique_ptr<SegmentCommitter>> SegmentCommitter::create(
     if (!valid.ok()) {
         return valid.status();
     }
-    // Unknown writes cannot become normal committed data, and a Segment
-    // with zero written records is not an data.
+    // Manifest 4.0 normal publish invariants (§4.2):
+    // - every attributed stream has accepted == consumed > 0, known_unconsumed == unknown == 0
+    // - output_summary has output_units > 0, output_failures == 0
+    // (policy_unused <= total_consumed is already verified by validate_manifest)
     if (std::any_of(
-            manifest.coverage.begin(), manifest.coverage.end(),
-            [](const auto& item) { return item.unknown != 0; }) ||
-        std::none_of(manifest.coverage.begin(), manifest.coverage.end(), [](const auto& item) {
-            return item.written != 0;
-        })) {
+            manifest.input_coverage.begin(), manifest.input_coverage.end(),
+            [](const auto& item) {
+                return item.accepted == 0 || item.consumed != item.accepted ||
+                       item.known_unconsumed != 0 || item.unknown != 0;
+            }) ||
+        manifest.output_summary.output_units == 0 || manifest.output_summary.output_failures != 0) {
         return Status(StatusCode::DataLoss, {});
     }
     if (manifest.files.size() != files->evidence().size()) {
@@ -105,8 +108,15 @@ Result<DataCharge> SegmentCommitter::take_committed_charge() {
     return reservation_.volume.settle_retained();
 }
 
+Result<DataCharge> SegmentCommitter::take_verified_published_charge() {
+    if (!rename_published()) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    return reservation_.volume.settle_retained();
+}
+
 Result<void> SegmentCommitter::abort_after_cleanup() {
-    if (committed_) {
+    if (rename_published()) {
         return Status(StatusCode::InvalidState, {});
     }
     return reservation_.volume.settle_aborted_after_cleanup();

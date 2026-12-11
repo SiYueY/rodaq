@@ -389,8 +389,8 @@ TEST_F(AdmissionTest, AcceptedCopyAndActualFileTransferAllOwnershipIntoAtomicCom
         files.value()->evidence(),
         rodaq::WallTime{std::chrono::nanoseconds{1700000000000000000LL}});
     ASSERT_TRUE(manifest.ok());
-    EXPECT_EQ(manifest.value().coverage[0].accepted, 1ULL);
-    EXPECT_EQ(manifest.value().coverage[0].written, 1ULL);
+    EXPECT_EQ(manifest.value().input_coverage[0].accepted, 1ULL);
+    EXPECT_EQ(manifest.value().input_coverage[0].consumed, 1ULL);
     auto reservation = segment_->handoff_sealed(files.value()->storage_bytes());
     ASSERT_TRUE(reservation.ok());
     auto commit =

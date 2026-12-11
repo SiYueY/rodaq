@@ -1,5 +1,6 @@
 #include "data/managed_volume.hpp"
 #include "persistence/json.hpp"
+#include "persistence/safe_tree.hpp"
 
 #include <gtest/gtest.h>
 
@@ -208,13 +209,13 @@ TEST_F(ManagedVolumeTest, VolumeMarkerContentDigestMatchesFixedVector) {
     constexpr std::string_view kCreatedAt = "2026-11-27T00:00:00.000000000Z";
     // SHA-256("rodaq.volume.v1\0" ||
     //   "{\"created_at\":\"2026-11-27T00:00:00.000000000Z\","
-    //   "\"format_version\":\"3.0\","
+    //   "\"format_version\":\"4.0\","
     //   "\"volume_id\":\"01234567-89ab-4cde-8fab-0123456789ab\"}")
     constexpr std::string_view kExpectedDigest =
-        "sha256:3a57a6f59ab60728c38f3ac12f25ad902abc47aa87801cee93cb16e06f8d1764";
+        "sha256:6eabafe93804277d8319ec7f13404cdb17832b93cc92b1c2949d3564be54edfb";
 
     persistence::Json doc = {
-        {"format_version", "3.0"},
+        {"format_version", "4.0"},
         {"volume_id", kVolumeId},
         {"created_at", kCreatedAt},
     };
@@ -229,7 +230,7 @@ TEST_F(ManagedVolumeTest, VolumeMarkerContentDigestMatchesFixedVector) {
     ASSERT_TRUE(fs::create_directory(root_ / ".rodaq/data"));
     const std::string reordered = std::string(R"({"volume_id":")") + std::string(kVolumeId) +
                                   R"(","content_digest":")" + std::string(kExpectedDigest) +
-                                  R"(","format_version":"3.0","created_at":")" +
+                                  R"(","format_version":"4.0","created_at":")" +
                                   std::string(kCreatedAt) + R"("})";
     ASSERT_TRUE(
         persistence::publish_file(
@@ -275,6 +276,18 @@ TEST_F(ManagedVolumeTest, ConcurrentPipelineStagingAndSpaceQueriesRetainTheSameV
     EXPECT_EQ(
         std::distance(fs::directory_iterator(owner->data_directory()), fs::directory_iterator()),
         8);
+}
+
+TEST_F(ManagedVolumeTest, UnsupportedOpenat2FailsBeforeAnyVolumeMutation) {
+    struct ResetProbe {
+        ~ResetProbe() { persistence::set_openat2_probe_fault_for_test(0); }
+    } reset;
+    for (const int error : {ENOSYS, EPERM}) {
+        persistence::set_openat2_probe_fault_for_test(error);
+        auto opened = ManagedVolume::open(root_, VolumeOpenMode::Initialize);
+        EXPECT_EQ(opened.status().code(), StatusCode::Unavailable);
+        EXPECT_TRUE(fs::is_empty(root_));
+    }
 }
 
 }  // namespace

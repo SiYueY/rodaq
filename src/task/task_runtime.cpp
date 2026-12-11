@@ -138,7 +138,7 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                      !source.quiescence.segment_resources_settled)) {
                     facts.data_impact = DataImpact::PersistenceUnknown;
                 } else if (facts.known_failed_records != 0) {
-                    facts.data_impact = DataImpact::AcceptedKnownFailed;
+                    facts.data_impact = DataImpact::AcceptedKnownUnconsumed;
                 }
                 for (auto& stream : row.streams) {
                     const auto found = std::find_if(

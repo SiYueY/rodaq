@@ -4,50 +4,38 @@
 #include <chrono>
 #include <limits>
 #include <new>
+#include <optional>
 
 #include "../uuid.hpp"
 
 namespace rodaq::data {
+namespace {
 
-Result<bool> DataCatalog::retry_pending_delete(
-    TaskId task, std::chrono::steady_clock::time_point now,
-    std::chrono::steady_clock::time_point deadline) {
-    std::optional<DataId> target;
-    {
-        std::lock_guard<std::mutex> lock(state_->index);
-        for (const auto& slot : state_->slots) {
-            if ((slot.deleting_pending || slot.delete_failure != StatusCode::Ok) && slot.entry &&
-                slot.entry->info.summary.task_id == task && slot.work == CatalogWork::None &&
-                now >= slot.delete_retry_after) {
-                target = DataId{slot.segment_id};
-                break;
-            }
-        }
-    }
-    if (!target) {
-        return false;
-    }
-    auto deleted = delete_data(*target, deadline);
-    if (!deleted.ok()) {
-        return deleted.status();
-    }
-    return true;
+bool matches_scope(
+    const DataSummary& summary, TaskId task, std::optional<PipelineId> pipeline) noexcept {
+    return summary.task_id == task && (!pipeline || summary.pipeline_id == *pipeline);
 }
 
-Result<std::uint64_t> DataCatalog::recording_end(TaskId task) const {
-    if (!uuid::nonzero(task.value)) {
-        return Status(StatusCode::InvalidArgument, "Invalid Task identity");
+Result<std::uint64_t> recording_end_impl(
+    const std::shared_ptr<CatalogState>& state, TaskId task, std::optional<PipelineId> pipeline) {
+    if (!uuid::nonzero(task.value) || (pipeline && *pipeline == 0)) {
+        return Status(StatusCode::InvalidArgument, "Invalid retention scope identity");
     }
-    std::lock_guard<std::mutex> lock(state_->index);
-    if (state_->scanning || state_->startup_health != StatusCode::Ok ||
-        state_->startup_corrupt_count != 0) {
+    std::lock_guard<std::mutex> lock(state->index);
+    if (state->scanning || state->startup_health != StatusCode::Ok ||
+        state->startup_corrupt_count != 0) {
         return Status(
             StatusCode::Unavailable, "Cannot prove Task retention baseline; inspect volume");
     }
     std::uint64_t end = 0;
-    for (const auto& slot : state_->slots) {
-        if (slot.entry && slot.entry->info.summary.task_id == task) {
-            if (slot.failure == StatusCode::DataLoss) {
+    for (const auto& slot : state->slots) {
+        if (slot.frame && slot.frame->sealed.task_id == task &&
+            (!pipeline || slot.frame->sealed.manifest.identity.pipeline_id == *pipeline) &&
+            slot.failure != StatusCode::Ok) {
+            return Status(StatusCode::Unavailable, "Task contains unresolved published Data");
+        }
+        if (slot.entry && matches_scope(slot.entry->info.summary, task, pipeline)) {
+            if (slot.failure != StatusCode::Ok) {
                 return Status(StatusCode::Unavailable, "Task contains unverified Data");
             }
             if (slot.visible || slot.deleting_pending) {
@@ -58,9 +46,11 @@ Result<std::uint64_t> DataCatalog::recording_end(TaskId task) const {
     return end;
 }
 
-Result<RetentionSelection> DataCatalog::select_retention(
-    TaskId task, const RetentionPolicy& policy, std::uint64_t committed_recording_floor_ns) const {
-    if (!uuid::nonzero(task.value) || (policy.max_duration && policy.max_duration->count() <= 0) ||
+Result<RetentionSelection> select_retention_impl(
+    const std::shared_ptr<CatalogState>& state, TaskId task, std::optional<PipelineId> pipeline,
+    const RetentionPolicy& policy, std::uint64_t committed_recording_floor_ns) {
+    if (!uuid::nonzero(task.value) || (pipeline && *pipeline == 0) ||
+        (policy.max_duration && policy.max_duration->count() <= 0) ||
         (policy.max_physical_bytes && *policy.max_physical_bytes == 0)) {
         return Status(StatusCode::InvalidArgument, {});
     }
@@ -77,22 +67,28 @@ Result<RetentionSelection> DataCatalog::select_retention(
         RetentionSelection result;
         result.committed_recording_end_ns = committed_recording_floor_ns;
         std::vector<std::shared_ptr<CatalogEntry>> selected;
-        selected.reserve(state_->slots.size());
+        selected.reserve(state->slots.size());
         {
-            std::lock_guard<std::mutex> lock(state_->index);
-            if (state_->options.volume->protection() != StatusCode::Ok) {
-                return Status(state_->options.volume->protection(), {});
+            std::lock_guard<std::mutex> lock(state->index);
+            if (state->options.volume->protection() != StatusCode::Ok) {
+                return Status(state->options.volume->protection(), {});
             }
-            if (state_->startup_corrupt_count != 0 || state_->startup_health != StatusCode::Ok) {
+            if (state->startup_corrupt_count != 0 || state->startup_health != StatusCode::Ok) {
                 return Status(StatusCode::Unavailable, "Retention baseline is not verified");
             }
-            for (const auto& slot : state_->slots) {
-                if (slot.entry && slot.entry->info.summary.task_id == task &&
-                    slot.failure == StatusCode::DataLoss) {
+            for (const auto& slot : state->slots) {
+                if (slot.frame && slot.frame->sealed.task_id == task &&
+                    (!pipeline || slot.frame->sealed.manifest.identity.pipeline_id == *pipeline) &&
+                    slot.failure != StatusCode::Ok) {
+                    return Status(
+                        StatusCode::Unavailable, "Task contains unresolved published Data");
+                }
+                if (slot.entry && matches_scope(slot.entry->info.summary, task, pipeline) &&
+                    slot.failure != StatusCode::Ok) {
                     return Status(StatusCode::Unavailable, "Task contains unverified Data");
                 }
                 if ((!slot.visible && !slot.deleting_pending) || !slot.entry ||
-                    !(slot.entry->info.summary.task_id == task)) {
+                    !matches_scope(slot.entry->info.summary, task, pipeline)) {
                     continue;
                 }
                 const auto& summary = slot.entry->info.summary;
@@ -144,6 +140,52 @@ Result<RetentionSelection> DataCatalog::select_retention(
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
     }
+}
+
+}  // namespace
+
+Result<bool> DataCatalog::retry_pending_delete(
+    TaskId task, std::chrono::steady_clock::time_point now,
+    std::chrono::steady_clock::time_point deadline) {
+    std::optional<DataId> target;
+    {
+        std::lock_guard<std::mutex> lock(state_->index);
+        for (const auto& slot : state_->slots) {
+            if ((slot.deleting_pending || slot.delete_failure != StatusCode::Ok) && slot.entry &&
+                slot.entry->info.summary.task_id == task && slot.work == CatalogWork::None &&
+                now >= slot.delete_retry_after) {
+                target = DataId{slot.segment_id};
+                break;
+            }
+        }
+    }
+    if (!target) {
+        return false;
+    }
+    auto deleted = delete_data(*target, deadline);
+    if (!deleted.ok()) {
+        return deleted.status();
+    }
+    return true;
+}
+
+Result<std::uint64_t> DataCatalog::recording_end(TaskId task) const {
+    return recording_end_impl(state_, task, std::nullopt);
+}
+
+Result<std::uint64_t> DataCatalog::recording_end(TaskId task, PipelineId pipeline) const {
+    return recording_end_impl(state_, task, pipeline);
+}
+
+Result<RetentionSelection> DataCatalog::select_retention(
+    TaskId task, const RetentionPolicy& policy, std::uint64_t committed_recording_floor_ns) const {
+    return select_retention_impl(state_, task, std::nullopt, policy, committed_recording_floor_ns);
+}
+
+Result<RetentionSelection> DataCatalog::select_retention(
+    TaskId task, PipelineId pipeline, const RetentionPolicy& policy,
+    std::uint64_t committed_recording_floor_ns) const {
+    return select_retention_impl(state_, task, pipeline, policy, committed_recording_floor_ns);
 }
 
 }  // namespace rodaq::data

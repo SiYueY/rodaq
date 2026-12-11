@@ -21,9 +21,10 @@ struct FileEvidence {
 class SegmentCommitter;
 
 // Single Commit-lane owner, retained through actual filesystem calls. Validates
-// the flat regular-file set and exact physical sizes without mandatory full-file
-// SHA-256 readback, writes manifest.json, and performs same-parent atomic
-// no-replace publication (<id>.tmp -> <id>).
+// the bounded nested regular-file tree via openat2 without mandatory full-file
+// SHA-256 readback, writes manifest.json, performs bottom-up directory sync
+// when hardened, and performs same-parent atomic no-replace publication
+// (<id>.tmp -> <id>).
 class SealedFiles {
 public:
     static Result<std::unique_ptr<SealedFiles>> open(
@@ -42,6 +43,7 @@ public:
     Result<void> sync_tree();
     Result<void> verify() const;
     bool durable_tree() const noexcept;
+    bool rename_published() const noexcept;
     std::uint64_t segment_id() const noexcept;
     VolumeId volume_id() const noexcept;
 

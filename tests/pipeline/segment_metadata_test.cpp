@@ -134,11 +134,11 @@ TEST(SegmentMetadata, ExactOnceSettlementBuildsTheAcceptedDescriptorAndRecording
     auto captured = metadata.capture_manifest(files(), committed_at());
     ASSERT_TRUE(captured.ok()) << captured.status().message();
     EXPECT_EQ(captured.value().logical_bytes, 17ULL);
-    EXPECT_EQ(captured.value().coverage[0].accepted, 2ULL);
-    EXPECT_EQ(captured.value().coverage[0].written, 1ULL);
-    EXPECT_EQ(captured.value().coverage[0].known_failed, 1ULL);
-    EXPECT_EQ(captured.value().coverage[0].first_sequence, 10ULL);
-    EXPECT_EQ(captured.value().coverage[0].last_sequence, 11ULL);
+    EXPECT_EQ(captured.value().input_coverage[0].accepted, 2ULL);
+    EXPECT_EQ(captured.value().input_coverage[0].consumed, 1ULL);
+    EXPECT_EQ(captured.value().input_coverage[0].known_unconsumed, 1ULL);
+    EXPECT_EQ(captured.value().input_coverage[0].first_sequence, 10ULL);
+    EXPECT_EQ(captured.value().input_coverage[0].last_sequence, 11ULL);
     EXPECT_EQ(captured.value().descriptors[0].accepted_records, 2ULL);
     EXPECT_EQ(captured.value().first_receive_monotonic, 100ULL);
     EXPECT_EQ(captured.value().last_receive_monotonic, 200ULL);
@@ -171,7 +171,7 @@ TEST(SegmentMetadata, UnenteredRecordCannotBeWrittenOrUnknownAndPendingNativeRet
     EXPECT_EQ(metadata.snapshot().native_inflight, 0ULL);
     auto captured = metadata.capture_manifest(files(), committed_at());
     ASSERT_TRUE(captured.ok());
-    EXPECT_EQ(captured.value().coverage[0].unknown, 1ULL);
+    EXPECT_EQ(captured.value().input_coverage[0].unknown, 1ULL);
 }
 
 TEST(SegmentMetadata, DroppedUnfinishedOwnersNeverInventClassificationOrActualNativeReturn) {
@@ -231,7 +231,7 @@ TEST(SegmentMetadata, TransferredFailedDescriptorRetainsCountAndUnusedReadyFacts
     auto captured = ready.value().capture_manifest(files(), committed_at());
     ASSERT_TRUE(captured.ok());
     EXPECT_EQ(captured.value().descriptors.size(), 1U);
-    EXPECT_EQ(captured.value().coverage.size(), 1U);
+    EXPECT_EQ(captured.value().input_coverage.size(), 1U);
 }
 
 TEST(SegmentMetadata, ConcurrentStreamOwnersKeepExactCountsAndNoUnresolvedOrPendingReservations) {
@@ -305,9 +305,13 @@ TEST(SegmentMetadata, ClosingAndObserverExpirationCannotFinishTheActualInflightC
 
 TEST(SegmentMetadata, CumulativeManifestBudgetRejectsOverflowAndRollsBackOnAbandon) {
     auto bound_limits = limits();
-    const auto base = data::manifest_base_upper_bound(
-        rodaq::test::manifest_identity(), 2, envelope().max_files,
-        envelope().max_relative_path_bytes);
+    bound_limits.max_files = envelope().max_files;
+    bound_limits.max_dirs = envelope().max_dirs;
+    bound_limits.max_tree_depth = envelope().max_tree_depth;
+    bound_limits.max_relative_path_bytes = envelope().max_relative_path_bytes;
+    bound_limits.max_total_path_bytes = envelope().max_total_path_bytes;
+    const auto base =
+        data::manifest_base_upper_bound(rodaq::test::manifest_identity(), 2, bound_limits);
     ASSERT_TRUE(base.ok()) << base.status().message();
     auto d1 = rodaq::test::manifest_descriptor(1, 1);
     d1.metadata_format = "ros2/1.0";

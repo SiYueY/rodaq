@@ -11,6 +11,7 @@ add_library(rodaq_server_lib STATIC
     src/service_call_executor.cpp
     src/download/download_session.cpp
     src/download/download_registry.cpp
+    src/download/tar_stream.cpp
     src/static_assets.cpp
     src/server_app.cpp
 )

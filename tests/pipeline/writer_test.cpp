@@ -239,7 +239,7 @@ TEST_F(PipelineWriterTest, WritesDrainsSealsAndCommitsCleanSegment) {
         files.value()->evidence(),
         rodaq::WallTime{std::chrono::nanoseconds{1700000000000000000LL}});
     ASSERT_TRUE(manifest.ok());
-    EXPECT_EQ(manifest.value().coverage.size(), 2U);
+    EXPECT_EQ(manifest.value().input_coverage.size(), 2U);
     EXPECT_EQ(manifest.value().logical_bytes, 8ULL);
     auto reservation = segment_->handoff_sealed(files.value()->storage_bytes());
     ASSERT_TRUE(reservation.ok());

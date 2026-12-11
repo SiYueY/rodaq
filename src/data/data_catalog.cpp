@@ -45,8 +45,8 @@ Result<void> cleanup_staging(const CatalogOptions& options, std::uint64_t segmen
             return Status(StatusCode::Unavailable, {});
         }
         const auto staging_name = final_name + ".tmp";
-        std::uint32_t remaining = 1024;
-        auto removed = remove_tree_bounded(parent.get(), staging_name.c_str(), 4, remaining);
+        auto removed = persistence::remove_safe_tree_bounded(
+            parent.get(), staging_name.c_str(), safe_tree_limits_from(options.manifest));
         if (!removed.ok()) {
             return removed.status();
         }
@@ -239,6 +239,43 @@ Result<void> DataCatalog::commit(SealedSegment sealed, bool* settled) {
         return cleaned.ok() ? Result<void>(Status(failure, {})) : Result<void>(cleaned.status());
     };
 
+    // A successful rename is irreversible here, even when the required parent
+    // sync or Catalog projection fails. Retain physical ownership and protect
+    // the namespace; never run the staging cleanup path for this owner.
+    const auto fail_after_publish = [&](StatusCode failure) -> Result<void> {
+        state->options.capacity->protect(failure);
+        auto entry = verify_final_data(state->options, id);
+        if (entry.ok()) {
+            auto charge = frame->committer->take_verified_published_charge();
+            if (charge.ok()) {
+                entry.value()->charge.emplace(std::move(charge.value()));
+                entry.value()->info.summary.data_impact = DataImpact::PersistenceUnknown;
+                entry.value()->read_blocked = true;
+                {
+                    std::lock_guard<std::mutex> lock(state->index);
+                    auto& slot = state->slots[at];
+                    slot.entry = std::move(entry.value());
+                    slot.visible = false;
+                    slot.work = CatalogWork::None;
+                    slot.failure = failure;
+                    slot.frame.reset();
+                }
+                frame->committer.reset();
+                if (settled) {
+                    *settled = true;
+                }
+                return Status(failure, {});
+            }
+        }
+        // If final evidence or charge transfer cannot be proved, retain the
+        // actual frame in its bounded slot until restart/reconciliation.
+        std::lock_guard<std::mutex> lock(state->index);
+        auto& slot = state->slots[at];
+        slot.work = CatalogWork::None;
+        slot.failure = failure;
+        return Status(failure, {});
+    };
+
     // Before a Catalog claim, the incoming job still owns the handoff.
     // On rejection clean only if no other Catalog owner claims that identity.
     const auto fail_unclaimed = [&](StatusCode failure) -> Result<void> {
@@ -286,8 +323,8 @@ Result<void> DataCatalog::commit(SealedSegment sealed, bool* settled) {
         }
         auto& input = frame->sealed;
         auto files = SealedFiles::open(
-            state->options.volume, id, input.files, input.envelope,
-            input.manifest_limits.max_bytes);
+            state->options.volume, id, input.files, input.envelope, input.manifest_limits.max_bytes,
+            state->options.commit_faults);
         if (!files.ok()) {
             return fail_before_publish(files.status().code());
         }
@@ -308,25 +345,21 @@ Result<void> DataCatalog::commit(SealedSegment sealed, bool* settled) {
         frame->committer = std::move(committer.value());
         auto committed = frame->committer->commit();
         if (!committed.ok()) {
+            // Post-rename failure (§4.3): final directory is already visible on disk with
+            // unknown durability; preserve it without cleanup/retry and report fault.
+            if (frame->committer->rename_published()) {
+                return fail_after_publish(committed.status().code());
+            }
             return fail_before_publish(committed.status().code());
         }
         // Final directory is now published. Verify and expose in Catalog.
         auto entry = verify_final_data(state->options, id);
         if (!entry.ok()) {
-            std::lock_guard<std::mutex> lock(state->index);
-            state->slots[at].work = CatalogWork::None;
-            state->slots[at].failure = entry.status().code();
-            state->slots[at].frame.reset();
-            return entry.status();
+            return fail_after_publish(entry.status().code());
         }
         auto charge = frame->committer->take_committed_charge();
         if (!charge.ok()) {
-            state->corrupt(id);
-            std::lock_guard<std::mutex> lock(state->index);
-            state->slots[at].work = CatalogWork::None;
-            state->slots[at].failure = charge.status().code();
-            state->slots[at].frame.reset();
-            return charge.status();
+            return fail_after_publish(charge.status().code());
         }
         entry.value()->charge.emplace(std::move(charge.value()));
         const auto committed_entry = entry.value();
@@ -352,9 +385,23 @@ Result<void> DataCatalog::commit(SealedSegment sealed, bool* settled) {
         }
         return {};
     } catch (const std::bad_alloc&) {
+        if (claimed && frame && frame->committer && frame->committer->rename_published()) {
+            state->options.capacity->protect(StatusCode::ResourceExhausted);
+            std::lock_guard<std::mutex> lock(state->index);
+            state->slots[at].work = CatalogWork::None;
+            state->slots[at].failure = StatusCode::ResourceExhausted;
+            return Status(StatusCode::ResourceExhausted, {});
+        }
         return claimed ? fail_before_publish(StatusCode::ResourceExhausted)
                        : fail_unclaimed(StatusCode::ResourceExhausted);
     } catch (...) {
+        if (claimed && frame && frame->committer && frame->committer->rename_published()) {
+            state->options.capacity->protect(StatusCode::Internal);
+            std::lock_guard<std::mutex> lock(state->index);
+            state->slots[at].work = CatalogWork::None;
+            state->slots[at].failure = StatusCode::Internal;
+            return Status(StatusCode::Internal, {});
+        }
         return claimed ? fail_before_publish(StatusCode::Internal)
                        : fail_unclaimed(StatusCode::Internal);
     }
