@@ -27,7 +27,7 @@ bool increment(std::uint64_t& value, std::uint64_t amount = 1) noexcept {
 RecordingInstance::RecordingInstance(
     RecordingIdentity owner, time::PlaybackAnchor anchor, StreamTable stream_table,
     RecordBudget record_budget, PayloadPool pool, RecordQueue record_queue, InstanceLimits limits,
-    DescriptorPreparation prepare, ReceiveClock sample, RecordNotification accepted)
+    ReceiveClock sample, QueueNotification wake_writer)
 : identity(owner),
   gate(owner.instance_id, owner.control_generation),
   streams(std::move(stream_table)),
@@ -36,9 +36,8 @@ RecordingInstance::RecordingInstance(
   queue(std::move(record_queue)),
   limits_(limits),
   playback_anchor_(anchor),
-  prepare_(std::move(prepare)),
   sample_(sample),
-  accepted_(std::move(accepted)) {
+  wake_(std::move(wake_writer)) {
     facts_.streams.resize(streams.bindings().size());
     for (std::size_t i = 0; i < streams.bindings().size(); ++i) {
         facts_.streams[i].stream_id = streams.bindings()[i].stream_id;
@@ -47,12 +46,14 @@ RecordingInstance::RecordingInstance(
 
 Result<std::shared_ptr<RecordingInstance>> RecordingInstance::create(
     RecordingIdentity identity, std::vector<StreamPreparation> prepared, InstanceLimits limits,
-    DescriptorPreparation prepare, ReceiveClock sample, RecordNotification accepted) {
+    ReceiveClock sample, QueueNotification wake_writer) {
     if (!uuid::nonzero(identity.task_id.value) || identity.pipeline_id == 0 ||
-        !valid_instance_id(identity.instance_id) || identity.control_generation == 0 || !prepare ||
+        !valid_instance_id(identity.instance_id) || identity.control_generation == 0 ||
         sample == nullptr || limits.callback_concurrency == 0 ||
         limits.callback_concurrency > 1024 || limits.max_schema_bytes == 0 ||
-        limits.max_descriptor_metadata_bytes == 0) {
+        limits.max_descriptor_metadata_bytes == 0 || limits.control_queue_capacity == 0 ||
+        limits.control_queue_capacity > 65536 ||
+        limits.native_timeout <= std::chrono::nanoseconds::zero()) {
         return Status(StatusCode::InvalidArgument, {});
     }
     auto anchor_sample = sample();
@@ -80,14 +81,14 @@ Result<std::shared_ptr<RecordingInstance>> RecordingInstance::create(
         if (!payloads.ok()) {
             return payloads.status();
         }
-        auto queue = RecordQueue::create(limits.queue_capacity);
+        auto queue = RecordQueue::create(limits.queue_capacity, limits.control_queue_capacity);
         if (!queue.ok()) {
             return queue.status();
         }
         return std::shared_ptr<RecordingInstance>(new RecordingInstance(
             identity, anchor, std::move(table.value()), std::move(records.value()),
-            std::move(payloads.value()), std::move(queue.value()), limits, std::move(prepare),
-            sample, std::move(accepted)));
+            std::move(payloads.value()), std::move(queue.value()), limits, sample,
+            std::move(wake_writer)));
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
     }
@@ -115,10 +116,21 @@ rodaq_status_code_t RecordingInstance::c_prepare_descriptor(
     }
     try {
         auto* self = static_cast<RecordingInstance*>(context);
-        const auto raw_deadline = self->prepare_deadline_ns_.load(std::memory_order_acquire);
-        auto parsed_deadline = plugin::Deadline::from_native({raw_deadline});
-        const auto deadline =
-            parsed_deadline.ok() ? parsed_deadline.value() : plugin::Deadline::infinite();
+        plugin::Deadline deadline = plugin::Deadline::infinite();
+        if (self->gate.ever_opened()) {
+            // Runtime deferred bind: never reuse an expired Prepare absolute deadline.
+            auto runtime_deadline = plugin::Deadline::after(self->limits_.native_timeout);
+            if (!runtime_deadline.ok()) {
+                plugin::abi::write_error(error, runtime_deadline.status().message());
+                return static_cast<rodaq_status_code_t>(runtime_deadline.status().code());
+            }
+            deadline = runtime_deadline.value();
+        } else {
+            const auto raw_deadline = self->prepare_deadline_ns_.load(std::memory_order_acquire);
+            auto parsed_deadline = plugin::Deadline::from_native({raw_deadline});
+            deadline =
+                parsed_deadline.ok() ? parsed_deadline.value() : plugin::Deadline::infinite();
+        }
         auto result = self->prepare_descriptor(stream_id, *descriptor, deadline);
         if (!result.ok()) {
             plugin::abi::write_error(error, result.status().message());
@@ -224,54 +236,125 @@ Result<rodaq_descriptor_id_t> RecordingInstance::prepare_descriptor(
     if (stream_id == 0 || proposal.stream_id != stream_id) {
         return Status(StatusCode::InvalidArgument, {});
     }
-    // Bind-once during Prepare only: reject after Open or control fence.
-    if (gate.ever_opened() || gate.admission_fenced()) {
-        return Status(StatusCode::InvalidState, {});
-    }
     auto* stream = streams.find(stream_id);
     if (!stream) {
         return Status(StatusCode::NotFound, {});
     }
-    std::shared_ptr<RecordingSegment> segment;
-    {
-        std::lock_guard<std::mutex> lock(stream->mutex);
-        if (stream->active_descriptor) {
-            // Bind-once: runtime/duplicate re-bind is rejected fail-closed.
-            return Status(StatusCode::Conflict, {});
-        }
-        if (!stream->segment) {
-            return Status(StatusCode::InvalidState, {});
-        }
-        segment = stream->segment;
+    const auto candidate_id = next_descriptor_id_.fetch_add(1, std::memory_order_relaxed);
+    if (candidate_id == 0) {
+        return Status(StatusCode::ResourceExhausted, {});
     }
-    const rodaq_descriptor_id_t descriptor_id = 1;
     auto created = Descriptor::create(
-        proposal, descriptor_id, limits_.max_schema_bytes, limits_.max_descriptor_metadata_bytes);
+        proposal, candidate_id, limits_.max_schema_bytes, limits_.max_descriptor_metadata_bytes);
     if (!created.ok()) {
         return created.status();
     }
     auto next = std::move(created.value());
-    auto prepared = prepare_(segment, next, deadline);
-    if (!prepared.ok()) {
-        if (segment->capacity_snapshot().admission_failure != StatusCode::Ok) {
-            (void)establish_control_fence();
-        }
-        return prepared.status();
-    }
+
+    bool conflict = false;
     {
         std::lock_guard<std::mutex> lock(stream->mutex);
-        if (stream->active_descriptor || stream->segment != segment || gate.ever_opened() ||
-            gate.admission_fenced()) {
-            return Status(StatusCode::Conflict, {});
+        if (stream->bind_state == DescriptorBindState::Bound && stream->active_descriptor) {
+            if (stream->active_descriptor->facts == next->facts) {
+                return stream->active_descriptor->descriptor_id;
+            }
+            conflict = true;
+        } else if (stream->bind_state == DescriptorBindState::Binding && stream->binding_proposal) {
+            if (stream->binding_proposal->facts == next->facts) {
+                return Status(
+                    StatusCode::Unavailable, "Stream descriptor binding already in progress");
+            }
+            conflict = true;
+        } else {
+            if (gate.admission_fenced()) {
+                return Status(StatusCode::InvalidState, {});
+            }
+            stream->bind_state = DescriptorBindState::Binding;
+            stream->binding_proposal = next;
+        }
+    }
+    if (conflict) {
+        {
+            std::lock_guard<std::mutex> lock(facts_mutex_);
+            facts_.terminal_failure = true;
+            readiness_changed_.notify_all();
+        }
+        (void)establish_control_fence();
+        return Status(StatusCode::Conflict, "Conflicting descriptor facts for bound stream");
+    }
+
+    const auto rollback_binding = [&] {
+        std::lock_guard<std::mutex> lock(stream->mutex);
+        if (stream->bind_state == DescriptorBindState::Binding &&
+            stream->binding_proposal == next) {
+            stream->bind_state = DescriptorBindState::Unbound;
+            stream->binding_proposal.reset();
+        }
+    };
+
+    auto control_slot = queue.reserve_control();
+    if (!control_slot.ok()) {
+        rollback_binding();
+        return control_slot.status();
+    }
+    std::shared_ptr<ControlReply<void>> reply;
+    try {
+        reply = std::make_shared<ControlReply<void>>();
+    } catch (const std::bad_alloc&) {
+        rollback_binding();
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+    {
+        auto order = gate.enter_control_order(identity.instance_id, identity.control_generation);
+        if (!order.ok()) {
+            rollback_binding();
+            return Status(StatusCode::InvalidState, {});
+        }
+        queue.publish_control(
+            std::move(control_slot.value()),
+            DescriptorControlItem{next, deadline, identity.control_generation, reply});
+    }
+    if (wake_) {
+        try {
+            wake_();
+        } catch (...) {
+            (void)establish_control_fence();
+            rollback_binding();
+            return Status(StatusCode::Internal, {});
+        }
+    }
+
+    auto prepared = reply->wait(deadline);
+    if (!prepared.ok()) {
+        if (prepared.status().code() == StatusCode::DeadlineExceeded) {
+            // Fence admission so any late Storage return cannot publish an invalidated token;
+            // DescriptorRef stays alive inside the queued/in-flight control item until real return.
+            (void)establish_control_fence();
+        }
+        rollback_binding();
+        return prepared.status();
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(stream->mutex);
+        if (gate.admission_fenced() || stream->bind_state != DescriptorBindState::Binding ||
+            stream->binding_proposal != next) {
+            if (stream->binding_proposal == next) {
+                stream->bind_state = DescriptorBindState::Unbound;
+                stream->binding_proposal.reset();
+            }
+            return Status(StatusCode::InvalidState, {});
         }
         stream->active_descriptor = next;
+        stream->binding_proposal.reset();
+        stream->bind_state = DescriptorBindState::Bound;
     }
     {
         std::lock_guard<std::mutex> lock(facts_mutex_);
         facts_.streams[stream_index(stream_id)].descriptor_ready = true;
         readiness_changed_.notify_all();
     }
-    return descriptor_id;
+    return next->descriptor_id;
 }
 
 Result<acquisition::RecordDisposition> RecordingInstance::submit_record(
@@ -339,9 +422,9 @@ Result<acquisition::RecordDisposition> RecordingInstance::submit_record(
                                      old, recorded, std::memory_order_relaxed)) {
         }
     }
-    if (submitted.ok() && submitted.value() == RODAQ_SUBMIT_ACCEPTED && accepted_) {
+    if (submitted.ok() && submitted.value() == RODAQ_SUBMIT_ACCEPTED && wake_) {
         try {
-            accepted_();
+            wake_();
         } catch (...) {
             (void)establish_control_fence(sample.value().monotonic_ns);
             std::lock_guard<std::mutex> lock(facts_mutex_);
@@ -418,11 +501,11 @@ bool RecordingInstance::ready_locked(const std::vector<ReadinessPolicy>& policie
     }
     for (std::size_t i = 0; i < policies.size(); ++i) {
         const auto& stream = facts_.streams[i];
-        if (!stream.descriptor_ready || !stream.evidence_complete) {
+        if (!stream.evidence_complete) {
             return false;
         }
         if (policies[i] == ReadinessPolicy::SourceReady) {
-            if (!stream.stream_ready) {
+            if (!stream.descriptor_ready || !stream.stream_ready) {
                 return false;
             }
         } else if (policies[i] != ReadinessPolicy::EntryReady) {
@@ -483,11 +566,7 @@ Result<void> RecordingInstance::establish_control_fence(
             fenced_monotonic_ = monotonic_ns;
         }
     }
-    for (const auto& binding : streams.bindings()) {
-        auto* stream = streams.find(binding.stream_id);
-        std::lock_guard<std::mutex> lock(stream->mutex);
-        stream->segment_changed.notify_all();
-    }
+    queue.cancel_pending_controls(Status(StatusCode::InvalidState, "Control fenced"));
     std::lock_guard<std::mutex> lock(facts_mutex_);
     readiness_changed_.notify_all();
     return result;

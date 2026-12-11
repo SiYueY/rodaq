@@ -92,6 +92,19 @@ Result<AdmissionCommit> AdmissionGate::enter_commit(
     return AdmissionCommit(*this, std::move(lock));
 }
 
+Result<std::unique_lock<std::mutex>> AdmissionGate::enter_control_order(
+    InstanceId instance_id, ControlGeneration generation) {
+    if (!valid_ || !(instance_id == instance_id_) ||
+        control_fence_.load(std::memory_order_acquire)) {
+        return Status(StatusCode::Conflict, {});
+    }
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (generation != authority_generation_ || control_fence_.load(std::memory_order_acquire)) {
+        return Status(StatusCode::Conflict, {});
+    }
+    return lock;
+}
+
 Result<std::unique_lock<std::mutex>> AdmissionGate::enter_segment_cut(
     InstanceId instance_id, ControlGeneration generation) {
     if (!valid_ || !(instance_id == instance_id_) ||
@@ -106,6 +119,18 @@ Result<std::unique_lock<std::mutex>> AdmissionGate::enter_segment_cut(
         return Status(StatusCode::InvalidState, {});
     }
     return lock;
+}
+
+Result<std::pair<GateSnapshot, std::unique_lock<std::mutex>>> AdmissionGate::close_and_lock(
+    InstanceId instance_id) {
+    if (!valid_ || !(instance_id == instance_id_)) {
+        return Status(StatusCode::Conflict, {});
+    }
+    control_fence_.store(true, std::memory_order_release);
+    std::unique_lock<std::mutex> lock(mutex_);
+    open_ = false;
+    auto snap = snapshot_locked();
+    return std::make_pair(snap, std::move(lock));
 }
 
 Result<void> AdmissionGate::establish_control_fence(InstanceId instance_id) noexcept {

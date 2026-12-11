@@ -61,6 +61,7 @@ public:
 
     Result<RecordCandidate> reserve_record(
         std::uint64_t logical_bytes, std::uint64_t now_monotonic_ns);
+    Result<void> attribute_input(std::uint64_t logical_bytes);
     Result<void> observe_usage(const storage::SegmentUsage& usage);
     void mark_effects_possible() noexcept;
     void invalidate_usage();

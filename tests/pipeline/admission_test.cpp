@@ -1,4 +1,5 @@
 #include "pipeline/admission.hpp"
+#include "pipeline/recording_segment.hpp"
 #include "data/segment_committer.hpp"
 #include "persistence/atomic_file.hpp"
 #include "pipeline/descriptor.hpp"
@@ -90,17 +91,14 @@ protected:
         auto segment = pipeline::RecordingSegment::prepare(
             std::move(identity), {1}, limits, manifest_limits, *volume_, 108192, 100);
         ASSERT_TRUE(segment.ok());
-        stream_.segment = std::move(segment.value());
+        segment_ = std::move(segment.value());
 
         stream_.active_descriptor = make_descriptor(1);
+        stream_.bind_state = pipeline::DescriptorBindState::Bound;
         ASSERT_TRUE(stream_.active_descriptor);
         auto facts = data::capture_manifest_descriptor(stream_.active_descriptor->view(), 0);
         ASSERT_TRUE(facts.ok());
-        auto descriptor_metadata =
-            stream_.segment->metadata.reserve_descriptor(std::move(facts.value()));
-        ASSERT_TRUE(descriptor_metadata.ok());
-        descriptor_metadata.value().transfer();
-        ASSERT_TRUE(descriptor_metadata.value().mark_prepared().ok());
+        ASSERT_TRUE(segment_->metadata.ensure_descriptor(std::move(facts.value())).ok());
 
         budget_.emplace(std::move(pipeline::RecordBudget::create(16, 128).value()));
         pool_.emplace(std::move(pipeline::PayloadPool::create({8192, 256, 8, 16}).value()));
@@ -114,7 +112,7 @@ protected:
     }
 
     void TearDown() override {
-        stream_.segment.reset();
+        segment_.reset();
         managed_volume_.reset();
         std::error_code ignored;
         std::filesystem::remove_all(root_, ignored);
@@ -144,11 +142,7 @@ protected:
         EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
         EXPECT_EQ(queue_->snapshot().reserved_slots, 0U);
         EXPECT_EQ(queue_->snapshot().queued_records, 0U);
-        EXPECT_EQ(stream_.segment->capacity_snapshot().records, 0ULL);
-        EXPECT_EQ(stream_.segment->capacity_snapshot().candidates, 0U);
         EXPECT_EQ(stream_.next_sequence, 1ULL);
-        EXPECT_EQ(stream_.segment->metadata.snapshot().pending_admissions, 0U);
-        EXPECT_EQ(stream_.segment->metadata.snapshot().accepted, 0ULL);
         EXPECT_EQ(gate_->snapshot().accepted_records, 0ULL);
     }
 
@@ -161,6 +155,7 @@ protected:
     }
 
     std::optional<data::VolumeCapacity> volume_;
+    std::shared_ptr<pipeline::RecordingSegment> segment_;
     pipeline::StreamAdmission stream_{1, 8};
     std::optional<pipeline::RecordBudget> budget_;
     std::optional<pipeline::PayloadPool> pool_;
@@ -175,7 +170,9 @@ protected:
     rodaq::storage::PrepareConfig storage_limits_{};
 };
 
-TEST_F(AdmissionTest, AcceptedRecordOwnsCopyAndRetainsSettlementAfterQueuePop) {
+TEST_F(AdmissionTest, AcceptedRecordOwnsCopyWithoutAnySegmentAndAllowsEmptyPayload) {
+    // S01: Admission works with zero Segment or Volume interaction.
+    segment_.reset();
     auto input = attempt();
     auto result = pipeline::submit_record(*domain_, stream_, input, received_);
     ASSERT_TRUE(result.ok());
@@ -184,18 +181,30 @@ TEST_F(AdmissionTest, AcceptedRecordOwnsCopyAndRetainsSettlementAfterQueuePop) {
     auto record = queue_->pop();
     ASSERT_TRUE(record);
     EXPECT_EQ(record->acceptance_sequence, 1ULL);
-    EXPECT_EQ(record->segment_id, 7ULL);
     EXPECT_EQ(record->recording_time_ns, 1100ULL);
     const auto view = record->view();
     EXPECT_TRUE(rodaq::storage::abi::valid_record(view));
     EXPECT_EQ(view.payload.data[0], 1U);
     EXPECT_EQ(budget_->snapshot().records, 1U);
     EXPECT_EQ(gate_->snapshot().accepted_records, 1ULL);
-    ASSERT_TRUE(record->settlement.finish(pipeline::RecordSettlementKind::KnownFailed, 0).ok());
     record.reset();
     EXPECT_EQ(budget_->snapshot().records, 0U);
     EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
-    EXPECT_EQ(stream_.segment->capacity_snapshot().records, 1ULL);
+
+    // A04: Empty payload (e.g. Zenoh empty PUT) is legal and preserves sequence.
+    auto empty_put = attempt();
+    empty_put.payload = {nullptr, 0};
+    auto empty_res = pipeline::submit_record(*domain_, stream_, empty_put, received_);
+    ASSERT_TRUE(empty_res.ok());
+    EXPECT_EQ(empty_res.value(), RODAQ_SUBMIT_ACCEPTED);
+    auto empty_rec = queue_->pop();
+    ASSERT_TRUE(empty_rec);
+    EXPECT_EQ(empty_rec->acceptance_sequence, 2ULL);
+    EXPECT_EQ(empty_rec->payload.size(), 0U);
+    EXPECT_TRUE(rodaq::storage::abi::valid_record(empty_rec->view()));
+    empty_rec.reset();
+    EXPECT_EQ(budget_->snapshot().records, 0U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
 }
 
 TEST_F(AdmissionTest, InvalidStaleOversizeAndClosedGateNeverConsumeSequenceOrCapacity) {
@@ -267,9 +276,6 @@ TEST_F(AdmissionTest, ConcurrentProducersPublishContinuousSameStreamSequencesAnd
             if (record->acceptance_sequence != expected++) {
                 failed = true;
             }
-            if (!record->settlement.finish(pipeline::RecordSettlementKind::KnownFailed, 0).ok()) {
-                failed = true;
-            }
         }
         if (expected != 401) {
             failed = true;
@@ -302,15 +308,10 @@ TEST_F(AdmissionTest, ConcurrentProducersPublishContinuousSameStreamSequencesAnd
     consumer.get();
     EXPECT_FALSE(failed);
     EXPECT_EQ(gate_->snapshot().accepted_records, 400ULL);
-    EXPECT_EQ(stream_.segment->metadata.snapshot().accepted, 400ULL);
-    EXPECT_EQ(stream_.segment->metadata.snapshot().known_failed, 400ULL);
-    EXPECT_EQ(stream_.segment->metadata.snapshot().unresolved_owners, 0ULL);
     EXPECT_EQ(stream_.next_sequence, 401ULL);
     EXPECT_EQ(budget_->snapshot().records, 0U);
     EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
     EXPECT_EQ(queue_->snapshot().reserved_slots, 0U);
-    EXPECT_EQ(stream_.segment->capacity_snapshot().candidates, 0U);
-    EXPECT_EQ(stream_.segment->capacity_snapshot().records, 400ULL);
 }
 
 #ifdef RODAQ_TEST_ADMISSION_ALLOCATION
@@ -331,7 +332,6 @@ TEST_F(AdmissionTest, PreparedCopyAndCommitAndFenceRollbackWorkWithAllocationDis
     EXPECT_EQ(result.value(), RODAQ_SUBMIT_ACCEPTED);
     auto record = queue_->pop();
     ASSERT_TRUE(record);
-    ASSERT_TRUE(record->settlement.finish(pipeline::RecordSettlementKind::KnownFailed, 0).ok());
     record.reset();
     ASSERT_TRUE(gate_->establish_control_fence(instance_).ok());
     admission_allocation::reject = true;
@@ -347,7 +347,6 @@ TEST_F(AdmissionTest, PreparedCopyAndCommitAndFenceRollbackWorkWithAllocationDis
     EXPECT_EQ(budget_->snapshot().records, 0U);
     EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
     EXPECT_EQ(queue_->snapshot().reserved_slots, 0U);
-    EXPECT_EQ(stream_.segment->capacity_snapshot().records, 1ULL);
     EXPECT_EQ(stream_.next_sequence, 2ULL);
 }
 #endif
@@ -361,20 +360,24 @@ TEST_F(AdmissionTest, AcceptedCopyAndActualFileTransferAllOwnershipIntoAtomicCom
     ASSERT_TRUE(record);
     auto staging = managed_volume_->create_staging(7);
     ASSERT_TRUE(staging.ok());
-    stream_.segment->mark_effects_possible();
-    ASSERT_TRUE(record->settlement.mark_native_entered().ok());
+    segment_->mark_effects_possible();
     const auto view = record->view();
     std::ofstream file(staging.value() / "data.mcap", std::ios::binary);
     file.write(reinterpret_cast<const char*>(view.payload.data), view.payload.size);
     file.close();
     ASSERT_TRUE(file);
-    ASSERT_TRUE(
-        record->settlement.finish(pipeline::RecordSettlementKind::Written, view.payload.size).ok());
+    ASSERT_TRUE(segment_->metadata
+                    .attribute_record(
+                        record->stream_id, record->descriptor->descriptor_id,
+                        record->acceptance_sequence, record->received, record->recording_offset_ns,
+                        pipeline::RecordSettlementKind::Written, view.payload.size)
+                    .ok());
+    ASSERT_TRUE(segment_->attribute_input(view.payload.size).ok());
     record.reset();
     EXPECT_EQ(budget_->snapshot().records, 0U);
     EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
     ASSERT_TRUE(gate_->close_and_capture(instance_).ok());
-    stream_.segment->close_admission();
+    segment_->close_admission();
     rodaq::storage::SegmentSealResult seal;
     seal.files = {{"data.mcap", 4}};
     seal.total_physical_bytes = 4;
@@ -382,18 +385,18 @@ TEST_F(AdmissionTest, AcceptedCopyAndActualFileTransferAllOwnershipIntoAtomicCom
     seal.final_output.output_units = 1;
     auto files = data::SealedFiles::open(managed_volume_, 7, seal, storage_limits_, 8192);
     ASSERT_TRUE(files.ok());
-    auto manifest = stream_.segment->metadata.capture_manifest(
+    auto manifest = segment_->metadata.capture_manifest(
         files.value()->evidence(),
         rodaq::WallTime{std::chrono::nanoseconds{1700000000000000000LL}});
     ASSERT_TRUE(manifest.ok());
     EXPECT_EQ(manifest.value().coverage[0].accepted, 1ULL);
     EXPECT_EQ(manifest.value().coverage[0].written, 1ULL);
-    auto reservation = stream_.segment->handoff_sealed(files.value()->storage_bytes());
+    auto reservation = segment_->handoff_sealed(files.value()->storage_bytes());
     ASSERT_TRUE(reservation.ok());
     auto commit =
         data::SegmentCommitter::create(files.value(), manifest.value(), {}, reservation.value());
     ASSERT_TRUE(commit.ok());
-    stream_.segment.reset();
+    segment_.reset();
     EXPECT_EQ(volume_->snapshot().orphaned_reservations, 0U);
     EXPECT_EQ(volume_->snapshot().commit_slots, 1U);
     ASSERT_TRUE(commit.value()->commit().ok());

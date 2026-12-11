@@ -67,7 +67,6 @@ protected:
         value.task_id = task_id_;
         value.pipeline_id = 1;
         value.instance_id.value[15] = 1;
-        value.segment_id = 7;
         value.stream_id = 1;
         value.acceptance_sequence = sequence;
         value.received = {received, 1000, 1};
@@ -158,7 +157,7 @@ TEST_F(RecordQueueTest, StopSeparatesProducerReservationFromGuaranteedExistingPu
     queue_->publish(std::move(reserved).value(), std::move(accepted).value());
     auto drain = queue_->pop();
     ASSERT_TRUE(drain);
-    EXPECT_EQ(drain->segment_id, 7ULL);
+    EXPECT_EQ(drain->stream_id, 1ULL);
     EXPECT_EQ(queue_->snapshot().queued_records, 0U);
     EXPECT_FALSE(queue_->snapshot().accepting);
     EXPECT_EQ(budget_->snapshot().records, 1U);
@@ -261,44 +260,80 @@ TEST_F(RecordQueueTest, ConcurrentCapacityReservationAndStreamCommitPreserveSequ
     EXPECT_LE(queue_->snapshot().high_water_records, 8U);
 }
 
-TEST_F(RecordQueueTest, BatchPopNeedsPreparedBackingAndNeverCrossesSegmentOrByteBoundaries) {
-    for (std::uint64_t sequence = 1; sequence <= 3; ++sequence) {
-        auto pending = make_record(sequence);
-        auto credit = queue_->reserve();
-        ASSERT_TRUE(pending.ok());
-        ASSERT_TRUE(credit.ok());
-        if (sequence == 3) {
-            pending.value().segment_id = 8;
-        }
-        queue_->publish(std::move(credit.value()), std::move(pending.value()));
-    }
+TEST_F(RecordQueueTest, BatchPopNeverCrossesControlBarriersAndTerminalCutWorksWhenPoolsFull) {
+    auto small = pipeline::RecordQueue::create(2, 2);
+    ASSERT_TRUE(small.ok());
+    auto& q = small.value();
+
+    // Fill data pool (2) and normal control pool (2) completely.
+    auto r1 = make_record(1);
+    auto r2 = make_record(2);
+    auto d1 = q.reserve();
+    auto d2 = q.reserve();
+    ASSERT_TRUE(r1.ok() && r2.ok() && d1.ok() && d2.ok());
+    EXPECT_EQ(q.reserve().status().code(), StatusCode::ResourceExhausted);
+
+    auto c1 = q.reserve_control();
+    auto c2 = q.reserve_control();
+    ASSERT_TRUE(c1.ok() && c2.ok());
+    EXPECT_EQ(q.reserve_control().status().code(), StatusCode::ResourceExhausted);
+
+    // Even when BOTH data and control pools are 100% full, dedicated terminal cut slot succeeds!
+    auto term = q.reserve_terminal_cut();
+    ASSERT_TRUE(term.ok());
+    EXPECT_EQ(q.reserve_terminal_cut().status().code(), StatusCode::Conflict);
+
+    // Publish interleaved order: Record(1) -> DescriptorControl -> Record(2) -> Boundary ->
+    // DrainCut
+    q.publish(std::move(d1.value()), std::move(r1.value()));
+    q.publish_control(
+        std::move(c1.value()),
+        pipeline::DescriptorControlItem{descriptor_, rodaq::plugin::Deadline::infinite(), 1, {}});
+    q.publish(std::move(d2.value()), std::move(r2.value()));
+    q.publish_control(
+        std::move(c2.value()),
+        pipeline::BoundaryControlItem{
+            RODAQ_BOUNDARY_FINISH_UNIT, "", "", rodaq::plugin::Deadline::infinite(), 1, {}});
+    q.publish_terminal_cut(
+        std::move(term.value()), pipeline::DrainCutItem{RODAQ_SEAL_REASON_STOP, 1, 2, {}});
+
     std::vector<pipeline::Record> batch;
-    EXPECT_EQ(queue_->pop_batch(7, 2, 8, batch).status().code(), StatusCode::InvalidArgument);
-    EXPECT_EQ(queue_->snapshot().queued_records, 3U);
+    EXPECT_EQ(q.pop_record_batch(2, 8, batch).status().code(), StatusCode::InvalidArgument);
     batch.reserve(2);
-    EXPECT_EQ(queue_->pop_batch(7, 2, 3, batch).status().code(), StatusCode::DataLoss);
-    EXPECT_EQ(queue_->snapshot().queued_records, 3U);
-    auto first = queue_->pop_batch(7, 2, 4, batch);
+    EXPECT_EQ(q.pop_record_batch(2, 3, batch).status().code(), StatusCode::DataLoss);
+
+    // First batch stops before DescriptorPrepare control item!
+    auto first = q.pop_record_batch(2, 8, batch);
     ASSERT_TRUE(first.ok());
     ASSERT_EQ(batch.size(), 1U);
     EXPECT_EQ(batch[0].acceptance_sequence, 1ULL);
-    EXPECT_EQ(first.value(), 7ULL);
-    EXPECT_EQ(budget_->snapshot().records, 3U);
+    EXPECT_EQ(first.value(), pipeline::QueueItemKind::DescriptorPrepare);
     batch.clear();
-    auto second = queue_->pop_batch(7, 2, 8, batch);
+
+    // Pop DescriptorPrepare control item.
+    auto ctrl1 = q.pop_control();
+    ASSERT_TRUE(ctrl1.has_value());
+    EXPECT_TRUE(std::holds_alternative<pipeline::DescriptorControlItem>(*ctrl1));
+
+    // Next batch pops Record(2) and stops before Boundary control item!
+    auto second = q.pop_record_batch(2, 8, batch);
     ASSERT_TRUE(second.ok());
     ASSERT_EQ(batch.size(), 1U);
     EXPECT_EQ(batch[0].acceptance_sequence, 2ULL);
-    EXPECT_EQ(second.value(), 8ULL);
-    EXPECT_EQ(queue_->snapshot().queued_records, 1U);
+    EXPECT_EQ(second.value(), pipeline::QueueItemKind::Boundary);
     batch.clear();
-    auto third = queue_->pop_batch(8, 2, 8, batch);
-    ASSERT_TRUE(third.ok());
-    ASSERT_EQ(batch.size(), 1U);
-    EXPECT_EQ(batch[0].acceptance_sequence, 3ULL);
-    EXPECT_FALSE(third.value());
-    batch.clear();
+
+    auto ctrl2 = q.pop_control();
+    ASSERT_TRUE(ctrl2.has_value());
+    EXPECT_TRUE(std::holds_alternative<pipeline::BoundaryControlItem>(*ctrl2));
+
+    auto ctrl3 = q.pop_control();
+    ASSERT_TRUE(ctrl3.has_value());
+    EXPECT_TRUE(std::holds_alternative<pipeline::DrainCutItem>(*ctrl3));
+
+    EXPECT_FALSE(q.peek_kind().has_value());
     EXPECT_EQ(budget_->snapshot().records, 0U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
 }
 
 }  // namespace

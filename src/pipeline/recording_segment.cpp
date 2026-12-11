@@ -125,6 +125,17 @@ Result<RecordCandidate> RecordingSegment::reserve_record(
     return RecordCandidate(shared_from_this(), logical_bytes);
 }
 
+Result<void> RecordingSegment::attribute_input(std::uint64_t logical_bytes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (capacity_.records >= envelope_.max_segment_records ||
+        logical_bytes > envelope_.max_segment_input_bytes - capacity_.input_bytes) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+    ++capacity_.records;
+    capacity_.input_bytes += logical_bytes;
+    return {};
+}
+
 Result<void> RecordingSegment::observe_usage(const storage::SegmentUsage& usage) {
     if (usage.header.struct_size != sizeof(usage) || usage.file_count > envelope_.max_files ||
         usage.dir_count > envelope_.max_dirs) {

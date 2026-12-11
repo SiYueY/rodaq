@@ -1,4 +1,5 @@
 #include "pipeline/recording_instance.hpp"
+#include "execution_lane.hpp"
 #include "pipeline/pipeline_writer.hpp"
 #include "../data/manifest_fixture.hpp"
 
@@ -96,6 +97,10 @@ protected:
             (void)source_instance_->close(soon());
         }
         source_instance_.reset();
+        if (lane_) {
+            (void)lane_->shutdown(std::chrono::steady_clock::now() + 2s);
+        }
+        lane_.reset();
         if (writer_) {
             (void)writer_->quiesce(soon());
         }
@@ -140,22 +145,49 @@ protected:
 
     void prepare(std::uint32_t callbacks = 2) {
         const auto identity = rodaq::test::manifest_identity();
+        auto lane = rodaq::ExecutionLane::create(1, 32);
+        ASSERT_TRUE(lane.ok());
+        lane_ = std::move(lane.value());
         pipeline::InstanceLimits limits;
         limits.records = 32;
         limits.logical_bytes = 256;
         limits.payloads = {16384, 256, 8, 32};
         limits.queue_capacity = 16;
+        limits.control_queue_capacity = 16;
         limits.callback_concurrency = callbacks;
         auto state = pipeline::RecordingInstance::create(
             {identity.task_id, identity.pipeline_id,
              pipeline::parse_instance_id(identity.instance_id).value(), 7},
-            {{1, "/first", 8}, {2, "/second", 8}}, limits,
-            [this](auto segment, auto descriptor, auto deadline) {
-                ++native_prepares_;
-                return writer_->prepare_descriptor(
-                    std::move(segment), std::move(descriptor), deadline);
-            },
-            &sample);
+            {{1, "/first", 8}, {2, "/second", 8}}, limits, &sample, [this] {
+                if (!lane_ || !writer_ || !state_) {
+                    return;
+                }
+                struct PumpControl final : rodaq::Work {
+                    RecordingInstanceTest* self;
+                    explicit PumpControl(RecordingInstanceTest* owner) : self(owner) {}
+                    void run() noexcept override {
+                        if (!self->writer_ || !self->state_) {
+                            return;
+                        }
+                        auto head = self->state_->queue.peek_kind();
+                        while (head) {
+                            if (*head != pipeline::QueueItemKind::Record) {
+                                auto res = self->writer_->process_head_control(self->state_->queue);
+                                if (res.ok() && res.value()) {
+                                    ++self->native_prepares_;
+                                }
+                            } else if (self->pump_records_.load(std::memory_order_acquire)) {
+                                (void)self->writer_->write_available(
+                                    self->state_->queue, self->segment_, soon());
+                            } else {
+                                break;
+                            }
+                            head = self->state_->queue.peek_kind();
+                        }
+                    }
+                };
+                (void)lane_->submit(std::make_shared<PumpControl>(this));
+            });
         ASSERT_TRUE(state.ok());
         state_ = std::move(state.value());
 
@@ -181,8 +213,6 @@ protected:
             std::move(manifest), {1, 2}, envelope(), manifest_limits, *capacity_, 116384, 100);
         ASSERT_TRUE(segment.ok());
         segment_ = std::move(segment.value());
-        state_->streams.find(1)->segment = segment_;
-        state_->streams.find(2)->segment = segment_;
     }
 
     acquisition::Descriptor make_descriptor(
@@ -219,11 +249,13 @@ protected:
     std::optional<acquisition::Handle> source_;
     std::shared_ptr<data::ManagedVolume> volume_;
     std::optional<data::VolumeCapacity> capacity_;
+    std::shared_ptr<rodaq::ExecutionLane> lane_;
     std::shared_ptr<pipeline::RecordingInstance> state_;
     std::unique_ptr<pipeline::PipelineWriter> writer_;
     std::shared_ptr<pipeline::RecordingSegment> segment_;
     std::array<std::uint8_t, 4> payload_{1, 2, 3, 4};
-    std::uint32_t native_prepares_{0};
+    std::atomic<std::uint32_t> native_prepares_{0};
+    std::atomic<bool> pump_records_{false};
 };
 
 TEST_F(RecordingInstanceTest, BackendUsageBeyondHardLimitFailsBeforeReservationExhausted) {
@@ -242,18 +274,18 @@ TEST_F(RecordingInstanceTest, BackendUsageBeyondHardLimitFailsBeforeReservationE
     EXPECT_TRUE(segment_->settle_aborted_after_cleanup().ok());
 }
 
-TEST_F(RecordingInstanceTest, BindOnceDescriptorRejectsSecondBindAndSupportsCleanSubmission) {
+TEST_F(RecordingInstanceTest, BindOnceDescriptorIsIdempotentOnSameFactsAndFencesOnConflict) {
     prepare();
     const auto d1 = state_->prepare_descriptor(1, make_descriptor(1), soon());
     ASSERT_TRUE(d1.ok()) << d1.status().message();
     EXPECT_GT(d1.value(), 0ULL);
-    EXPECT_EQ(native_prepares_, 1U);
+    EXPECT_EQ(native_prepares_.load(), 1U);
 
-    // Bind-once: a second prepare_descriptor on the same stream must fail-closed.
-    EXPECT_EQ(
-        state_->prepare_descriptor(1, make_descriptor(1, "{\"v\":2}"), soon()).status().code(),
-        StatusCode::Conflict);
-    EXPECT_EQ(native_prepares_, 1U);
+    // Same full facts are idempotent and return the exact same descriptor token without re-calling.
+    const auto d1_again = state_->prepare_descriptor(1, make_descriptor(1), soon());
+    ASSERT_TRUE(d1_again.ok());
+    EXPECT_EQ(d1_again.value(), d1.value());
+    EXPECT_EQ(native_prepares_.load(), 1U);
 
     // Before gate open, submissions are rejected with GATE_CLOSED.
     ASSERT_TRUE(state_->freeze_open_timeline(200, 0).ok());
@@ -262,20 +294,33 @@ TEST_F(RecordingInstanceTest, BindOnceDescriptorRejectsSecondBindAndSupportsClea
     ASSERT_EQ(
         state_->gate.open_admission(state_->identity.instance_id, 7),
         pipeline::GateOpenResult::Opened);
+
+    // Unbound stream 2 rejects records until deferred first-bind succeeds after Gate Open!
+    EXPECT_EQ(
+        state_->submit_record(make_attempt(99, 2)).value(), RODAQ_SUBMIT_DESCRIPTOR_NOT_READY);
+    const auto d2 = state_->prepare_descriptor(2, make_descriptor(2), soon());
+    ASSERT_TRUE(d2.ok()) << d2.status().message();
+    EXPECT_NE(d2.value(), d1.value());
+    EXPECT_EQ(native_prepares_.load(), 2U);
+
     EXPECT_EQ(state_->submit_record(make_attempt(d1.value(), 1)).value(), RODAQ_SUBMIT_ACCEPTED);
-    EXPECT_EQ(state_->queue.snapshot().queued_records, 1U);
+    EXPECT_EQ(state_->submit_record(make_attempt(d2.value(), 2)).value(), RODAQ_SUBMIT_ACCEPTED);
+    EXPECT_EQ(state_->queue.snapshot().queued_records, 2U);
 
     // Wrong descriptor_id is rejected as STALE_DESCRIPTOR.
     EXPECT_EQ(
         state_->submit_record(make_attempt(d1.value() + 99, 1)).value(),
         RODAQ_SUBMIT_STALE_DESCRIPTOR);
 
-    ASSERT_TRUE(state_->establish_control_fence(250).ok());
+    // Conflicting facts on bound stream 1 return Conflict AND fence admission!
+    EXPECT_EQ(
+        state_->prepare_descriptor(1, make_descriptor(1, "{\"v\":2}"), soon()).status().code(),
+        StatusCode::Conflict);
+    EXPECT_TRUE(state_->gate.admission_fenced());
     EXPECT_EQ(state_->submit_record(make_attempt(d1.value(), 1)).value(), RODAQ_SUBMIT_GATE_CLOSED);
     auto boundary = state_->recording_time_boundary();
     ASSERT_TRUE(boundary.ok());
     ASSERT_TRUE(boundary.value().has_value());
-    EXPECT_GE(*boundary.value(), 50ULL);
 }
 
 TEST_F(RecordingInstanceTest, SilentOpenTimeAccumulatesIndependentlyOfWallClockJumps) {
@@ -321,15 +366,16 @@ TEST_F(RecordingInstanceTest, ReadinessPoliciesDistinguishEntryReadyAndSourceRea
         rodaq::ReadinessPolicy::SourceReady, rodaq::ReadinessPolicy::EntryReady};
     EXPECT_FALSE(state_->ready(entry_policies));
 
-    ASSERT_TRUE(state_->prepare_descriptor(1, make_descriptor(1), soon()).ok());
-    ASSERT_TRUE(state_->prepare_descriptor(2, make_descriptor(2), soon()).ok());
-
     acquisition::AcquisitionEvent transport{};
     transport.header.struct_size = sizeof(transport);
     transport.kind = RODAQ_ACQUISITION_EVENT_TRANSPORT_READY;
     ASSERT_TRUE(state_->report_acquisition_event(transport).ok());
 
+    // U1: EntryReady does NOT require descriptor_ready or stream_ready during Prepare barrier!
     EXPECT_TRUE(state_->ready(entry_policies));
+    EXPECT_FALSE(state_->ready(source_policies));
+
+    ASSERT_TRUE(state_->prepare_descriptor(1, make_descriptor(1), soon()).ok());
     EXPECT_FALSE(state_->ready(source_policies));
 
     acquisition::AcquisitionEvent stream_ready{};
@@ -339,6 +385,47 @@ TEST_F(RecordingInstanceTest, ReadinessPoliciesDistinguishEntryReadyAndSourceRea
     stream_ready.stream_id = 1;
     ASSERT_TRUE(state_->report_acquisition_event(stream_ready).ok());
     EXPECT_TRUE(state_->ready(source_policies));
+}
+
+TEST_F(RecordingInstanceTest, DdsDeferredBindAndZenohEmptyPutProfilesWorkEndToEnd) {
+    // 1. DDS keyed profile: deferred first-bind after start() + dispose filtering + EntryReady.
+    prepare();
+    pump_records_.store(true, std::memory_order_release);
+    auto acq_inst = acquisition_->create_instance(
+        R"({"streams":["/first","/second"],"profile":"dds_keyed","deferred_bind":true,)"
+        R"("filter_non_data_every":2,"period_us":1000,"payload_bytes":4,"record_limit":6})");
+    ASSERT_TRUE(acq_inst.ok()) << acq_inst.status().message();
+    source_instance_.emplace(std::move(acq_inst.value()));
+    auto acq_handle = source_instance_->query<acquisition::Interface>();
+    ASSERT_TRUE(acq_handle.ok());
+    source_.emplace(std::move(acq_handle.value()));
+
+    const auto& bindings = state_->streams.bindings();
+    acquisition::PrepareConfig cfg{
+        {sizeof(cfg)}, bindings.data(), static_cast<std::uint32_t>(bindings.size()), 2};
+    // Pass an ALREADY-SHORT Prepare deadline to verify runtime deferred bind uses native_timeout!
+    const auto callbacks = state_->callbacks_table(plugin::Deadline::after(200ms).value());
+    ASSERT_TRUE(source_->prepare(cfg, callbacks, soon()).ok());
+    const std::vector<rodaq::ReadinessPolicy> entry_policies{
+        rodaq::ReadinessPolicy::EntryReady, rodaq::ReadinessPolicy::EntryReady};
+    EXPECT_TRUE(state_->ready(entry_policies));
+    EXPECT_EQ(native_prepares_.load(), 0U);
+    ASSERT_TRUE(state_->freeze_open_timeline(200, 0).ok());
+    ASSERT_EQ(
+        state_->gate.open_admission(state_->identity.instance_id, 7),
+        pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(source_->start(soon()).ok());
+
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (segment_->metadata.snapshot().written < 4 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(2ms);
+    }
+    ASSERT_TRUE(source_->quiesce(soon()).ok());
+    ASSERT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    EXPECT_EQ(native_prepares_.load(), 2U);
+    EXPECT_GE(segment_->metadata.snapshot().written, 4U);
+    ASSERT_TRUE(state_->gate.close_and_capture(state_->identity.instance_id).ok());
+    segment_->close_admission();
 }
 
 TEST_F(RecordingInstanceTest, FakeAcquisitionCallbacksDriveEndToEndIngestion) {
@@ -374,6 +461,59 @@ TEST_F(RecordingInstanceTest, FakeAcquisitionCallbacksDriveEndToEndIngestion) {
     auto step = writer_->write_available(state_->queue, segment_, soon());
     ASSERT_TRUE(step.ok());
     EXPECT_GE(step.value().written, 2U);
+    ASSERT_TRUE(state_->gate.close_and_capture(state_->identity.instance_id).ok());
+    segment_->close_admission();
+}
+
+TEST_F(RecordingInstanceTest, ZenohKvProfileSupportsEmptySchemaEmptyPutDeleteFilterAndHlc) {
+    prepare();
+    auto acq_inst = acquisition_->create_instance(
+        R"({"streams":["/first"],"profile":"zenoh_kv","emit_empty_put":true,)"
+        R"("filter_non_data_every":3,"hlc_publish_time":true,"period_us":1000,)"
+        R"("payload_bytes":4,"record_limit":6})");
+    ASSERT_TRUE(acq_inst.ok()) << acq_inst.status().message();
+    source_instance_.emplace(std::move(acq_inst.value()));
+    auto acq_handle = source_instance_->query<acquisition::Interface>();
+    ASSERT_TRUE(acq_handle.ok());
+    source_.emplace(std::move(acq_handle.value()));
+
+    const auto& bindings = state_->streams.bindings();
+    acquisition::PrepareConfig cfg{{sizeof(cfg)}, bindings.data(), 1u, 2};
+    const auto callbacks = state_->callbacks_table(soon());
+    ASSERT_TRUE(source_->prepare(cfg, callbacks, soon()).ok());
+    ASSERT_TRUE(state_->freeze_open_timeline(200, 0).ok());
+    ASSERT_EQ(
+        state_->gate.open_admission(state_->identity.instance_id, 7),
+        pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(source_->start(soon()).ok());
+
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (state_->queue.snapshot().queued_records < 4 &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(2ms);
+    }
+    ASSERT_TRUE(source_->quiesce(soon()).ok());
+    ASSERT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    bool saw_empty_put = false;
+    bool saw_non_empty = false;
+    bool saw_hlc = false;
+    while (auto rec = state_->queue.pop()) {
+        EXPECT_TRUE(rec->descriptor->facts.schema.empty());
+        EXPECT_TRUE(rec->descriptor->facts.schema_name.empty());
+        EXPECT_TRUE(rec->descriptor->facts.schema_encoding.empty());
+        EXPECT_EQ(rec->descriptor->facts.metadata_format, "zenoh/1.0");
+        if (rec->payload.size() == 0) {
+            saw_empty_put = true;
+        } else {
+            saw_non_empty = true;
+        }
+        if (rec->has_publish_time == 1 && (rec->publish_time_ns >> 32) == 1700000000ULL) {
+            saw_hlc = true;
+        }
+    }
+    EXPECT_TRUE(saw_empty_put);
+    EXPECT_TRUE(saw_non_empty);
+    EXPECT_TRUE(saw_hlc);
     ASSERT_TRUE(state_->gate.close_and_capture(state_->identity.instance_id).ok());
     segment_->close_admission();
 }

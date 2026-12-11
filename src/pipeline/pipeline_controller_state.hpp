@@ -150,14 +150,26 @@ struct PipelineController::WriterDomain {
                 if (!deadline.ok()) {
                     owner->fail(deadline.status().code());
                     continue_draining = false;
-                } else if (owner->writer && segment) {
-                    auto result = owner->writer->write_available(
-                        owner->instance->queue, segment, deadline.value());
-                    if (!result.ok()) {
-                        owner->fail(result.status().code());
+                } else if (owner->writer) {
+                    const auto head = owner->instance->queue.peek_kind();
+                    if (head && *head != QueueItemKind::Record) {
+                        auto ctrl = owner->writer->process_head_control(owner->instance->queue);
+                        if (!ctrl.ok()) {
+                            owner->fail(ctrl.status().code());
+                            continue_draining = false;
+                        }
+                    } else if (head && segment) {
+                        auto result = owner->writer->write_available(
+                            owner->instance->queue, segment, deadline.value());
+                        if (!result.ok()) {
+                            owner->fail(result.status().code());
+                            continue_draining = false;
+                        } else if (result.value().failure != StatusCode::Ok) {
+                            owner->fail(result.value().failure);
+                        }
+                    } else if (head && !segment) {
+                        owner->fail(StatusCode::InvalidState);
                         continue_draining = false;
-                    } else if (result.value().failure != StatusCode::Ok) {
-                        owner->fail(result.value().failure);
                     }
                 } else {
                     owner->fail(StatusCode::InvalidState);
@@ -170,8 +182,10 @@ struct PipelineController::WriterDomain {
             bool more = false;
             {
                 std::lock_guard<std::mutex> lock(owner->mutex);
-                more = continue_draining && !owner->rotating &&
-                       owner->instance->queue.snapshot().queued_records != 0;
+                const auto snap = owner->instance->queue.snapshot();
+                const bool has_work = snap.queued_records != 0 || snap.queued_controls != 0 ||
+                                      snap.terminal_cut_queued;
+                more = continue_draining && !owner->rotating && has_work;
                 if (!more) {
                     owner->scheduled = false;
                     owner->changed.notify_all();
@@ -265,6 +279,7 @@ struct PipelineController::State {
     SegmentMetadataSnapshot completed;
     std::atomic<std::uint64_t> segment_started_at{0};
     std::uint64_t successor_started_at{0};
+    std::uint64_t rotation_cut_watermark{0};
     bool rotation_seal_attempted{false};
     std::array<std::pair<std::uint64_t, std::uint64_t>, 2> acknowledged{};
     std::size_t acknowledged_next{0};

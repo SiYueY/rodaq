@@ -78,24 +78,10 @@ Result<std::shared_ptr<PipelineController>> PipelineController::create(PipelineO
         output->pump = pump;
         state->pump = std::move(pump);
         std::weak_ptr<WriterDomain> weak = output;
+        state->options.limits.native_timeout = state->options.native_timeout;
         auto instance = RecordingInstance::create(
             state->options.identity, std::move(state->options.streams), state->options.limits,
-            [weak](auto segment, auto descriptor, auto deadline) -> Result<void> {
-                auto owner = weak.lock();
-                if (!owner) {
-                    return Status(StatusCode::InvalidState, {});
-                }
-                return owner->execute(
-                    owner, [owner, segment = std::move(segment), descriptor = std::move(descriptor),
-                            deadline] {
-                        if (!owner->writer) {
-                            return Result<void>(Status(StatusCode::InvalidState, {}));
-                        }
-                        return owner->writer->prepare_descriptor(segment, descriptor, deadline);
-                    });
-            },
-            state->options.receive_clock,
-            [weak] {
+            state->options.receive_clock, [weak] {
                 if (auto owner = weak.lock()) {
                     owner->wake();
                 }
@@ -211,11 +197,6 @@ Result<PreparedPipeline> PipelineController::prepare(plugin::Deadline deadline) 
             return segment.status();
         }
         std::atomic_store(&output->segment, segment.value());
-        for (const auto& binding : output->instance->streams.bindings()) {
-            auto* stream = output->instance->streams.find(binding.stream_id);
-            std::lock_guard<std::mutex> lock(stream->mutex);
-            stream->segment = segment.value();
-        }
         if (output->instance->gate.admission_fenced()) {
             segment.value()->close_admission();
             return Status(StatusCode::Conflict, {});
@@ -428,7 +409,12 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(plugin::Dea
         return Status(StatusCode::Conflict, {});
     }
     auto drained = output->execute(output, [output, segment, deadline] {
-        while (output->instance->queue.snapshot().queued_records != 0) {
+        for (;;) {
+            const auto snap = output->instance->queue.snapshot();
+            if (snap.queued_records == 0 && snap.queued_controls == 0 &&
+                !snap.terminal_cut_queued) {
+                break;
+            }
             auto step = output->writer->write_available(output->instance->queue, segment, deadline);
             if (!step.ok()) {
                 return Result<void>(step.status());

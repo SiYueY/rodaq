@@ -112,9 +112,16 @@ public:
     SegmentMetadata& operator=(SegmentMetadata&&) noexcept = default;
 
     Result<DescriptorMetadataReservation> reserve_descriptor(data::ManifestDescriptor facts);
+    // Idempotent Writer-side registration of an already-bound Descriptor into this Segment.
+    Result<void> ensure_descriptor(data::ManifestDescriptor facts);
     Result<RecordMetadataReservation> reserve_record(
         StreamId stream_id, rodaq_descriptor_id_t descriptor_id, const time::ClockSample& received,
         std::uint64_t recording_ns);
+    // Writer-side post-consumption attribution (no hot-path Segment reservation).
+    Result<void> attribute_record(
+        StreamId stream_id, rodaq_descriptor_id_t descriptor_id, std::uint64_t sequence,
+        const time::ClockSample& received, std::uint64_t recording_offset_ns,
+        RecordSettlementKind kind, std::uint64_t logical_bytes);
     void close_admission();
     SegmentMetadataSnapshot snapshot() const;
     Result<data::SegmentManifest> capture_manifest(

@@ -323,6 +323,104 @@ Result<DescriptorMetadataReservation> SegmentMetadata::reserve_descriptor(
     return Status(StatusCode::ResourceExhausted, {});
 }
 
+Result<void> SegmentMetadata::ensure_descriptor(data::ManifestDescriptor facts) {
+    if (facts.accepted_records != 0) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+    auto descriptor_bytes = data::manifest_descriptor_upper_bound(facts, state_->limits);
+    if (!descriptor_bytes.ok()) {
+        return descriptor_bytes.status();
+    }
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (std::none_of(state_->streams.begin(), state_->streams.end(), [&](const auto& stream) {
+            return stream.stream_id == facts.stream_id;
+        })) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+    for (auto& entry : state_->descriptors) {
+        if (entry.facts && entry.facts->stream_id == facts.stream_id &&
+            entry.facts->descriptor_id == facts.descriptor_id) {
+            entry.ready = true;
+            return {};
+        }
+    }
+    const std::size_t used_bytes =
+        state_->facts.base_manifest_bytes + state_->facts.reserved_manifest_bytes;
+    if (descriptor_bytes.value() > state_->limits.max_bytes - used_bytes) {
+        return Status(
+            StatusCode::ResourceExhausted,
+            "Cumulative Manifest descriptor budget exceeds max_manifest_bytes");
+    }
+    for (auto& entry : state_->descriptors) {
+        if (!entry.facts) {
+            entry.facts.emplace(std::move(facts));
+            entry.reserved_bytes = descriptor_bytes.value();
+            entry.ready = true;
+            state_->facts.reserved_manifest_bytes += entry.reserved_bytes;
+            ++state_->facts.descriptors;
+            return {};
+        }
+    }
+    return Status(StatusCode::ResourceExhausted, {});
+}
+
+Result<void> SegmentMetadata::attribute_record(
+    StreamId stream_id, rodaq_descriptor_id_t descriptor_id, std::uint64_t sequence,
+    const time::ClockSample& received, std::uint64_t recording_offset_ns, RecordSettlementKind kind,
+    std::uint64_t logical_bytes) {
+    if (sequence == 0 || received.monotonic_ns < state_->identity.playback_anchor.monotonic_ns) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    const auto stream = std::find_if(
+        state_->streams.begin(), state_->streams.end(),
+        [&](const auto& entry) { return entry.stream_id == stream_id; });
+    const auto descriptor = std::find_if(
+        state_->descriptors.begin(), state_->descriptors.end(), [&](const auto& entry) {
+            return entry.ready && entry.facts && entry.facts->stream_id == stream_id &&
+                   entry.facts->descriptor_id == descriptor_id;
+        });
+    if (stream == state_->streams.end() || descriptor == state_->descriptors.end()) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    if (state_->facts.accepted >= state_->max_records) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+    if (kind == RecordSettlementKind::Written &&
+        logical_bytes > std::numeric_limits<std::uint64_t>::max() - state_->facts.logical_bytes) {
+        return Status(StatusCode::DataLoss, {});
+    }
+    if (stream->accepted == 0) {
+        stream->first_sequence = sequence;
+    }
+    ++stream->accepted;
+    stream->last_sequence = sequence;
+    ++state_->facts.accepted;
+    ++descriptor->facts->accepted_records;
+    state_->first_receive = std::min(state_->first_receive, received.monotonic_ns);
+    state_->last_receive = std::max(state_->last_receive, received.monotonic_ns);
+    state_->min_realtime = std::min(state_->min_realtime, received.realtime_ns);
+    state_->max_realtime = std::max(state_->max_realtime, received.realtime_ns);
+    state_->first_recording = std::min(state_->first_recording, recording_offset_ns);
+    state_->last_recording = std::max(state_->last_recording, recording_offset_ns);
+    switch (kind) {
+        case RecordSettlementKind::Written:
+            state_->facts.logical_bytes += logical_bytes;
+            ++stream->written;
+            ++state_->facts.written;
+            break;
+        case RecordSettlementKind::KnownFailed:
+            ++stream->known_failed;
+            ++state_->facts.known_failed;
+            break;
+        case RecordSettlementKind::Unknown:
+            ++stream->unknown;
+            ++state_->facts.unknown;
+            break;
+    }
+    return {};
+}
+
 Result<RecordMetadataReservation> SegmentMetadata::reserve_record(
     StreamId stream_id, rodaq_descriptor_id_t descriptor_id, const time::ClockSample& received,
     std::uint64_t recording_ns) {

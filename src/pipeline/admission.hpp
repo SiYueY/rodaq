@@ -1,8 +1,6 @@
 #pragma once
 
-#include <condition_variable>
 #include <cstdint>
-#include <memory>
 #include <mutex>
 
 #include <rodaq/acquisition/types.hpp>
@@ -11,22 +9,23 @@
 #include "admission_gate.hpp"
 #include "record_budget.hpp"
 #include "record_queue.hpp"
-#include "recording_segment.hpp"
 
 namespace rodaq::pipeline {
 
+enum class DescriptorBindState { Unbound, Binding, Bound };
+
 // Controller owns this fixed Stream entry through actual callback completion.
-// Bind-once Descriptor is frozen during Prepare; AcceptanceSequence is
-// instance-local starting at 1. Never hold mutex across Native or I/O.
+// Bind-once Descriptor transitions strictly Unbound -> Binding -> Bound.
+// AcceptanceSequence is instance-local starting at 1. Admission never touches
+// Segments, Volume, or Storage. Never hold mutex across Native or I/O.
 struct StreamAdmission {
     std::mutex mutex;
-    std::condition_variable segment_changed;
     const StreamId stream_id;
     const std::uint64_t max_record_bytes;
+    DescriptorBindState bind_state{DescriptorBindState::Unbound};
+    DescriptorRef binding_proposal;
     DescriptorRef active_descriptor;
-    std::shared_ptr<RecordingSegment> segment;
     std::uint64_t next_sequence{1};
-    bool segment_transition{false};
 
     StreamAdmission(StreamId identity, std::uint64_t max_bytes) noexcept
     : stream_id(identity), max_record_bytes(max_bytes) {}

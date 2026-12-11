@@ -115,11 +115,8 @@ void PipelineWriter::observe_physical_progress(std::uint64_t id, std::uint64_t b
 }
 
 Result<void> PipelineWriter::prepare_descriptor(
-    std::shared_ptr<RecordingSegment> segment, DescriptorRef descriptor,
-    plugin::Deadline deadline) {
-    if (!segment || !descriptor || quiescent_ || failure_ != StatusCode::Ok ||
-        gate_.admission_fenced() || !(segment->instance_id == instance_) ||
-        !(segment->volume_id == volume_->identity())) {
+    DescriptorRef descriptor, plugin::Deadline deadline) {
+    if (!descriptor || quiescent_ || failure_ != StatusCode::Ok || gate_.admission_fenced()) {
         return Status(StatusCode::InvalidState, {});
     }
     const auto volume_failure = volume_->protection();
@@ -131,42 +128,93 @@ Result<void> PipelineWriter::prepare_descriptor(
         return entry->stream_id == descriptor->stream_id &&
                entry->descriptor_id == descriptor->descriptor_id;
     });
-    if (cached == catalog_.end()) {
-        if (catalog_.size() == catalog_capacity_) {
-            return Status(StatusCode::ResourceExhausted, {});
-        }
-        if (active_ && active_ != segment) {
-            return Status(StatusCode::InvalidState, {});
-        }
+    if (cached != catalog_.end()) {
+        return (*cached)->facts == descriptor->facts
+                   ? Result<void>{}
+                   : Result<void>{Status(StatusCode::Conflict, {})};
+    }
+    if (catalog_.size() == catalog_capacity_) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+    auto prepared = storage_.prepare_descriptor(descriptor->view(), deadline);
+    if (!prepared.ok()) {
+        fail(prepared.status().code());
+        return prepared.status();
+    }
+    catalog_.push_back(std::move(descriptor));
+    return {};
+}
+
+Result<void> PipelineWriter::prepare_descriptor(
+    std::shared_ptr<RecordingSegment> segment, DescriptorRef descriptor,
+    plugin::Deadline deadline) {
+    if (!segment || !descriptor || !(segment->instance_id == instance_) ||
+        !(segment->volume_id == volume_->identity())) {
+        return Status(StatusCode::InvalidState, {});
     }
     auto captured = data::capture_manifest_descriptor(
-        descriptor->view(), 0, 1024 * 1024,
+        descriptor->view(), 0, envelope_.max_schema_bytes,
         segment->metadata.limits().max_descriptor_metadata_bytes);
     if (!captured.ok()) {
         return captured.status();
     }
-    auto metadata = segment->metadata.reserve_descriptor(std::move(captured.value()));
-    if (!metadata.ok()) {
-        return metadata.status();
-    }
-    if (cached != catalog_.end()) {
-        // Backend catalog is reusable across rotated Segments.
-        metadata.value().transfer();
-        return metadata.value().mark_prepared();
-    }
-    auto prepared = storage_.prepare_descriptor(descriptor->view(), deadline);
+    auto prepared = prepare_descriptor(descriptor, deadline);
     if (!prepared.ok()) {
-        if (prepared.status().code() == StatusCode::DeadlineExceeded) {
-            // Observer timeout: native Storage call may still complete late, so keep
-            // the reservation pinned rather than freeing it prematurely.
-            metadata.value().transfer();
-        }
-        fail(prepared.status().code());
         return prepared.status();
     }
-    metadata.value().transfer();
-    catalog_.push_back(std::move(descriptor));
-    return metadata.value().mark_prepared();
+    return segment->metadata.ensure_descriptor(std::move(captured.value()));
+}
+
+Result<bool> PipelineWriter::process_head_control(RecordQueue& queue) {
+    const auto kind = queue.peek_kind();
+    if (!kind || *kind == QueueItemKind::Record) {
+        return false;
+    }
+    auto item = queue.pop_control();
+    if (!item) {
+        return false;
+    }
+    if (auto* desc = std::get_if<DescriptorControlItem>(&*item)) {
+        Result<void> outcome;
+        if (quiescent_ || failure_ != StatusCode::Ok || gate_.admission_fenced()) {
+            outcome = Status(StatusCode::InvalidState, {});
+        } else {
+            outcome = prepare_descriptor(desc->descriptor, desc->deadline);
+        }
+        if (desc->reply) {
+            desc->reply->complete(std::move(outcome));
+        }
+        return true;
+    }
+    if (auto* boundary = std::get_if<BoundaryControlItem>(&*item)) {
+        if (boundary->reply) {
+            boundary->reply->complete(Status(StatusCode::InvalidState, {}));
+        }
+        return true;
+    }
+    if (auto* cut = std::get_if<DrainCutItem>(&*item)) {
+        if (cut->reply) {
+            cut->reply->complete({});
+        }
+        return true;
+    }
+    return true;
+}
+
+Result<void> PipelineWriter::ensure_segment_descriptors(RecordingSegment& segment) {
+    for (const auto& record : batch_) {
+        auto captured = data::capture_manifest_descriptor(
+            record.descriptor->view(), 0, envelope_.max_schema_bytes,
+            segment.metadata.limits().max_descriptor_metadata_bytes);
+        if (!captured.ok()) {
+            return captured.status();
+        }
+        auto ensured = segment.metadata.ensure_descriptor(std::move(captured.value()));
+        if (!ensured.ok()) {
+            return ensured.status();
+        }
+    }
+    return {};
 }
 
 Result<void> PipelineWriter::open(
@@ -199,21 +247,26 @@ Result<void> PipelineWriter::open(
     }
 }
 
-Result<void> PipelineWriter::settle(WriterStep& progress, std::uint32_t prefix, bool unknown) {
+Result<void> PipelineWriter::settle(
+    RecordingSegment& segment, WriterStep& progress, std::uint32_t prefix, bool unknown) {
     for (std::size_t index = 0; index < batch_.size(); ++index) {
         const auto kind = index < prefix ? RecordSettlementKind::Written
                           : unknown      ? RecordSettlementKind::Unknown
                                          : RecordSettlementKind::KnownFailed;
-        auto settled = batch_[index].settlement.finish(kind, batch_[index].payload.size());
-        if (!settled.ok()) {
+        const auto& rec = batch_[index];
+        const auto bytes = rec.payload.size();
+        auto attributed = segment.metadata.attribute_record(
+            rec.stream_id, rec.descriptor->descriptor_id, rec.acceptance_sequence, rec.received,
+            rec.recording_offset_ns, kind, bytes);
+        if (!attributed.ok()) {
             fail(StatusCode::DataLoss);
-            return settled.status();
+            return attributed.status();
         }
+        (void)segment.attribute_input(bytes);
         if (kind == RecordSettlementKind::Written) {
             ++progress.written;
             const auto sample = time::sample_clocks();
             std::lock_guard<std::mutex> lock(progress_mutex_);
-            const auto bytes = batch_[index].payload.size();
             if (bytes >
                 std::numeric_limits<std::uint64_t>::max() - progress_.written_logical_bytes) {
                 progress_.available = false;
@@ -235,14 +288,33 @@ Result<void> PipelineWriter::settle(WriterStep& progress, std::uint32_t prefix, 
 }
 
 Result<WriterStep> PipelineWriter::write_available(
-    RecordQueue& queue, std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline) {
-    if (!segment || quiescent_ || !batch_.empty() || !(segment->instance_id == instance_) ||
+    RecordQueue& queue, std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline,
+    std::size_t max_records_override) {
+    if (quiescent_ || !batch_.empty()) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    auto control = process_head_control(queue);
+    if (!control.ok()) {
+        fail(control.status().code());
+        return control.status();
+    }
+    if (control.value()) {
+        WriterStep step;
+        step.control_processed = true;
+        step.failure = failure_;
+        step.next_kind = queue.peek_kind();
+        return step;
+    }
+    if (!segment || !(segment->instance_id == instance_) ||
         !(segment->volume_id == volume_->identity())) {
         return Status(StatusCode::InvalidState, {});
     }
-    const auto identity = segment->metadata.segment_id();
-    auto popped = queue.pop_batch(
-        identity, envelope_.max_batch_records,
+    const std::size_t batch_limit =
+        max_records_override != 0
+            ? std::min<std::size_t>(envelope_.max_batch_records, max_records_override)
+            : static_cast<std::size_t>(envelope_.max_batch_records);
+    auto popped = queue.pop_record_batch(
+        batch_limit,
         failure_ == StatusCode::Ok ? envelope_.max_batch_bytes
                                    : std::numeric_limits<std::uint64_t>::max(),
         batch_);
@@ -251,19 +323,23 @@ Result<WriterStep> PipelineWriter::write_available(
         return popped.status();
     }
     WriterStep progress;
-    progress.next_segment = popped.value();
+    progress.next_kind = popped.value();
     if (batch_.empty()) {
         progress.failure = failure_;
         return progress;
     }
     for (std::size_t index = 0; index < batch_.size(); ++index) {
-        if (!(batch_[index].instance_id == instance_) || batch_[index].segment_id != identity ||
+        if (!(batch_[index].instance_id == instance_) ||
             !(batch_[index].task_id == segment->task_id) ||
             batch_[index].pipeline_id != segment->pipeline_id) {
             fail(StatusCode::DataLoss);
             return Status(StatusCode::DataLoss, {});
         }
         views_[index] = batch_[index].view();
+    }
+    auto ensured = ensure_segment_descriptors(*segment);
+    if (!ensured.ok()) {
+        fail(ensured.status().code());
     }
     if (volume_->protection() != StatusCode::Ok) {
         fail(volume_->protection());
@@ -275,19 +351,12 @@ Result<WriterStep> PipelineWriter::write_available(
         }
     }
     if (failure_ != StatusCode::Ok) {
-        auto settled = settle(progress, 0, false);
+        auto settled = settle(*segment, progress, 0, false);
         if (!settled.ok()) {
             return settled.status();
         }
         progress.failure = failure_;
         return progress;
-    }
-    for (auto& record : batch_) {
-        auto entered = record.settlement.mark_native_entered();
-        if (!entered.ok()) {
-            fail(StatusCode::DataLoss);
-            return entered.status();
-        }
     }
     const auto outcome = storage_.consume_batch(
         {views_.data(), static_cast<std::uint32_t>(batch_.size())}, deadline);
@@ -295,7 +364,7 @@ Result<WriterStep> PipelineWriter::write_available(
         fail(outcome.status.code());
     }
     const auto settled = settle(
-        progress, outcome.batch_result.consumed_prefix,
+        *segment, progress, outcome.batch_result.consumed_prefix,
         outcome.batch_result.tail_state == RODAQ_STORAGE_TAIL_UNKNOWN);
     if (!settled.ok()) {
         return settled.status();

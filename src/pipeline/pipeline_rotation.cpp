@@ -161,20 +161,14 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
         return Status(StatusCode::ResourceExhausted, {});
     }
     try {
-        std::vector<StreamAdmission*> streams;
         std::vector<DescriptorRef> descriptors;
         std::vector<StreamId> ids;
         const auto& bindings = output->instance->streams.bindings();
-        streams.reserve(bindings.size());
         descriptors.reserve(bindings.size());
         ids.reserve(bindings.size());
         for (const auto& binding : bindings) {
             auto* stream = output->instance->streams.find(binding.stream_id);
             std::lock_guard<std::mutex> lock(stream->mutex);
-            if (stream->segment != old) {
-                return Status(StatusCode::Conflict, {});
-            }
-            streams.push_back(stream);
             descriptors.push_back(stream->active_descriptor);
             ids.push_back(binding.stream_id);
         }
@@ -219,28 +213,13 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
             output->fail(cut_sample.status().code());
             return aborted.ok() ? cut_sample.status() : aborted.status();
         }
-        std::vector<std::unique_lock<std::mutex>> locked;
-        locked.reserve(streams.size());
         auto cut = output->instance->gate.enter_segment_cut(
             state_->options.identity.instance_id, state_->options.identity.control_generation);
         if (!cut.ok()) {
             auto aborted = abort_unopened(successor, state_->options.volume);
             return aborted.ok() ? cut.status() : aborted.status();
         }
-        for (auto* stream : streams) {
-            locked.emplace_back(stream->mutex);
-        }
-        bool unchanged = true;
-        for (std::size_t index = 0; index < streams.size(); ++index) {
-            unchanged = unchanged && streams[index]->active_descriptor == descriptors[index] &&
-                        streams[index]->segment == old;
-        }
-        if (!unchanged) {
-            locked.clear();
-            cut.value().unlock();
-            auto aborted = abort_unopened(successor, state_->options.volume);
-            return aborted.ok() ? Status(StatusCode::Conflict, {}) : aborted.status();
-        }
+        const auto cut_watermark = output->instance->gate.accepted_records_locked();
         {
             std::lock_guard<std::mutex> serial(output->mutex);
             output->rotating = true;
@@ -249,13 +228,9 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
             std::lock_guard<std::mutex> slots(state_->segments);
             state_->successor = successor;
             state_->successor_started_at = cut_sample.value().monotonic_ns;
+            state_->rotation_cut_watermark = cut_watermark;
             old->close_admission();
-            for (auto* stream : streams) {
-                stream->segment_transition = true;
-                stream->segment = successor;
-            }
         }
-        locked.clear();
         cut.value().unlock();
         return state_->finish_rotation(deadline);
     } catch (const std::bad_alloc&) {
@@ -281,33 +256,30 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
     if (old->capacity_snapshot().candidates != 0) {
         return Status(StatusCode::Unavailable, {});
     }
-    auto drained = output->execute(output, [owner = output, old, deadline] {
+    // Drain strictly up to the rotation cut watermark so records accepted after
+    // the cut remain in the FIFO queue for successor.
+    const auto target_old_accepted = rotation_cut_watermark > completed.accepted
+                                         ? rotation_cut_watermark - completed.accepted
+                                         : 0ULL;
+    auto drained = output->execute(output, [owner = output, old, target_old_accepted, deadline] {
         for (;;) {
-            auto pending = unsettled_record_count(old->metadata.snapshot());
-            if (!pending.ok()) {
-                return Result<void>(pending.status());
-            }
-            if (pending.value() == 0) {
+            const auto current_old = old->metadata.snapshot().accepted;
+            if (current_old >= target_old_accepted) {
                 break;
             }
-            auto step = owner->writer->write_available(owner->instance->queue, old, deadline);
+            const auto remaining = static_cast<std::size_t>(target_old_accepted - current_old);
+            const auto snap = owner->instance->queue.snapshot();
+            if (snap.queued_records == 0 && snap.queued_controls == 0) {
+                break;
+            }
+            auto step =
+                owner->writer->write_available(owner->instance->queue, old, deadline, remaining);
             if (!step.ok()) {
                 return Result<void>(step.status());
             }
-            auto remaining = unsettled_record_count(old->metadata.snapshot());
-            if (!remaining.ok()) {
-                return Result<void>(remaining.status());
-            }
-            if (remaining.value() >= pending.value()) {
-                return Result<void>(
-                    Status(StatusCode::DataLoss, "Old Segment drain made no progress"));
-            }
-            if (step.value().next_segment &&
-                *step.value().next_segment != old->metadata.segment_id()) {
-                if (remaining.value() != 0) {
-                    return Result<void>(
-                        Status(StatusCode::DataLoss, "Old Segment accepted set is incomplete"));
-                }
+            const auto processed = static_cast<std::size_t>(step.value().written) +
+                                   step.value().known_failed + step.value().unknown;
+            if (processed == 0 && !step.value().control_processed) {
                 break;
             }
         }
@@ -380,12 +352,6 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
         data_handed_off = false;
         empty_settled = false;
         rotation_seal_attempted = false;
-    }
-    for (const auto& binding : output->instance->streams.bindings()) {
-        auto* stream = output->instance->streams.find(binding.stream_id);
-        std::lock_guard<std::mutex> lock(stream->mutex);
-        stream->segment_transition = false;
-        stream->segment_changed.notify_all();
     }
     {
         std::lock_guard<std::mutex> serial(output->mutex);

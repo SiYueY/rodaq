@@ -2,6 +2,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <functional>
@@ -33,6 +34,7 @@ struct InstanceLimits {
     std::uint32_t callback_concurrency{4};
     std::uint32_t max_schema_bytes{1024 * 1024};
     std::uint32_t max_descriptor_metadata_bytes{128 * 1024};
+    std::chrono::nanoseconds native_timeout{std::chrono::seconds{5}};
 };
 
 struct StreamCallbackFacts {
@@ -60,19 +62,17 @@ struct CallbackFacts {
     bool terminal_failure{false};
 };
 
-using DescriptorPreparation =
-    std::function<Result<void>(std::shared_ptr<RecordingSegment>, DescriptorRef, plugin::Deadline)>;
 using ReceiveClock = Result<time::ClockSample> (*)();
-using RecordNotification = std::function<void()>;
+using QueueNotification = std::function<void()>;
 
 // Per-Pipeline Recording Instance backing and Acquisition callback target.
-// Holds one per-instance PlaybackAnchor and bind-once Stream Descriptors.
+// Holds one per-instance PlaybackAnchor, immutable bind-once Stream Descriptors,
+// and the unified ordered Record + Control FIFO queue.
 class RecordingInstance {
 public:
     static Result<std::shared_ptr<RecordingInstance>> create(
         RecordingIdentity identity, std::vector<StreamPreparation> streams, InstanceLimits limits,
-        DescriptorPreparation prepare_descriptor, ReceiveClock receive_clock = &time::sample_clocks,
-        RecordNotification accepted = {});
+        ReceiveClock receive_clock = &time::sample_clocks, QueueNotification wake_writer = {});
 
     time::PlaybackAnchor playback_anchor() const noexcept { return playback_anchor_; }
 
@@ -115,7 +115,7 @@ private:
     RecordingInstance(
         RecordingIdentity identity, time::PlaybackAnchor anchor, StreamTable streams,
         RecordBudget records, PayloadPool payloads, RecordQueue queue, InstanceLimits limits,
-        DescriptorPreparation prepare, ReceiveClock sample, RecordNotification accepted);
+        ReceiveClock sample, QueueNotification wake_writer);
 
     static rodaq_status_code_t c_prepare_descriptor(
         void* context, rodaq_stream_id_t stream_id,
@@ -132,9 +132,9 @@ private:
 
     const InstanceLimits limits_;
     const time::PlaybackAnchor playback_anchor_;
-    DescriptorPreparation prepare_;
     const ReceiveClock sample_;
-    const RecordNotification accepted_;
+    const QueueNotification wake_;
+    std::atomic<std::uint64_t> next_descriptor_id_{1};
     std::atomic<std::int64_t> prepare_deadline_ns_{RODAQ_DEADLINE_INFINITE};
     mutable std::mutex facts_mutex_;
     std::condition_variable readiness_changed_;

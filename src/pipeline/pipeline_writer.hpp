@@ -29,7 +29,8 @@ struct WriterStep {
     std::uint32_t written{0};
     std::uint32_t known_failed{0};
     std::uint32_t unknown{0};
-    std::optional<rodaq_segment_id_t> next_segment;
+    bool control_processed{false};
+    std::optional<QueueItemKind> next_kind;
 };
 
 // One mutable execution lane per Pipeline. Composition owns scheduling and
@@ -43,11 +44,19 @@ public:
     PipelineWriter(const PipelineWriter&) = delete;
     PipelineWriter& operator=(const PipelineWriter&) = delete;
 
+    // Prepares an immutable Descriptor in Storage without requiring an open Segment.
+    Result<void> prepare_descriptor(DescriptorRef descriptor, plugin::Deadline deadline);
+    // Overload kept for direct segment-scoped tests (registers in SegmentMetadata too).
     Result<void> prepare_descriptor(
         std::shared_ptr<RecordingSegment> segment, DescriptorRef descriptor,
         plugin::Deadline deadline);
+
+    // Processes one ordered control item if head is non-Record (works without a Segment).
+    Result<bool> process_head_control(RecordQueue& queue);
+
     Result<WriterStep> write_available(
-        RecordQueue& queue, std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
+        RecordQueue& queue, std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline,
+        std::size_t max_records_override = 0);
     Result<storage::SegmentSealResult> seal(
         std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
     Result<void> quiesce(plugin::Deadline deadline);
@@ -59,10 +68,12 @@ private:
         std::shared_ptr<data::ManagedVolume> volume, AdmissionGate& gate,
         InstanceId instance) noexcept;
     Result<void> open(std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
+    Result<void> ensure_segment_descriptors(RecordingSegment& segment);
     Result<void> observe_usage(RecordingSegment& segment);
     void observe_physical_progress(std::uint64_t segment_id, std::uint64_t bytes);
     void fail(StatusCode failure) noexcept;
-    Result<void> settle(WriterStep& progress, std::uint32_t prefix, bool unknown);
+    Result<void> settle(
+        RecordingSegment& segment, WriterStep& progress, std::uint32_t prefix, bool unknown);
 
     storage::Handle storage_;
     const storage::PrepareConfig envelope_;

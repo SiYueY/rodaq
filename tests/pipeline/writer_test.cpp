@@ -93,12 +93,6 @@ protected:
             (void)manager_->shutdown(soon());
         }
         manager_.reset();
-        if (first_) {
-            first_->segment.reset();
-        }
-        if (second_) {
-            second_->segment.reset();
-        }
         segment_.reset();
         volume_.reset();
         std::error_code error;
@@ -165,9 +159,9 @@ protected:
         ASSERT_TRUE(segment.ok());
         segment_ = std::move(segment.value());
         first_->active_descriptor = make_descriptor(1, 1);
+        first_->bind_state = pipeline::DescriptorBindState::Bound;
         second_->active_descriptor = make_descriptor(2, 2);
-        first_->segment = segment_;
-        second_->segment = segment_;
+        second_->bind_state = pipeline::DescriptorBindState::Bound;
         ASSERT_TRUE(writer_->prepare_descriptor(segment_, first_->active_descriptor, soon()).ok());
         ASSERT_TRUE(writer_->prepare_descriptor(segment_, second_->active_descriptor, soon()).ok());
         ASSERT_EQ(gate_->open_admission(id_, 7), pipeline::GateOpenResult::Opened);

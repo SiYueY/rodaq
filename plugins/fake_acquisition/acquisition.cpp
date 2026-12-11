@@ -41,11 +41,13 @@ public:
             const auto config = nlohmann::json::parse(setup.config());
             if (!config.is_object() || !config.contains("streams") ||
                 !config["streams"].is_array() || config["streams"].empty() ||
-                config["streams"].size() > 16 || config.size() > 7) {
+                config["streams"].size() > 16 || config.size() > 12) {
                 return Status(StatusCode::InvalidArgument, {});
             }
             for (const auto& item : config.items()) {
-                if (item.key() != "streams" && item.key() != "mode" &&
+                if (item.key() != "streams" && item.key() != "mode" && item.key() != "profile" &&
+                    item.key() != "deferred_bind" && item.key() != "emit_empty_put" &&
+                    item.key() != "filter_non_data_every" && item.key() != "hlc_publish_time" &&
                     item.key() != "payload_bytes" && item.key() != "period_us" &&
                     item.key() != "record_limit" && item.key() != "schema_change_after" &&
                     item.key() != "delay_ms") {
@@ -60,6 +62,24 @@ public:
             if (std::find(std::begin(modes), std::end(modes), mode_) == std::end(modes)) {
                 return Status(StatusCode::InvalidArgument, {});
             }
+            profile_ = config.value("profile", std::string("ros2_cdr"));
+            constexpr std::string_view profiles[]{"ros2_cdr", "dds_keyed", "zenoh_kv"};
+            if (std::find(std::begin(profiles), std::end(profiles), profile_) ==
+                std::end(profiles)) {
+                return Status(StatusCode::InvalidArgument, {});
+            }
+            const auto flag = [&](const char* name, bool fallback) {
+                if (!config.contains(name)) {
+                    return fallback;
+                }
+                if (!config[name].is_boolean()) {
+                    throw std::invalid_argument("boolean option required");
+                }
+                return config[name].get<bool>();
+            };
+            deferred_bind_ = flag("deferred_bind", profile_ == "dds_keyed");
+            emit_empty_put_ = flag("emit_empty_put", profile_ == "zenoh_kv");
+            hlc_publish_time_ = flag("hlc_publish_time", profile_ == "zenoh_kv");
             const auto integer = [&](const char* name, std::uint64_t fallback, std::uint64_t max) {
                 if (!config.contains(name)) {
                     return fallback;
@@ -74,6 +94,7 @@ public:
             record_limit_ = integer("record_limit", 0, 1000000);
             schema_change_after_ = integer("schema_change_after", 0, 1000000);
             delay_ms_ = integer("delay_ms", 100, 5000);
+            filter_non_data_every_ = integer("filter_non_data_every", 0, 1000);
             if (period_us_ == 0) {
                 return Status(StatusCode::InvalidArgument, {});
             }
@@ -131,12 +152,14 @@ public:
             stream->id = binding.stream_id;
         }
         callbacks_ = callbacks;
-        for (auto& stream : streams_) {
-            auto bound = bind_descriptor(stream);
-            if (!bound.ok()) {
-                return bound.status();
+        if (!deferred_bind_) {
+            for (auto& stream : streams_) {
+                auto bound = bind_descriptor(stream);
+                if (!bound.ok()) {
+                    return bound.status();
+                }
+                report(RODAQ_ACQUISITION_EVENT_STREAM_READY, StatusCode::Ok, stream.id);
             }
-            report(RODAQ_ACQUISITION_EVENT_STREAM_READY, StatusCode::Ok, stream.id);
         }
         report(RODAQ_ACQUISITION_EVENT_TRANSPORT_READY, StatusCode::Ok);
         prepared_ = true;
@@ -203,18 +226,46 @@ public:
 
 private:
     Result<void> bind_descriptor(Stream& stream) {
-        constexpr std::string_view kSchema = R"({"version":1})";
+        constexpr std::string_view kJsonSchema = R"({"version":1})";
+        constexpr std::string_view kDdsIdl =
+            "struct KeyedSample { @key uint32 id; uint64 value; };";
+        constexpr std::string_view kRosMeta = R"({"qos":"reliable"})";
+        constexpr std::string_view kDdsMeta = R"({"keyed":true,"type_object":"dds_xtypes"})";
+        constexpr std::string_view kZenohMeta = R"({"key_expr_exact":true})";
         acquisition::Descriptor descriptor{};
         descriptor.header.struct_size = sizeof(descriptor);
         descriptor.stream_id = stream.id;
         descriptor.channel_name = {
             stream.key.data(), static_cast<std::uint32_t>(stream.key.size())};
-        descriptor.message_encoding = {"raw", 3};
-        descriptor.schema_name = {"fake.payload", 12};
-        descriptor.schema_encoding = {"jsonschema", 10};
-        descriptor.schema = {
-            reinterpret_cast<const std::uint8_t*>(kSchema.data()),
-            static_cast<std::uint32_t>(kSchema.size())};
+        if (profile_ == "dds_keyed") {
+            descriptor.message_encoding = {"cdr", 3};
+            descriptor.schema_name = {"dds.KeyedSample", 15};
+            descriptor.schema_encoding = {"omgidl", 6};
+            descriptor.schema = {
+                reinterpret_cast<const std::uint8_t*>(kDdsIdl.data()),
+                static_cast<std::uint32_t>(kDdsIdl.size())};
+            descriptor.metadata.format = {"dds/1.0", 7};
+            descriptor.metadata.json = {
+                kDdsMeta.data(), static_cast<std::uint32_t>(kDdsMeta.size())};
+        } else if (profile_ == "zenoh_kv") {
+            descriptor.message_encoding = {"application/octet-stream", 24};
+            descriptor.schema_name = {nullptr, 0};
+            descriptor.schema_encoding = {nullptr, 0};
+            descriptor.schema = {nullptr, 0};
+            descriptor.metadata.format = {"zenoh/1.0", 9};
+            descriptor.metadata.json = {
+                kZenohMeta.data(), static_cast<std::uint32_t>(kZenohMeta.size())};
+        } else {
+            descriptor.message_encoding = {"raw", 3};
+            descriptor.schema_name = {"fake.payload", 12};
+            descriptor.schema_encoding = {"jsonschema", 10};
+            descriptor.schema = {
+                reinterpret_cast<const std::uint8_t*>(kJsonSchema.data()),
+                static_cast<std::uint32_t>(kJsonSchema.size())};
+            descriptor.metadata.format = {"ros2/1.0", 8};
+            descriptor.metadata.json = {
+                kRosMeta.data(), static_cast<std::uint32_t>(kRosMeta.size())};
+        }
         auto id = callbacks_.prepare_descriptor(stream.id, descriptor);
         if (!id.ok()) {
             return id.status();
@@ -235,14 +286,27 @@ private:
     }
 
     void emit(Stream& stream, std::uint64_t sequence) {
-        for (std::size_t i = 0; i < payload_.size(); ++i) {
-            payload_[i] = static_cast<std::uint8_t>(sequence + i);
+        if (filter_non_data_every_ != 0 && sequence % filter_non_data_every_ == 0) {
+            // DDS dispose/unregister or Zenoh DELETE: filtered before submit_record.
+            return;
+        }
+        const bool empty_put = emit_empty_put_ && (sequence % 2 == 0);
+        if (!empty_put) {
+            for (std::size_t i = 0; i < payload_.size(); ++i) {
+                payload_[i] = static_cast<std::uint8_t>(sequence + i);
+            }
         }
         acquisition::RecordAttempt attempt{};
         attempt.header.struct_size = sizeof(attempt);
         attempt.stream_id = stream.id;
         attempt.descriptor_id = stream.descriptor_id;
-        attempt.payload = {payload_.data(), static_cast<std::uint32_t>(payload_.size())};
+        attempt.payload =
+            empty_put ? rodaq_bytes_t{nullptr, 0}
+                      : rodaq_bytes_t{payload_.data(), static_cast<std::uint32_t>(payload_.size())};
+        if (hlc_publish_time_) {
+            attempt.has_source_publish_time = 1;
+            attempt.source_publish_time = (1700000000ULL << 32) | (sequence & 0xFFFFFFFFULL);
+        }
         if (mode_ == "invalid_attempt") {
             attempt.reserved[0] = 1;
         }
@@ -268,6 +332,16 @@ private:
             for (auto& stream : streams_) {
                 if (stopping_.load(std::memory_order_acquire)) {
                     break;
+                }
+                if (stream.descriptor_id == 0) {
+                    auto bound = bind_descriptor(stream);
+                    if (!bound.ok()) {
+                        if (bound.status().code() == StatusCode::Unavailable) {
+                            continue;
+                        }
+                        return bound.status();
+                    }
+                    report(RODAQ_ACQUISITION_EVENT_STREAM_READY, StatusCode::Ok, stream.id);
                 }
                 if (schema_change_after_ != 0 && sequence == schema_change_after_ + 1) {
                     // Bind-once contract: incompatible schema change fails closed.
@@ -310,10 +384,15 @@ private:
     std::vector<Stream> streams_;
     std::vector<std::uint8_t> payload_;
     std::string mode_{"normal"};
+    std::string profile_{"ros2_cdr"};
+    bool deferred_bind_{false};
+    bool emit_empty_put_{false};
+    bool hlc_publish_time_{false};
     std::uint64_t period_us_{1000};
     std::uint64_t record_limit_{0};
     std::uint64_t schema_change_after_{0};
     std::uint64_t delay_ms_{100};
+    std::uint64_t filter_non_data_every_{0};
     std::mutex mutex_;
     std::condition_variable changed_;
     std::atomic<bool> stopping_{false};

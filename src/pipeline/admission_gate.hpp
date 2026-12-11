@@ -60,11 +60,24 @@ public:
 
     GateOpenResult open_admission(InstanceId instance_id, ControlGeneration generation);
     Result<AdmissionCommit> enter_commit(InstanceId instance_id, ControlGeneration generation);
+    // Serializes authorized control publication (DescriptorPrepare / Boundary)
+    // in the same Gate->Queue lock order as AdmissionCommit. Permitted during
+    // Prepare (before Open) as well as while Open, until fenced.
+    Result<std::unique_lock<std::mutex>> enter_control_order(
+        InstanceId instance_id, ControlGeneration generation);
+
     // Rotation takes this same short domain, closes the old Segment and swaps
     // its writable cursor. No old commit can publish after the cut. Release
     // before Seal, queue drain, Native calls or I/O; does not fence the instance.
     Result<std::unique_lock<std::mutex>> enter_segment_cut(
         InstanceId instance_id, ControlGeneration generation);
+    // Precondition: caller holds the Gate mutex via enter_segment_cut/enter_control_order.
+    std::uint64_t accepted_records_locked() const noexcept { return accepted_records_; }
+
+    // Atomically fences and closes admission while returning the Gate lock and
+    // frozen snapshot so the caller can publish a DrainCut at the exact cutoff.
+    Result<std::pair<GateSnapshot, std::unique_lock<std::mutex>>> close_and_lock(
+        InstanceId instance_id);
 
     // This atomic fence precedes Pause/Stop/cleanup teardown. It does
     // not wait for a Native call, filesystem operation, or current Core commit.
