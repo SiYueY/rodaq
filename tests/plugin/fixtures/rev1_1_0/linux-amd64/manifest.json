@@ -1,0 +1,18 @@
+{
+  "format_version": 1,
+  "plugin": {
+    "id": "com.example.storage.compat",
+    "name": "Domain compatibility fixture",
+    "version": "1.0.0",
+    "abi": {
+      "major": 1,
+      "minor": 0,
+      "revision": 1
+    }
+  },
+  "platform": {
+    "os": "linux",
+    "arch": "amd64"
+  },
+  "library": "lib/libdomain_provider.so"
+}
