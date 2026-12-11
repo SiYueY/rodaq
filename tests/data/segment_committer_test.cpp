@@ -985,4 +985,55 @@ TEST_F(SegmentCommitterTest, CrashAfterRenameRecoversActualFinalTree) {
     EXPECT_EQ(fresh_cap->snapshot().data_slots, 1U);
 }
 
+TEST_F(SegmentCommitterTest, DeleteRejectsChangedDataWithoutReleasingCharge) {
+    auto cat = catalog();
+    ASSERT_TRUE(cat.ok());
+    auto input = handoff();
+    ASSERT_TRUE(input.ok());
+    ASSERT_TRUE(cat.value()->commit(std::move(input.value())).ok());
+    const auto retained = volume_capacity_->snapshot().actual_bytes;
+    std::ofstream(final_dir() / "data.mcap", std::ios::app) << "changed";
+    auto deleted = cat.value()->delete_user_data(
+        manifest_.identity.task_id, {7}, std::chrono::steady_clock::now() + 1s);
+    EXPECT_EQ(deleted.status().code(), StatusCode::DataLoss);
+    EXPECT_TRUE(fs::exists(final_dir() / "manifest.json"));
+    EXPECT_EQ(cat.value()->snapshot().pending_deletes, 0U);
+    EXPECT_EQ(volume_capacity_->snapshot().actual_bytes, retained);
+}
+
+TEST_F(SegmentCommitterTest, UnprovedPhysicalRemovalRetainsPendingCharge) {
+    bool inject = true;
+    data::CatalogOptions opts;
+    opts.volume = volume_;
+    opts.capacity = volume_capacity_;
+    opts.delete_faults = [&](data::DeleteStep step) {
+        if (step == data::DeleteStep::RemoveTree && inject) {
+            inject = false;
+            return EIO;
+        }
+        return 0;
+    };
+    auto cat = data::DataCatalog::create(opts);
+    ASSERT_TRUE(cat.ok());
+    auto input = handoff();
+    ASSERT_TRUE(input.ok());
+    ASSERT_TRUE(cat.value()->commit(std::move(input.value())).ok());
+    const auto retained = volume_capacity_->snapshot().actual_bytes;
+    ASSERT_FALSE(cat.value()
+                     ->delete_user_data(
+                         manifest_.identity.task_id, {7}, std::chrono::steady_clock::now() + 1s)
+                     .ok());
+    const auto deleting = volume_->data_directory() / "7.deleting";
+    const auto retained_dir = root_ / "retained-fixture";
+    fs::rename(deleting, retained_dir);
+    auto retry = cat.value()->retry_pending_delete(
+        manifest_.identity.task_id, std::chrono::steady_clock::now() + 2s,
+        std::chrono::steady_clock::now() + 2s);
+    EXPECT_FALSE(retry.ok());
+    EXPECT_TRUE(fs::exists(retained_dir / "manifest.json"));
+    EXPECT_EQ(cat.value()->snapshot().pending_deletes, 1U);
+    EXPECT_EQ(volume_capacity_->snapshot().actual_bytes, retained);
+    EXPECT_EQ(volume_capacity_->snapshot().data_slots, 1U);
+}
+
 }  // namespace

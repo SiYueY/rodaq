@@ -38,6 +38,7 @@ struct SafeTreeScan {
     // Subdirectories sorted deepest-first (for bottom-up fsync).
     std::vector<SafeTreeDir> dirs_deepest_first;
     std::optional<struct stat> root_manifest;
+    std::optional<SafeTreeFile> core_temporary;
     std::uint64_t total_file_bytes{0};
     std::uint64_t total_path_bytes{0};
 };
@@ -69,10 +70,13 @@ Result<FileDescriptor> open_beneath_dir(
 Result<SafeTreeScan> scan_safe_tree(
     int root_fd, const SafeTreeLimits& limits, bool allow_root_manifest);
 
+enum class CleanupTreeKind { Staging, Deleting };
+
 // Bounded safe deletion of directory `name` under `parent_fd` using openat2
 // (RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV). Never follows
 // external symlinks or bind mounts; fails closed if bounds are exceeded.
 Result<void> remove_safe_tree_bounded(
-    int parent_fd, const char* name, const SafeTreeLimits& limits);
+    int parent_fd, const char* name, const SafeTreeLimits& limits, CleanupTreeKind kind,
+    std::size_t manifest_byte_limit, const struct stat* expected_root = nullptr);
 
 }  // namespace rodaq::persistence

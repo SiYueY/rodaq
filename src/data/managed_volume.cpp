@@ -503,6 +503,26 @@ Result<void> ManagedVolume::verify() const {
     }
 }
 
+Result<persistence::FileDescriptor> ManagedVolume::open_data_directory() const {
+    auto verified = verify();
+    if (!verified.ok()) {
+        return verified.status();
+    }
+    auto parent = persistence::open_beneath_dir(state_->root_fd, ".rodaq/data", 2);
+    if (!parent.ok()) {
+        return state_->protect(parent.status().code());
+    }
+    struct statx actual {};
+    constexpr unsigned kMask = STATX_MNT_ID | STATX_INO | STATX_TYPE;
+    if (statx(parent.value().get(), "", AT_EMPTY_PATH, kMask, &actual) != 0 ||
+        (actual.stx_mask & kMask) != kMask || !S_ISDIR(actual.stx_mode) ||
+        actual.stx_ino != state_->managed_directories[1].stx_ino ||
+        actual.stx_mnt_id != state_->managed_directories[1].stx_mnt_id) {
+        return state_->protect(StatusCode::DataLoss);
+    }
+    return std::move(parent.value());
+}
+
 Result<ManagedVolume::SpaceStats> ManagedVolume::space_stats() const {
     auto verified = verify();
     if (!verified.ok()) {

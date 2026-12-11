@@ -8,6 +8,7 @@
 #include <string_view>
 
 #include "../persistence/atomic_file.hpp"
+#include "../persistence/file_descriptor.hpp"
 
 namespace rodaq::data {
 
@@ -51,6 +52,9 @@ public:
     const std::filesystem::path& data_directory() const noexcept;
     StatusCode protection() const noexcept;
     Result<void> verify() const;
+    // Internal filesystem authority: resolve the Data parent beneath the
+    // pinned Volume root and verify the captured mount/inode identity.
+    Result<persistence::FileDescriptor> open_data_directory() const;
     Result<std::uint64_t> available_bytes() const;
     struct SpaceStats {
         std::uint64_t total_bytes{0};

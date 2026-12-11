@@ -133,11 +133,11 @@ Result<std::unique_ptr<SealedFiles>> SealedFiles::open(
         const std::string final_name = std::to_string(segment_id);
         const std::string staging_name = final_name + ".tmp";
         auto staging = volume->data_directory() / staging_name;
-        FileDescriptor parent(::open(
-            volume->data_directory().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-        if (parent.get() < 0) {
-            return Status(StatusCode::Unavailable, {});
+        auto opened_parent = volume->open_data_directory();
+        if (!opened_parent.ok()) {
+            return opened_parent.status();
         }
+        auto parent = std::move(opened_parent.value());
         struct stat dir_identity {};
         auto directory =
             persistence::open_beneath_dir(parent.get(), staging_name, 1, &dir_identity);

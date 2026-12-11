@@ -44,6 +44,7 @@ Result<void> execute_delete_impl(
     std::size_t at = 0;
     std::shared_ptr<CatalogEntry> entry;
     bool already_renamed = false;
+    bool physical_removed = false;
     {
         std::lock_guard<std::mutex> lock(state->index);
         if (is_user_request) {
@@ -89,6 +90,7 @@ Result<void> execute_delete_impl(
         entry = slot.entry;
         entry->read_blocked = true;
         already_renamed = slot.deleting_pending;
+        physical_removed = slot.physical_delete_complete;
     }
 
     bool renamed = already_renamed;
@@ -146,20 +148,17 @@ Result<void> execute_delete_impl(
             return failed(volume_ok.status());
         }
         if (!already_renamed && !is_user_request) {
-            auto readers = state->options.volume ? Result<void>{} : Result<void>{};
-            (void)readers;
             std::unique_lock<std::mutex> lock(state->index);
             if (!state->reader_changed.wait_until(
                     lock, deadline, [&] { return state->slots[at].entry->readers == 0; })) {
                 return failed(Status(StatusCode::DeadlineExceeded, {}));
             }
         }
-        FileDescriptor parent(open(
-            state->options.volume->data_directory().c_str(),
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-        if (parent.get() < 0) {
-            return failed(Status(StatusCode::Unavailable, "Cannot open Data parent for deletion"));
+        auto opened_parent = state->options.volume->open_data_directory();
+        if (!opened_parent.ok()) {
+            return failed(opened_parent.status());
         }
+        auto parent = std::move(opened_parent.value());
         const std::string final_name = std::to_string(id.value);
         const std::string deleting_name = final_name + ".deleting";
 
@@ -167,6 +166,38 @@ Result<void> execute_delete_impl(
             int rename_error = state->options.delete_faults
                                    ? state->options.delete_faults(DeleteStep::RenameToDeleting)
                                    : 0;
+            if (rename_error == 0) {
+                struct stat actual {};
+                auto target = persistence::open_beneath_dir(parent.get(), final_name, 1, &actual);
+                if (!target.ok() || !same_segment_directory(entry->directory, actual)) {
+                    if (!target.ok() && target.status().code() != StatusCode::DataLoss) {
+                        return failed(target.status());
+                    }
+                    state->corrupt(id.value);
+                    return failed(
+                        Status(StatusCode::DataLoss, "Data identity no longer matches Catalog"));
+                }
+                auto current = verify_final_data(state->options, id.value);
+                if (!current.ok()) {
+                    if (current.status().code() == StatusCode::DataLoss) {
+                        state->corrupt(id.value);
+                    }
+                    return failed(current.status());
+                }
+                const auto& proof = *current.value();
+                if (!same_segment_directory(entry->directory, proof.directory) ||
+                    !same_regular_file(entry->manifest, proof.manifest) ||
+                    entry->files.size() != proof.files.size() ||
+                    !std::equal(
+                        entry->files.begin(), entry->files.end(), proof.files.begin(),
+                        [](const auto& a, const auto& b) {
+                            return a.path == b.path && same_regular_file(a.identity, b.identity);
+                        })) {
+                    state->corrupt(id.value);
+                    return failed(
+                        Status(StatusCode::DataLoss, "Data files no longer match Catalog"));
+                }
+            }
             if (rename_error == 0 &&
                 rename_noreplace(parent.get(), final_name.c_str(), deleting_name.c_str()) != 0) {
                 rename_error = errno;
@@ -186,17 +217,36 @@ Result<void> execute_delete_impl(
             }
         }
 
-        // Physical deletion of <id>.deleting tree using unified safe-tree openat2 bounds.
-        if (state->options.delete_faults &&
-            state->options.delete_faults(DeleteStep::RemoveTree) != 0) {
-            return failed(
-                Status(StatusCode::Unavailable, "Physical Data deletion failed; retry pending"));
+        // The runtime must distinguish an actual completed remove from a
+        // missing directory whose physical disposition was never proved.
+        if (!physical_removed) {
+            if (state->options.delete_faults &&
+                state->options.delete_faults(DeleteStep::RemoveTree) != 0) {
+                return failed(Status(
+                    StatusCode::Unavailable, "Physical Data deletion failed; retry pending"));
+            }
+            const auto tree_limits = safe_tree_limits_from(state->options.manifest);
+            auto removed = persistence::remove_safe_tree_bounded(
+                parent.get(), deleting_name.c_str(), tree_limits,
+                persistence::CleanupTreeKind::Deleting, state->options.manifest.max_bytes,
+                &entry->directory);
+            if (!removed.ok()) {
+                return failed(removed.status());
+            }
+            {
+                std::lock_guard<std::mutex> lock(state->index);
+                state->slots[at].physical_delete_complete = true;
+            }
         }
-        const auto tree_limits = safe_tree_limits_from(state->options.manifest);
-        auto removed =
-            persistence::remove_safe_tree_bounded(parent.get(), deleting_name.c_str(), tree_limits);
-        if (!removed.ok()) {
-            return failed(removed.status());
+        for (const auto& name : {final_name, deleting_name}) {
+            struct stat remaining {};
+            if (fstatat(parent.get(), name.c_str(), &remaining, AT_SYMLINK_NOFOLLOW) == 0) {
+                return failed(
+                    Status(StatusCode::DataLoss, "Unexpected Data after physical deletion"));
+            }
+            if (errno != ENOENT) {
+                return failed(Status(StatusCode::Unavailable, "Cannot verify removal"));
+            }
         }
         if ((state->options.delete_faults &&
              state->options.delete_faults(DeleteStep::SyncParent) != 0) ||

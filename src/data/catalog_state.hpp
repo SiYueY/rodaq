@@ -54,6 +54,7 @@ struct CatalogSlot {
     CatalogWork work{CatalogWork::None};
     bool visible{false};
     bool deleting_pending{false};
+    bool physical_delete_complete{false};
     StatusCode failure{StatusCode::Ok};
     StatusCode delete_failure{StatusCode::Ok};
     std::uint32_t delete_attempts{0};

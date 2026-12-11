@@ -1,5 +1,7 @@
 #include "safe_tree.hpp"
 
+#include "atomic_file.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -69,7 +71,13 @@ std::size_t path_depth(std::string_view path) noexcept {
 
 Result<std::size_t> scan_directory_recursive(
     int root_fd, int dir_fd, const std::string& prefix, std::uint32_t current_depth,
-    const SafeTreeLimits& limits, bool allow_root_manifest, SafeTreeScan& out) {
+    const SafeTreeLimits& limits, bool allow_root_manifest, SafeTreeScan& out,
+    bool allow_empty_dirs = false, bool allow_core_temporary = false,
+    std::size_t manifest_byte_limit = 0) {
+    struct stat before {};
+    if (fstat(dir_fd, &before) != 0) {
+        return Status(StatusCode::Unavailable, {});
+    }
     const int dup_fd = sys_openat2(dir_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC, kStrictResolve);
     if (dup_fd < 0) {
         return map_open_errno(errno);
@@ -115,7 +123,26 @@ Result<std::size_t> scan_directory_recursive(
             if (!fd.ok()) {
                 return fd.status();
             }
+            if (manifest_byte_limit != 0 &&
+                static_cast<std::uint64_t>(st.st_size) > manifest_byte_limit) {
+                return Status(StatusCode::DataLoss, "Manifest exceeds cleanup budget");
+            }
             out.root_manifest = st;
+            continue;
+        }
+        if (prefix.empty() && allow_core_temporary && is_temporary_file_name(name)) {
+            if (out.core_temporary) {
+                return Status(StatusCode::DataLoss, "Multiple Core temporary files");
+            }
+            struct stat st {};
+            auto fd = open_beneath_regular(root_fd, name, 1, &st);
+            if (!fd.ok()) {
+                return fd.status();
+            }
+            if (static_cast<std::uint64_t>(st.st_size) > manifest_byte_limit) {
+                return Status(StatusCode::DataLoss, "Core temporary exceeds Manifest budget");
+            }
+            out.core_temporary = SafeTreeFile{name, st};
             continue;
         }
         if (rel_path.size() > limits.max_relative_path_bytes ||
@@ -156,11 +183,12 @@ Result<std::size_t> scan_directory_recursive(
             }
             out.dirs_deepest_first.push_back(SafeTreeDir{rel_path, child_dir_stat});
             auto sub = scan_directory_recursive(
-                root_fd, child_fd.value().get(), rel_path, current_depth + 1, limits, false, out);
+                root_fd, child_fd.value().get(), rel_path, current_depth + 1, limits, false, out,
+                allow_empty_dirs, false, manifest_byte_limit);
             if (!sub.ok()) {
                 return sub.status();
             }
-            if (sub.value() == 0) {
+            if (!allow_empty_dirs && sub.value() == 0) {
                 return Status(StatusCode::DataLoss, "Empty directory rejected in final tree");
             }
             regular_descendants += sub.value();
@@ -196,82 +224,89 @@ Result<std::size_t> scan_directory_recursive(
         // Reject FIFO, socket, block/char device, or any non-regular/non-dir entry.
         return Status(StatusCode::DataLoss, "Special file type rejected in safe tree");
     }
+    struct stat after {};
+    if (fstat(dir_fd, &after) != 0 || before.st_dev != after.st_dev ||
+        before.st_ino != after.st_ino || before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+        before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+        before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+        before.st_ctim.tv_nsec != after.st_ctim.tv_nsec) {
+        return Status(StatusCode::DataLoss, "Directory changed during enumeration");
+    }
     return regular_descendants;
 }
 
-Result<void> remove_recursive(
-    int parent_fd, const char* name, std::uint32_t depth_left, std::uint32_t& remaining) {
-    if (remaining == 0) {
-        return Status(StatusCode::ResourceExhausted, "Delete entry budget exceeded");
+bool same_identity(const struct stat& expected, const struct stat& actual) noexcept {
+    return expected.st_dev == actual.st_dev && expected.st_ino == actual.st_ino &&
+           (expected.st_mode & S_IFMT) == (actual.st_mode & S_IFMT);
+}
+
+bool same_leaf(const struct stat& expected, const struct stat& actual) noexcept {
+    return same_identity(expected, actual) && S_ISREG(actual.st_mode) && actual.st_nlink == 1 &&
+           expected.st_size == actual.st_size && expected.st_mtim.tv_sec == actual.st_mtim.tv_sec &&
+           expected.st_mtim.tv_nsec == actual.st_mtim.tv_nsec &&
+           expected.st_ctim.tv_sec == actual.st_ctim.tv_sec &&
+           expected.st_ctim.tv_nsec == actual.st_ctim.tv_nsec;
+}
+
+Result<void> check_named_root(int parent_fd, const char* name, const struct stat& expected) {
+    struct stat actual {};
+    auto opened = open_beneath_dir(parent_fd, name, 1, &actual);
+    if (!opened.ok()) {
+        return opened.status();
     }
-    --remaining;
-    struct stat info {};
-    if (fstatat(parent_fd, name, &info, AT_SYMLINK_NOFOLLOW) != 0) {
-        return errno == ENOENT ? Result<void>{} : Result<void>(map_open_errno(errno));
+    if (!same_identity(expected, actual)) {
+        return Status(StatusCode::DataLoss, "Cleanup root identity changed");
     }
-    if (!S_ISDIR(info.st_mode)) {
-        // Unlink regular files, symlinks, FIFOs directly in the pinned parent without opening them.
-        if (unlinkat(parent_fd, name, 0) != 0 && errno != ENOENT) {
-            return map_open_errno(errno);
+    return {};
+}
+
+Result<void> remove_checked_entry(
+    int parent_fd, const char* root_name, int root_fd, const struct stat& root_identity,
+    const SafeTreeScan& scan, std::string_view path, const struct stat& expected,
+    const SafeTreeLimits& limits, bool directory) {
+    auto checked = check_named_root(parent_fd, root_name, root_identity);
+    if (!checked.ok()) {
+        return checked.status();
+    }
+
+    const auto slash = path.rfind('/');
+    const auto parent_path =
+        slash == std::string_view::npos ? std::string_view(".") : path.substr(0, slash);
+    const std::string name(path.substr(slash == std::string_view::npos ? 0 : slash + 1));
+    struct stat parent_identity {};
+    auto parent = open_beneath_dir(root_fd, parent_path, limits.max_tree_depth, &parent_identity);
+    if (!parent.ok()) {
+        return parent.status();
+    }
+    if (parent_path == ".") {
+        if (!same_identity(root_identity, parent_identity)) {
+            return Status(StatusCode::DataLoss, "Cleanup parent identity changed");
         }
-        return {};
-    }
-    if (depth_left == 0) {
-        return Status(StatusCode::DataLoss, "Delete tree depth exceeded");
-    }
-    // Strictly enforce RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV so bind mounts
-    // (including same-filesystem bind mounts) are NEVER descended into or deleted!
-    const int child_raw =
-        sys_openat2(parent_fd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC, kStrictResolve);
-    if (child_raw < 0) {
-        return errno == ENOENT ? Result<void>{} : Result<void>(map_open_errno(errno));
-    }
-    FileDescriptor child_fd(child_raw);
-    struct stat opened_stat {};
-    if (fstat(child_fd.get(), &opened_stat) != 0 || !S_ISDIR(opened_stat.st_mode) ||
-        opened_stat.st_dev != info.st_dev || opened_stat.st_ino != info.st_ino) {
-        return Status(StatusCode::DataLoss, "Directory identity changed during safe delete");
-    }
-    const auto close_dir = [](DIR* ptr) noexcept { (void)closedir(ptr); };
-    std::unique_ptr<DIR, decltype(close_dir)> entries(fdopendir(child_fd.get()), close_dir);
-    if (!entries) {
-        return Status(StatusCode::Unavailable, {});
-    }
-    (void)child_fd.release();
-    const int dir_fd = dirfd(entries.get());
-    std::vector<std::string> children;
-    errno = 0;
-    while (const auto* item = readdir(entries.get())) {
-        const std::string_view child(item->d_name);
-        if (child == "." || child == "..") {
-            continue;
-        }
-        children.emplace_back(child);
-        if (children.size() > remaining) {
-            return Status(StatusCode::ResourceExhausted, "Delete directory entries exceeded");
-        }
-        errno = 0;
-    }
-    if (errno != 0) {
-        return Status(StatusCode::Unavailable, {});
-    }
-    for (const auto& child : children) {
-        auto removed = remove_recursive(dir_fd, child.c_str(), depth_left - 1, remaining);
-        if (!removed.ok()) {
-            return removed.status();
+    } else {
+        const auto found = std::find_if(
+            scan.dirs_deepest_first.begin(), scan.dirs_deepest_first.end(),
+            [&](const auto& item) { return item.relative_path == parent_path; });
+        if (found == scan.dirs_deepest_first.end() ||
+            !same_identity(found->identity, parent_identity)) {
+            return Status(StatusCode::DataLoss, "Cleanup parent identity changed");
         }
     }
-    entries.reset();
-    // Re-verify target identity before removing directory.
-    struct stat before_rmdir {};
-    if (fstatat(parent_fd, name, &before_rmdir, AT_SYMLINK_NOFOLLOW) != 0) {
-        return errno == ENOENT ? Result<void>{} : Result<void>(map_open_errno(errno));
+
+    struct stat actual {};
+    auto target = directory ? open_beneath_dir(parent.value().get(), name, 1, &actual)
+                            : open_beneath_regular(parent.value().get(), name, 1, &actual);
+    if (!target.ok()) {
+        return target.status();
     }
-    if (!S_ISDIR(before_rmdir.st_mode) || before_rmdir.st_dev != info.st_dev ||
-        before_rmdir.st_ino != info.st_ino) {
-        return Status(StatusCode::DataLoss, "Directory swapped before rmdir");
+    if (directory ? !same_identity(expected, actual) : !same_leaf(expected, actual)) {
+        return Status(StatusCode::DataLoss, "Cleanup target identity changed");
     }
-    if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0 && errno != ENOENT) {
+    struct stat named {};
+    if (fstatat(parent.value().get(), name.c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0 ||
+        (directory ? !same_identity(actual, named) : !same_leaf(actual, named))) {
+        return Status(StatusCode::DataLoss, "Cleanup target changed before removal");
+    }
+    if (unlinkat(parent.value().get(), name.c_str(), directory ? AT_REMOVEDIR : 0) != 0) {
         return map_open_errno(errno);
     }
     return {};
@@ -401,14 +436,86 @@ Result<SafeTreeScan> scan_safe_tree(
 }
 
 Result<void> remove_safe_tree_bounded(
-    int parent_fd, const char* name, const SafeTreeLimits& limits) {
-    if (parent_fd < 0 || name == nullptr || name[0] == '\0' || !valid_limits(limits)) {
+    int parent_fd, const char* name, const SafeTreeLimits& limits, CleanupTreeKind kind,
+    std::size_t manifest_byte_limit, const struct stat* expected_root) {
+    if (parent_fd < 0 || name == nullptr || !storage::abi::valid_relative_path(name, 1) ||
+        !valid_limits(limits) || manifest_byte_limit == 0) {
         return Status(StatusCode::InvalidArgument, {});
     }
     try {
-        // Total entry cap: target root + max_files + max_dirs + manifest + transient staging slack.
-        std::uint32_t remaining = limits.max_files + limits.max_dirs + 8;
-        return remove_recursive(parent_fd, name, limits.max_tree_depth + 1, remaining);
+        struct stat named {};
+        if (fstatat(parent_fd, name, &named, AT_SYMLINK_NOFOLLOW) != 0) {
+            if (errno == ENOENT && !expected_root) {
+                return {};
+            }
+            return map_open_errno(errno);
+        }
+        struct stat root_identity {};
+        auto root = open_beneath_dir(parent_fd, name, 1, &root_identity);
+        if (!root.ok()) {
+            return root.status();
+        }
+        if (!same_identity(named, root_identity) ||
+            (expected_root && !same_identity(*expected_root, root_identity))) {
+            return Status(StatusCode::DataLoss, "Cleanup root identity mismatch");
+        }
+
+        // Prove the complete bounded tree before the first mutation. Incomplete
+        // staging and interrupted deletion may contain empty directories.
+        SafeTreeScan scan;
+        auto count = scan_directory_recursive(
+            root.value().get(), root.value().get(), "", 0, limits, true, scan, true,
+            kind == CleanupTreeKind::Staging, manifest_byte_limit);
+        if (!count.ok()) {
+            return count.status();
+        }
+        if (scan.root_manifest && scan.core_temporary) {
+            return Status(StatusCode::DataLoss, "Manifest and Core temporary coexist");
+        }
+        std::sort(
+            scan.dirs_deepest_first.begin(), scan.dirs_deepest_first.end(),
+            [](const auto& a, const auto& b) {
+                return path_depth(a.relative_path) > path_depth(b.relative_path);
+            });
+        const auto remove = [&](std::string_view path, const struct stat& identity,
+                                bool directory) {
+            return remove_checked_entry(
+                parent_fd, name, root.value().get(), root_identity, scan, path, identity, limits,
+                directory);
+        };
+        for (const auto& file : scan.files) {
+            auto removed = remove(file.relative_path, file.identity, false);
+            if (!removed.ok()) {
+                return removed.status();
+            }
+        }
+        if (scan.core_temporary) {
+            auto removed =
+                remove(scan.core_temporary->relative_path, scan.core_temporary->identity, false);
+            if (!removed.ok()) {
+                return removed.status();
+            }
+        }
+        if (scan.root_manifest) {
+            auto removed = remove("manifest.json", *scan.root_manifest, false);
+            if (!removed.ok()) {
+                return removed.status();
+            }
+        }
+        for (const auto& dir : scan.dirs_deepest_first) {
+            auto removed = remove(dir.relative_path, dir.identity, true);
+            if (!removed.ok()) {
+                return removed.status();
+            }
+        }
+        auto checked = check_named_root(parent_fd, name, root_identity);
+        if (!checked.ok()) {
+            return checked.status();
+        }
+        if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0) {
+            return map_open_errno(errno);
+        }
+        return {};
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
     }

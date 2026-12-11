@@ -28,12 +28,11 @@ Result<void> cleanup_staging(const CatalogOptions& options, std::uint64_t segmen
         if (!verified.ok()) {
             return verified.status();
         }
-        FileDescriptor parent(open(
-            options.volume->data_directory().c_str(),
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-        if (parent.get() < 0) {
-            return Status(StatusCode::Unavailable, {});
+        auto opened_parent = options.volume->open_data_directory();
+        if (!opened_parent.ok()) {
+            return opened_parent.status();
         }
+        auto parent = std::move(opened_parent.value());
         const auto final_name = std::to_string(segment_id);
         struct stat info {};
         // Publication may have succeeded before a later fsync/verify failure.
@@ -46,7 +45,8 @@ Result<void> cleanup_staging(const CatalogOptions& options, std::uint64_t segmen
         }
         const auto staging_name = final_name + ".tmp";
         auto removed = persistence::remove_safe_tree_bounded(
-            parent.get(), staging_name.c_str(), safe_tree_limits_from(options.manifest));
+            parent.get(), staging_name.c_str(), safe_tree_limits_from(options.manifest),
+            persistence::CleanupTreeKind::Staging, options.manifest.max_bytes);
         if (!removed.ok()) {
             return removed.status();
         }

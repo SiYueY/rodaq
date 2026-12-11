@@ -126,13 +126,12 @@ Result<FileDescriptor> open_final_directory(
     if (!valid.ok()) {
         return valid.status();
     }
-    FileDescriptor parent(
-        open(volume->data_directory().c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-    if (parent.get() < 0) {
-        return Status(StatusCode::Unavailable, {});
+    auto parent = volume->open_data_directory();
+    if (!parent.ok()) {
+        return parent.status();
     }
     const auto name = std::to_string(segment);
-    return persistence::open_beneath_dir(parent.get(), name, 1);
+    return persistence::open_beneath_dir(parent.value().get(), name, 1);
 }
 
 Result<std::shared_ptr<CatalogEntry>> verify_final_data(
@@ -281,12 +280,11 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
         return verified.status();
     }
     try {
-        FileDescriptor parent(open(
-            options.volume->data_directory().c_str(),
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
-        if (parent.get() < 0) {
-            return Status(StatusCode::Unavailable, {});
+        auto opened_parent = options.volume->open_data_directory();
+        if (!opened_parent.ok()) {
+            return opened_parent.status();
         }
+        auto parent = std::move(opened_parent.value());
         FileDescriptor dup_fd(openat(parent.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
         if (dup_fd.get() < 0) {
             return Status(StatusCode::Unavailable, {});
@@ -379,8 +377,9 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
             std::uint64_t segment_id = 0;
             if (ends_with(name, ".tmp") &&
                 parse_segment_name(std::string_view(name).substr(0, name.size() - 4), segment_id)) {
-                auto removed =
-                    persistence::remove_safe_tree_bounded(parent.get(), name.c_str(), tree_limits);
+                auto removed = persistence::remove_safe_tree_bounded(
+                    parent.get(), name.c_str(), tree_limits, persistence::CleanupTreeKind::Staging,
+                    options.manifest.max_bytes);
                 if (!removed.ok()) {
                     logging::write(
                         logging::Level::Error, {},
@@ -393,8 +392,9 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
             }
             if (ends_with(name, ".deleting") &&
                 parse_segment_name(std::string_view(name).substr(0, name.size() - 9), segment_id)) {
-                auto removed =
-                    persistence::remove_safe_tree_bounded(parent.get(), name.c_str(), tree_limits);
+                auto removed = persistence::remove_safe_tree_bounded(
+                    parent.get(), name.c_str(), tree_limits, persistence::CleanupTreeKind::Deleting,
+                    options.manifest.max_bytes);
                 if (!removed.ok()) {
                     logging::write(
                         logging::Level::Error, {},

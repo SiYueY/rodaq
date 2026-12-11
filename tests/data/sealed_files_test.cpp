@@ -249,7 +249,63 @@ TEST_F(SealedFilesTest, SameDeviceMountIsRejectedInIsolatedNamespace) {
     seal_.files.push_back({"mount-target/sample.bin", 3});
     seal_.total_physical_bytes += 3;
     EXPECT_FALSE(open().ok());
+    auto parent = volume_->open_data_directory();
+    ASSERT_TRUE(parent.ok());
+    EXPECT_FALSE(persistence::remove_safe_tree_bounded(
+                     parent.value().get(), "1.tmp", {}, persistence::CleanupTreeKind::Staging, 4096)
+                     .ok());
+    EXPECT_TRUE(fs::exists(staging_ / "data.mcap"));
     EXPECT_TRUE(fs::exists(source / "sample.bin"));
+}
+
+TEST_F(SealedFilesTest, CleanupEnforcesEveryTreeBudgetBeforeMutation) {
+    fs::remove(staging_ / "metadata");
+    ASSERT_TRUE(fs::create_directory(staging_ / "sub"));
+    write("sub/metadata", "");
+    auto parent = volume_->open_data_directory();
+    ASSERT_TRUE(parent.ok());
+    const auto cleanup = [&](persistence::SafeTreeLimits bounds) {
+        return persistence::remove_safe_tree_bounded(
+            parent.value().get(), "1.tmp", bounds, persistence::CleanupTreeKind::Staging, 4096);
+    };
+    const persistence::SafeTreeLimits exact{2, 1, 2, 12, 24};
+    for (const auto bounds :
+         {persistence::SafeTreeLimits{1, 1, 2, 12, 24},
+          persistence::SafeTreeLimits{2, 0, 2, 12, 24},
+          persistence::SafeTreeLimits{2, 1, 1, 12, 24},
+          persistence::SafeTreeLimits{2, 1, 2, 11, 24},
+          persistence::SafeTreeLimits{2, 1, 2, 12, 23}}) {
+        EXPECT_FALSE(cleanup(bounds).ok());
+        EXPECT_TRUE(fs::is_regular_file(staging_ / "data.mcap"));
+        EXPECT_TRUE(fs::is_regular_file(staging_ / "sub/metadata"));
+    }
+    ASSERT_TRUE(cleanup(exact).ok());
+    EXPECT_FALSE(fs::exists(staging_));
+}
+
+TEST_F(SealedFilesTest, CleanupAllowsBoundedEmptyStagingAndCoreTemporary) {
+    ASSERT_TRUE(fs::create_directory(staging_ / "empty"));
+    write(".rodaq-tmp-0123456789abcdef0123456789abcdef", "manifest in progress");
+    auto parent = volume_->open_data_directory();
+    ASSERT_TRUE(parent.ok());
+    const persistence::SafeTreeLimits bounds{2, 1, 1, 9, 22};
+    ASSERT_TRUE(
+        persistence::remove_safe_tree_bounded(
+            parent.value().get(), "1.tmp", bounds, persistence::CleanupTreeKind::Staging, 4096)
+            .ok());
+    EXPECT_FALSE(fs::exists(staging_));
+}
+
+TEST_F(SealedFilesTest, CleanupRejectsUnsupportedEntriesWithoutMutation) {
+    ASSERT_TRUE(fs::create_directory(staging_ / "extra"));
+    ASSERT_EQ(mkfifo((staging_ / "extra/pipe").c_str(), 0600), 0);
+    auto parent = volume_->open_data_directory();
+    ASSERT_TRUE(parent.ok());
+    EXPECT_FALSE(persistence::remove_safe_tree_bounded(
+                     parent.value().get(), "1.tmp", {}, persistence::CleanupTreeKind::Staging, 4096)
+                     .ok());
+    EXPECT_TRUE(fs::is_regular_file(staging_ / "data.mcap"));
+    EXPECT_TRUE(fs::is_fifo(staging_ / "extra/pipe"));
 }
 
 }  // namespace
