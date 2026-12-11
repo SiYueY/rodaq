@@ -19,9 +19,13 @@ using rodaq::StatusCode;
 
 rodaq::storage::PrepareConfig envelope() {
     rodaq::storage::PrepareConfig result{};
+    result.header.struct_size = sizeof(result);
     result.max_segment_records = 1000;
-    result.max_segment_file_count = 2;
+    result.max_files = 2;
+    result.max_dirs = 2;
+    result.max_tree_depth = 2;
     result.max_relative_path_bytes = 64;
+    result.max_total_path_bytes = 256;
     return result;
 }
 
@@ -302,7 +306,7 @@ TEST(SegmentMetadata, ClosingAndObserverExpirationCannotFinishTheActualInflightC
 TEST(SegmentMetadata, CumulativeManifestBudgetRejectsOverflowAndRollsBackOnAbandon) {
     auto bound_limits = limits();
     const auto base = data::manifest_base_upper_bound(
-        rodaq::test::manifest_identity(), 2, envelope().max_segment_file_count,
+        rodaq::test::manifest_identity(), 2, envelope().max_files,
         envelope().max_relative_path_bytes);
     ASSERT_TRUE(base.ok()) << base.status().message();
     auto d1 = rodaq::test::manifest_descriptor(1, 1);

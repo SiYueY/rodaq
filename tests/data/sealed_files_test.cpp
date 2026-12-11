@@ -37,9 +37,15 @@ protected:
         write("metadata", "");
         seal_.files = {{"data.mcap", 3}, {"metadata", 0}};
         seal_.total_physical_bytes = 3;
-        limits_.max_segment_file_count = 4;
+        seal_.final_output.unit_name[0] = 'r';
+        seal_.final_output.output_units = 1;
+        limits_.header.struct_size = sizeof(limits_);
+        limits_.max_files = 4;
+        limits_.max_dirs = 4;
+        limits_.max_tree_depth = 4;
         limits_.max_relative_path_bytes = 128;
-        limits_.max_segment_physical_bytes = 1024 * 1024;
+        limits_.max_total_path_bytes = 1024;
+        limits_.max_segment_file_bytes = 1024 * 1024;
     }
 
     void TearDown() override {

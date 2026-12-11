@@ -35,7 +35,7 @@ def c_bytes(text):
 def configure(args):
     validate(args.id, args.name, args.version)
     plugin = {"id": args.id, "name": args.name, "version": args.version,
-              "abi": {"major": 1, "minor": 0, "revision": 1}}
+              "abi": {"major": 1, "minor": 0, "revision": 2}}
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "metadata.json").write_text(json.dumps({
         "format_version": 1, "plugin": plugin,

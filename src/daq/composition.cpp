@@ -60,7 +60,7 @@ Result<SystemCapabilities> build_system_capabilities(const CompositionOptions& o
     caps.resource_profiles.reserve(o.settings.profiles.size());
     for (const auto& profile : o.settings.profiles) {
         caps.resource_profiles.push_back(
-            {profile.name, profile.storage.max_segment_physical_bytes,
+            {profile.name, profile.storage.max_segment_file_bytes,
              static_cast<std::uint32_t>(o.settings.tasks.config.max_streams_per_pipeline)});
     }
     caps.limits.max_page_size = 256;
@@ -158,11 +158,13 @@ bool valid(const CompositionOptions& o) {
         }
     }
     for (auto i = o.settings.profiles.begin(); i != o.settings.profiles.end(); ++i) {
-        if (i->name.empty() || i->name.size() > 128 || i->storage.max_segment_physical_bytes == 0 ||
-            i->segment_reservation_bytes < i->storage.max_segment_physical_bytes ||
+        if (i->name.empty() || i->name.size() > 128 || i->storage.max_segment_file_bytes == 0 ||
+            i->segment_reservation_bytes < i->storage.max_segment_file_bytes ||
             i->manifest.max_bytes >
-                i->segment_reservation_bytes - i->storage.max_segment_physical_bytes ||
+                i->segment_reservation_bytes - i->storage.max_segment_file_bytes ||
+            i->instance.control_queue_capacity == 0 || i->instance.control_queue_capacity > 65536 ||
             i->instance.callback_concurrency == 0 || i->instance.callback_concurrency > 4094 ||
+            !storage::abi::valid_prepare(&i->storage) ||
             !data::validate_manifest_limits(i->manifest).ok() ||
             std::any_of(
                 o.settings.profiles.begin(), i, [&](const auto& p) { return p.name == i->name; })) {
@@ -512,7 +514,7 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
         service.output_roots = {o.settings.output_root};
         for (const auto& profile : o.settings.profiles) {
             service.resource_profiles.push_back(
-                {profile.name, profile.storage.max_segment_physical_bytes});
+                {profile.name, profile.storage.max_segment_file_bytes});
         }
         auto execution = std::make_shared<task::RunExecutionOptions>();
         execution->data.recording_end = [catalog = state->catalog](TaskId task) {

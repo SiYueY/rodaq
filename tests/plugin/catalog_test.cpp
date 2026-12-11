@@ -86,7 +86,7 @@ protected:
              {{"id", std::move(id)},
               {"name", "Counter"},
               {"version", std::move(version)},
-              {"abi", {{"major", 1}, {"minor", 0}, {"revision", 1}}}}},
+              {"abi", {{"major", 1}, {"minor", 0}, {"revision", 2}}}}},
             {"platform", {{"os", "linux"}, {"arch", architecture}}},
             {"library", "lib/counter.so"}};
     }
@@ -160,8 +160,12 @@ TEST_F(PluginCatalogTest, RejectsMissingOrWrongAbiRevisionAndDuplicateKeys) {
     package("missing_rev", missing_rev.dump());
 
     auto wrong_rev = manifest("com.example.wrongrev");
-    wrong_rev["plugin"]["abi"]["revision"] = 2;
+    wrong_rev["plugin"]["abi"]["revision"] = 1;
     package("wrong_rev", wrong_rev.dump());
+
+    auto future_rev = manifest("com.example.futurerev");
+    future_rev["plugin"]["abi"]["revision"] = 3;
+    package("future_rev", future_rev.dump());
 
     auto zero_rev = manifest("com.example.zerorev");
     zero_rev["plugin"]["abi"]["revision"] = 0;
@@ -175,7 +179,7 @@ TEST_F(PluginCatalogTest, RejectsMissingOrWrongAbiRevisionAndDuplicateKeys) {
             "id": "com.example.dup",
             "name": "Dup",
             "version": "1.0.0",
-            "abi": {"major": 1, "minor": 0, "revision": 1}
+            "abi": {"major": 1, "minor": 0, "revision": 2}
         },
         "platform": {"os": "linux", "arch": "amd64"},
         "library": "lib/counter.so"

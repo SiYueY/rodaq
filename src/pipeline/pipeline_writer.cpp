@@ -85,7 +85,7 @@ Result<void> PipelineWriter::observe_usage(RecordingSegment& segment) {
         fail(observed.status().code());
         return observed;
     }
-    observe_physical_progress(segment.metadata.segment_id(), usage.value().physical_bytes);
+    observe_physical_progress(segment.metadata.segment_id(), usage.value().file_bytes);
     return observed;
 }
 
@@ -289,13 +289,13 @@ Result<WriterStep> PipelineWriter::write_available(
             return entered.status();
         }
     }
-    const auto outcome =
-        storage_.write_batch({views_.data(), static_cast<std::uint32_t>(batch_.size())}, deadline);
+    const auto outcome = storage_.consume_batch(
+        {views_.data(), static_cast<std::uint32_t>(batch_.size())}, deadline);
     if (!outcome.status.ok()) {
         fail(outcome.status.code());
     }
     const auto settled = settle(
-        progress, outcome.batch_result.confirmed_prefix,
+        progress, outcome.batch_result.consumed_prefix,
         outcome.batch_result.tail_state == RODAQ_STORAGE_TAIL_UNKNOWN);
     if (!settled.ok()) {
         return settled.status();
@@ -335,7 +335,7 @@ Result<storage::SegmentSealResult> PipelineWriter::seal(
         fail(verified.status().code());
         return verified.status();
     }
-    auto sealed = storage_.seal_segment(deadline);
+    auto sealed = storage_.seal_segment(RODAQ_SEAL_REASON_ROTATION, deadline);
     if (!sealed.ok()) {
         fail(sealed.status().code());
         return sealed.status();

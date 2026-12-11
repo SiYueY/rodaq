@@ -22,7 +22,9 @@ DaqRuntime::~DaqRuntime() noexcept = default;
 
 Result<std::unique_ptr<DaqRuntime>> DaqRuntime::open(DaqOpenOptions options) {
     if (options.profiles.empty() || options.allowed_backends.empty() ||
-        options.volume.name.empty() ||
+        options.volume.name.empty() || options.max_tasks == 0 || options.max_tasks > 16 ||
+        options.max_pipelines_per_task == 0 || options.max_pipelines_per_task > 64 ||
+        options.max_tasks * options.max_pipelines_per_task > 256 ||
         options.volume.space_sample_max_age <= std::chrono::nanoseconds::zero() ||
         options.volume.recovery_stable_window <= std::chrono::nanoseconds::zero() ||
         options.system_snapshot_max_age <= std::chrono::nanoseconds::zero()) {
@@ -41,6 +43,7 @@ Result<std::unique_ptr<DaqRuntime>> DaqRuntime::open(DaqOpenOptions options) {
         for (const auto& profile : options.profiles) {
             if (profile.max_segment_physical_bytes == 0 ||
                 profile.max_segment_physical_bytes > segment_budget ||
+                profile.max_manifest_bytes == 0 ||
                 profile.max_manifest_bytes > segment_budget - profile.max_segment_physical_bytes ||
                 profile.segment_reservation_bytes < profile.max_segment_physical_bytes ||
                 profile.max_manifest_bytes >
@@ -48,6 +51,25 @@ Result<std::unique_ptr<DaqRuntime>> DaqRuntime::open(DaqOpenOptions options) {
                 return Status(
                     StatusCode::InvalidArgument,
                     "Profile reservation or Volume budget cannot support Segment rotation");
+            }
+            if (profile.max_segment_records == 0 || profile.max_segment_input_bytes == 0 ||
+                profile.max_batch_records == 0 || profile.max_batch_input_bytes == 0 ||
+                profile.max_batch_input_bytes > profile.max_segment_input_bytes ||
+                profile.max_payload_bytes == 0 ||
+                profile.max_payload_bytes > profile.max_batch_input_bytes ||
+                profile.max_logical_bytes == 0 ||
+                profile.max_logical_bytes > profile.payload_pool_bytes ||
+                profile.max_payload_bytes > profile.max_logical_bytes ||
+                profile.control_queue_capacity == 0 || profile.control_queue_capacity > 65536 ||
+                profile.max_segment_file_count == 0 || profile.max_segment_file_count > 4096 ||
+                profile.max_segment_dir_count > 4096 || profile.max_tree_depth == 0 ||
+                profile.max_tree_depth > 64 || profile.max_relative_path_bytes == 0 ||
+                profile.max_relative_path_bytes > 4096 ||
+                profile.max_total_path_bytes < profile.max_relative_path_bytes ||
+                profile.max_total_path_bytes > 16u * 1024u * 1024u) {
+                return Status(
+                    StatusCode::InvalidArgument,
+                    "Profile resource limits violate checked U1 bounds");
             }
         }
 
@@ -101,21 +123,36 @@ Result<std::unique_ptr<DaqRuntime>> DaqRuntime::open(DaqOpenOptions options) {
             target.instance.payloads.max_payload_bytes = profile.max_payload_bytes;
             target.instance.payloads.max_buffers = profile.payload_max_chunks;
             target.instance.queue_capacity = profile.queue_capacity;
+            target.instance.control_queue_capacity = profile.control_queue_capacity;
             target.instance.callback_concurrency = profile.callback_concurrency;
             target.instance.max_descriptor_metadata_bytes = profile.max_descriptor_metadata_bytes;
             target.storage = {};
             target.storage.header = {sizeof(storage::PrepareConfig)};
             target.storage.max_record_bytes = profile.max_payload_bytes;
             target.storage.max_batch_bytes = profile.max_batch_input_bytes;
+            target.storage.max_segment_file_bytes = profile.max_segment_physical_bytes;
+            target.storage.max_segment_input_bytes = profile.max_segment_input_bytes;
+            target.storage.max_segment_records = profile.max_segment_records;
+            target.storage.max_schema_bytes = target.instance.max_schema_bytes;
+            target.storage.max_descriptor_metadata_bytes = profile.max_descriptor_metadata_bytes;
             target.storage.max_batch_records = profile.max_batch_records;
             target.storage.max_descriptors_per_segment = profile.max_descriptors;
-            target.storage.max_segment_records = profile.max_segment_records;
-            target.storage.max_segment_input_bytes = profile.max_segment_input_bytes;
-            target.storage.max_segment_physical_bytes = profile.max_segment_physical_bytes;
-            target.storage.max_segment_file_count = profile.max_sealed_files;
-            target.storage.max_relative_path_bytes = 256;
+            target.storage.max_prepared_descriptors = profile.max_prepared_descriptors;
+            target.storage.max_files = profile.max_segment_file_count;
+            target.storage.max_dirs = profile.max_segment_dir_count;
+            target.storage.max_tree_depth = profile.max_tree_depth;
+            target.storage.max_relative_path_bytes = profile.max_relative_path_bytes;
+            target.storage.max_total_path_bytes = profile.max_total_path_bytes;
+            target.storage.reserved0 = 0;
             target.segment_reservation_bytes = profile.segment_reservation_bytes;
             target.manifest.max_bytes = profile.max_manifest_bytes;
+            target.manifest.max_files = profile.max_segment_file_count;
+            target.manifest.max_dirs = profile.max_segment_dir_count;
+            target.manifest.max_tree_depth = profile.max_tree_depth;
+            target.manifest.max_relative_path_bytes = profile.max_relative_path_bytes;
+            target.manifest.max_total_path_bytes = profile.max_total_path_bytes;
+            target.manifest.max_descriptors = profile.max_descriptors;
+            target.manifest.max_streams = profile.max_streams;
             target.manifest.max_descriptor_metadata_bytes = profile.max_descriptor_metadata_bytes;
             target.max_prepared_descriptors = profile.max_prepared_descriptors;
             settings.profiles.push_back(std::move(target));

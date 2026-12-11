@@ -10,6 +10,7 @@ struct rodaq_plugin_context {
     rodaq_descriptor_id_t descriptor_id;
     uint64_t calls;
     uint64_t bytes;
+    uint64_t units;
     uint8_t copied[8];
 };
 
@@ -58,13 +59,13 @@ static rodaq_status_code_t prepare_descriptor(
 }
 
 static rodaq_status_code_t open_segment(
-    rodaq_interface_context_t* context, const rodaq_segment_spec_t* segment,
+    rodaq_interface_context_t* context, const rodaq_storage_segment_spec_t* segment,
     rodaq_deadline_t deadline, rodaq_error_t* error) {
     (void)segment;
     return quiesce(context, deadline, error);
 }
 
-static rodaq_status_code_t write_batch(
+static rodaq_status_code_t consume_batch(
     rodaq_interface_context_t* context, const rodaq_storage_record_t* records, uint32_t count,
     rodaq_deadline_t deadline, rodaq_storage_batch_result_t* output, rodaq_error_t* error) {
     (void)deadline;
@@ -74,9 +75,12 @@ static rodaq_status_code_t write_batch(
     assert(count == 2 && records[0].payload.size == 3);
     memcpy(state->copied, records[0].payload.data, records[0].payload.size);
     ++state->calls;
-    output->confirmed_prefix = state->calls == 1 ? count : 1;
+    output->consumed_prefix = state->calls == 1 ? count : 1;
     output->tail_state = state->calls == 1 ? RODAQ_STORAGE_TAIL_NONE : RODAQ_STORAGE_TAIL_UNKNOWN;
-    state->bytes += output->confirmed_prefix * records[0].payload.size;
+    output->progress = RODAQ_STORAGE_PROGRESS_COMPLETE;
+    output->reserved0 = 0;
+    state->bytes += output->consumed_prefix * records[0].payload.size;
+    state->units += output->consumed_prefix;
 #if FIXTURE_MINOR > 0
     if (output->header.struct_size >= sizeof(domain_batch_result_t)) {
         ((domain_batch_result_t*)output)->optional_fact = 77;
@@ -85,31 +89,71 @@ static rodaq_status_code_t write_batch(
     return state->calls == 1 ? RODAQ_STATUS_OK : RODAQ_STATUS_UNAVAILABLE;
 }
 
-static rodaq_status_code_t segment_usage(
-    rodaq_interface_context_t* context, rodaq_segment_usage_t* output, rodaq_error_t* error) {
+static rodaq_status_code_t request_soft_cut(
+    rodaq_interface_context_t* context, rodaq_error_t* error) {
+    (void)context;
     clear_error(error);
-    assert(output->header.struct_size >= sizeof(rodaq_segment_usage_t));
-    output->physical_bytes = ((const struct rodaq_plugin_context*)context)->bytes;
+    return RODAQ_STATUS_OK;
+}
+
+static rodaq_status_code_t segment_usage(
+    rodaq_interface_context_t* context, rodaq_storage_segment_usage_t* output,
+    rodaq_error_t* error) {
+    clear_error(error);
+    assert(output->header.struct_size >= sizeof(rodaq_storage_segment_usage_t));
+    output->file_bytes = ((const struct rodaq_plugin_context*)context)->bytes;
+    output->seal_reserve_bytes = 0;
     output->file_count = 1;
-    output->reserved0 = 0;
+    output->dir_count = 0;
+    output->seal_ready = 1;
+    output->has_output_data = 1;
+    memset(output->reserved, 0, sizeof(output->reserved));
+    return RODAQ_STATUS_OK;
+}
+
+static void fill_output_facts(
+    const struct rodaq_plugin_context* state, rodaq_storage_output_facts_t* facts) {
+    memset(facts, 0, sizeof(*facts));
+    facts->header.struct_size = sizeof(*facts);
+    memcpy(facts->unit_name, "messages", sizeof("messages"));
+    facts->output_units = state->units;
+    facts->policy_unused = 0;
+    facts->output_failures = 0;
+    facts->buffered_bytes = 0;
+    facts->first_failure_status = RODAQ_STATUS_OK;
+}
+
+static rodaq_status_code_t output_facts(
+    rodaq_interface_context_t* context, rodaq_storage_output_facts_t* facts, rodaq_error_t* error) {
+    clear_error(error);
+    assert(facts->header.struct_size == sizeof(rodaq_storage_output_facts_t));
+    fill_output_facts((const struct rodaq_plugin_context*)context, facts);
     return RODAQ_STATUS_OK;
 }
 
 static rodaq_status_code_t seal_segment(
-    rodaq_interface_context_t* context, rodaq_deadline_t deadline,
-    rodaq_segment_seal_result_t* output, rodaq_error_t* error) {
+    rodaq_interface_context_t* context, rodaq_seal_reason_t reason, rodaq_deadline_t deadline,
+    rodaq_storage_seal_result_t* output, rodaq_error_t* error) {
+    (void)reason;
     (void)deadline;
     clear_error(error);
-    assert(output->header.struct_size >= sizeof(rodaq_segment_seal_result_t));
+    const struct rodaq_plugin_context* state = (const struct rodaq_plugin_context*)context;
+    assert(output->header.struct_size >= sizeof(rodaq_storage_seal_result_t));
     assert(
         output->file_capacity >= 1 &&
         output->files[0].relative_path.capacity >= sizeof("compat.bin"));
     memcpy(output->files[0].relative_path.data, "compat.bin", sizeof("compat.bin"));
     output->files[0].relative_path.size = sizeof("compat.bin") - 1;
-    output->files[0].physical_size = ((const struct rodaq_plugin_context*)context)->bytes;
+    output->files[0].physical_size = state->bytes;
     output->file_count = 1;
     output->total_physical_bytes = output->files[0].physical_size;
+    fill_output_facts(state, &output->final_output);
     return RODAQ_STATUS_OK;
+}
+
+static rodaq_status_code_t abort_segment(
+    rodaq_interface_context_t* context, rodaq_deadline_t deadline, rodaq_error_t* error) {
+    return quiesce(context, deadline, error);
 }
 #else
 static rodaq_status_code_t prepare(
@@ -171,9 +215,12 @@ static const domain_operations_t kOperations = {
 #if DOMAIN_STORAGE
     prepare_descriptor,
     open_segment,
-    write_batch,
+    consume_batch,
+    request_soft_cut,
     segment_usage,
+    output_facts,
     seal_segment,
+    abort_segment,
 #else
     start,
 #endif

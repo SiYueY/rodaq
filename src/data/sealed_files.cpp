@@ -135,12 +135,12 @@ Result<std::unique_ptr<SealedFiles>> SealedFiles::open(
     std::shared_ptr<ManagedVolume> volume, std::uint64_t segment_id,
     const storage::SegmentSealResult& seal, const storage::PrepareConfig& limits,
     std::uint64_t manifest_byte_limit, persistence::FileFaultHook faults) {
-    if (!volume || segment_id == 0 || seal.files.empty() ||
-        seal.files.size() > limits.max_segment_file_count || seal.files.size() > 4096 ||
-        limits.max_relative_path_bytes == 0 || limits.max_relative_path_bytes > 4096 ||
-        manifest_byte_limit == 0 || manifest_byte_limit > 64 * 1024 * 1024 ||
-        !storage::abi::valid_sealed_files(seal) ||
-        seal.total_physical_bytes > limits.max_segment_physical_bytes) {
+    if (!volume || segment_id == 0 || seal.files.empty() || seal.files.size() > limits.max_files ||
+        seal.files.size() > 4096 || limits.max_relative_path_bytes == 0 ||
+        limits.max_relative_path_bytes > 4096 || manifest_byte_limit == 0 ||
+        manifest_byte_limit > 64 * 1024 * 1024 ||
+        !storage::abi::valid_sealed_files(seal, limits.max_tree_depth) ||
+        seal.total_physical_bytes > limits.max_segment_file_bytes) {
         return Status(StatusCode::InvalidArgument, {});
     }
     auto valid = volume->verify();

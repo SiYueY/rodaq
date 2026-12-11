@@ -20,6 +20,12 @@ data::ManifestLimits catalog_manifest_limits(const DeploymentSettings& settings)
         const auto& selected = profile.manifest;
         limits.max_bytes = std::max(limits.max_bytes, selected.max_bytes);
         limits.max_files = std::max(limits.max_files, selected.max_files);
+        limits.max_dirs = std::max(limits.max_dirs, selected.max_dirs);
+        limits.max_tree_depth = std::max(limits.max_tree_depth, selected.max_tree_depth);
+        limits.max_relative_path_bytes =
+            std::max(limits.max_relative_path_bytes, selected.max_relative_path_bytes);
+        limits.max_total_path_bytes =
+            std::max(limits.max_total_path_bytes, selected.max_total_path_bytes);
         limits.max_descriptors = std::max(limits.max_descriptors, selected.max_descriptors);
         limits.max_streams = std::max(limits.max_streams, selected.max_streams);
         limits.max_descriptor_metadata_bytes =

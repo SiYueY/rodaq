@@ -91,8 +91,7 @@ Result<bool> PipelineController::rotation_due(
     if (facts.records == 0) {
         return false;
     }
-    const auto soft_limit =
-        envelope.max_segment_physical_bytes - envelope.max_segment_physical_bytes / 4;
+    const auto soft_limit = envelope.max_segment_file_bytes - envelope.max_segment_file_bytes / 4;
     const auto rotation_target =
         policy.max_physical_bytes ? std::min(*policy.max_physical_bytes, soft_limit) : soft_limit;
     if (facts.actual_bytes >= rotation_target || facts.records >= envelope.max_segment_records ||

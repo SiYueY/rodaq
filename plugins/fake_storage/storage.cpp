@@ -93,9 +93,8 @@ public:
         }
         if (config.max_record_bytes > 1024 * 1024 || config.max_batch_bytes > 4 * 1024 * 1024 ||
             config.max_batch_records > 1024 ||
-            config.max_descriptors_per_segment > catalog_slots_ ||
-            config.max_segment_file_count < 1 || config.max_relative_path_bytes < 12 ||
-            config.max_segment_physical_bytes < 80) {
+            config.max_descriptors_per_segment > catalog_slots_ || config.max_files < 1 ||
+            config.max_relative_path_bytes < 12 || config.max_segment_file_bytes < 80) {
             return Status(StatusCode::ResourceExhausted, {});
         }
         limits_ = config;
@@ -189,7 +188,7 @@ public:
         return write_buffer();
     }
 
-    storage::WriteOutcome write_batch(storage::Batch batch, Deadline) {
+    storage::ConsumeOutcome consume_batch(storage::Batch batch, Deadline) {
         if (file_ < 0 || poisoned_ || stopped_) {
             return Status(StatusCode::InvalidState, {});
         }
@@ -218,8 +217,8 @@ public:
             batch_bytes += batch.records[i].payload.size;
         }
         const bool partial = mode_ == "prefix_unwritten" || mode_ == "prefix_unknown";
-        const auto confirmed = partial ? std::min(prefix_, batch.count) : batch.count;
-        for (std::uint32_t i = 0; i < confirmed; ++i) {
+        const auto consumed = partial ? std::min(prefix_, batch.count) : batch.count;
+        for (std::uint32_t i = 0; i < consumed; ++i) {
             auto written = write_record(batch.records[i]);
             if (!written.ok()) {
                 return {
@@ -227,35 +226,69 @@ public:
                     {{sizeof(storage::BatchResult)},
                      i,
                      poisoned_ ? RODAQ_STORAGE_TAIL_UNKNOWN
-                               : RODAQ_STORAGE_TAIL_DEFINITELY_UNWRITTEN}};
+                               : RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED,
+                     RODAQ_STORAGE_PROGRESS_COMPLETE,
+                     0}};
             }
         }
-        if (confirmed < batch.count) {
+        if (consumed < batch.count) {
             if (mode_ == "prefix_unknown") {
-                (void)write_record(batch.records[confirmed]);
+                (void)write_record(batch.records[consumed]);
                 poisoned_ = true;
             }
             return {
                 Status(StatusCode::Unavailable, {}),
                 {{sizeof(storage::BatchResult)},
-                 confirmed,
+                 consumed,
                  mode_ == "prefix_unknown" ? RODAQ_STORAGE_TAIL_UNKNOWN
-                                           : RODAQ_STORAGE_TAIL_DEFINITELY_UNWRITTEN}};
+                                           : RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED,
+                 RODAQ_STORAGE_PROGRESS_COMPLETE,
+                 0}};
         }
         return {
             mode_ == "full_failed" ? Status(StatusCode::Unavailable, {}) : Status{},
-            {{sizeof(storage::BatchResult)}, batch.count, RODAQ_STORAGE_TAIL_NONE}};
+            {{sizeof(storage::BatchResult)},
+             batch.count,
+             RODAQ_STORAGE_TAIL_NONE,
+             RODAQ_STORAGE_PROGRESS_COMPLETE,
+             0}};
+    }
+
+    Result<void> request_soft_cut() {
+        if (!prepared_ || stopped_) {
+            return Status(StatusCode::InvalidState, {});
+        }
+        return {};
     }
 
     Result<storage::SegmentUsage> segment_usage() const {
         if (!prepared_) {
             return Status(StatusCode::InvalidState, {});
         }
-        return storage::SegmentUsage{
-            {sizeof(storage::SegmentUsage)}, physical_, file_created_ ? 1u : 0u, 0};
+        storage::SegmentUsage usage{};
+        usage.header.struct_size = sizeof(usage);
+        usage.file_bytes = physical_;
+        usage.seal_reserve_bytes = 9;
+        usage.file_count = file_created_ ? 1u : 0u;
+        usage.dir_count = 0;
+        usage.seal_ready = file_ >= 0 && !poisoned_ ? 1u : 0u;
+        usage.has_output_data = records_ > 0 ? 1u : 0u;
+        return usage;
     }
 
-    Result<storage::SegmentSealResult> seal_segment(Deadline) {
+    Result<storage::OutputFacts> output_facts() const {
+        if (!prepared_) {
+            return Status(StatusCode::InvalidState, {});
+        }
+        storage::OutputFacts facts{};
+        facts.header.struct_size = sizeof(facts);
+        std::memcpy(facts.unit_name, "record", 6);
+        facts.output_units = records_;
+        facts.first_failure_status = RODAQ_STATUS_OK;
+        return facts;
+    }
+
+    Result<storage::SegmentSealResult> seal_segment(storage::SealReason, Deadline) {
         if (file_ < 0 || poisoned_ || stopped_ || mode_ == "fail_seal") {
             return Status(StatusCode::InvalidState, {});
         }
@@ -274,7 +307,29 @@ public:
         if (mode_ == "late_seal") {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
         }
-        return storage::SegmentSealResult{{{"records.fake", physical_}}, physical_};
+        storage::SegmentSealResult result;
+        result.files = {{"records.fake", physical_}};
+        result.total_physical_bytes = physical_;
+        auto facts = output_facts();
+        if (facts.ok()) {
+            result.final_output = facts.value();
+        }
+        return result;
+    }
+
+    Result<void> abort_segment(Deadline) {
+        if (!prepared_) {
+            return Status(StatusCode::InvalidState, {});
+        }
+        if (file_ >= 0 && close(std::exchange(file_, -1)) != 0) {
+            poisoned_ = true;
+            return Status(StatusCode::Unavailable, {});
+        }
+        file_created_ = false;
+        physical_ = 0;
+        records_ = 0;
+        input_bytes_ = 0;
+        return {};
     }
 
     Result<void> quiesce(Deadline) {
@@ -323,7 +378,7 @@ private:
     }
 
     Result<void> write_buffer() {
-        if (buffer_.size() > limits_.max_segment_physical_bytes - physical_) {
+        if (buffer_.size() > limits_.max_segment_file_bytes - physical_) {
             return Status(StatusCode::ResourceExhausted, {});
         }
         std::size_t offset = 0;
@@ -405,14 +460,14 @@ private:
 
 template <typename Implementation>
 struct FaultProvider : storage::Provider<Implementation> {
-    static rodaq_status_code_t write_batch(
+    static rodaq_status_code_t consume_batch(
         rodaq_interface_context_t* context, const storage::Record* records, std::uint32_t count,
         rodaq_deadline_t deadline, storage::BatchResult* result, rodaq_error_t* error) noexcept {
-        const auto code = storage::Provider<Implementation>::write_batch(
+        const auto code = storage::Provider<Implementation>::consume_batch(
             context, records, count, deadline, result, error);
         if (code == RODAQ_STATUS_OK &&
             reinterpret_cast<Implementation*>(context)->mode("invalid_output")) {
-            result->confirmed_prefix = count + 1;
+            result->consumed_prefix = count + 1;
         }
         return code;
     }
@@ -420,7 +475,7 @@ struct FaultProvider : storage::Provider<Implementation> {
     static const rodaq_storage_interface_vtable_t* vtable() noexcept {
         static const auto table = [] {
             auto value = *storage::Provider<Implementation>::vtable();
-            value.write_batch = write_batch;
+            value.consume_batch = consume_batch;
             return value;
         }();
         return &table;

@@ -118,7 +118,24 @@ protected:
     }
 
     rodaq::storage::PrepareConfig envelope() const {
-        return {{sizeof(rodaq::storage::PrepareConfig)}, 8, 24, 3, 8, 100, 800, 100000, 1, 32};
+        rodaq::storage::PrepareConfig cfg{};
+        cfg.header.struct_size = sizeof(cfg);
+        cfg.max_record_bytes = 8;
+        cfg.max_batch_bytes = 24;
+        cfg.max_segment_file_bytes = 100000;
+        cfg.max_segment_input_bytes = 800;
+        cfg.max_segment_records = 100;
+        cfg.max_schema_bytes = 1024 * 1024;
+        cfg.max_descriptor_metadata_bytes = 128 * 1024;
+        cfg.max_batch_records = 3;
+        cfg.max_descriptors_per_segment = 8;
+        cfg.max_prepared_descriptors = 8;
+        cfg.max_files = 1;
+        cfg.max_dirs = 0;
+        cfg.max_tree_depth = 1;
+        cfg.max_relative_path_bytes = 32;
+        cfg.max_total_path_bytes = 32;
+        return cfg;
     }
 
     void prepare(std::uint32_t callbacks = 2) {
@@ -214,10 +231,10 @@ TEST_F(RecordingInstanceTest, BackendUsageBeyondHardLimitFailsBeforeReservationE
     rodaq::storage::SegmentUsage usage{};
     usage.header.struct_size = sizeof(usage);
     usage.file_count = 1;
-    usage.physical_bytes = envelope().max_segment_physical_bytes;
+    usage.file_bytes = envelope().max_segment_file_bytes;
     ASSERT_TRUE(segment_->observe_usage(usage).ok());
-    ++usage.physical_bytes;
-    ASSERT_LT(usage.physical_bytes, segment_->capacity_snapshot().reserved_bytes);
+    ++usage.file_bytes;
+    ASSERT_LT(usage.file_bytes, segment_->capacity_snapshot().reserved_bytes);
     EXPECT_EQ(segment_->observe_usage(usage).status().code(), StatusCode::DataLoss);
     EXPECT_EQ(segment_->capacity_snapshot().admission_failure, StatusCode::DataLoss);
     EXPECT_EQ(capacity_->snapshot().protection, StatusCode::DataLoss);

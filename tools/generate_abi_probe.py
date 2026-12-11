@@ -20,13 +20,16 @@ EXTENSIBLE = {
     "rodaq_acquisition_event_t": "reserved",
     "rodaq_acquisition_descriptor_t": "metadata",
     "rodaq_acquisition_record_attempt_t": "reserved",
-    "rodaq_storage_prepare_config_t": "max_relative_path_bytes",
+    "rodaq_storage_prepare_config_t": "reserved0",
     "rodaq_storage_interface_vtable_t": "quiesce",
-    "rodaq_storage_batch_result_t": "tail_state",
+    "rodaq_storage_batch_result_t": "reserved0",
     "rodaq_storage_descriptor_t": "metadata",
-    "rodaq_segment_spec_t": "staging_directory",
-    "rodaq_segment_usage_t": "reserved0",
-    "rodaq_segment_seal_result_t": "total_physical_bytes",
+    "rodaq_storage_segment_spec_t": "staging_directory",
+    "rodaq_storage_segment_usage_t": "reserved",
+    "rodaq_storage_seal_result_t": "final_output",
+    "rodaq_boundary_command_t": "metadata",
+    "rodaq_boundary_result_t": "reserved0",
+    "rodaq_storage_boundary_vtable_t": "apply_boundary",
 }
 
 FROZEN_STRUCTS = {
@@ -36,7 +39,7 @@ FROZEN_STRUCTS = {
     "rodaq_interface_reference_t",
     "rodaq_plugin_instance_t", "rodaq_string_t", "rodaq_bytes_t", "rodaq_buffer_t",
     "rodaq_deadline_t", "rodaq_struct_header_t", "rodaq_error_t", "rodaq_storage_record_t",
-    "rodaq_path_buffer_t", "rodaq_sealed_file_t",
+    "rodaq_storage_output_facts_t", "rodaq_path_buffer_t", "rodaq_sealed_file_t",
 }
 
 
@@ -71,7 +74,7 @@ def generate(root, output, flags):
     commit = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
     metadata = {
         "format_version": 1,
-        "abi": {"major": 1, "minor": 0, "revision": 1},
+        "abi": {"major": 1, "minor": 0, "revision": 2},
         "source_commit": commit,
         "source_dirty": bool(subprocess.check_output(
             ["git", "-C", str(root), "status", "--porcelain"], text=True)),

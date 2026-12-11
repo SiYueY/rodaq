@@ -47,8 +47,12 @@ Value take(Result<Value> result) {
 void valid_limits(const ManifestLimits& limits) {
     require(
         limits.max_bytes > 0 && limits.max_bytes <= 64 * 1024 * 1024 && limits.max_files > 0 &&
-        limits.max_files <= 4096 && limits.max_descriptors > 0 && limits.max_descriptors <= 1024 &&
-        limits.max_streams > 0 && limits.max_streams <= 1024 &&
+        limits.max_files <= 4096 && limits.max_dirs <= 4096 && limits.max_tree_depth > 0 &&
+        limits.max_tree_depth <= 64 && limits.max_relative_path_bytes > 0 &&
+        limits.max_relative_path_bytes <= 4096 &&
+        limits.max_total_path_bytes >= limits.max_relative_path_bytes &&
+        limits.max_total_path_bytes <= 16u * 1024u * 1024u && limits.max_descriptors > 0 &&
+        limits.max_descriptors <= 1024 && limits.max_streams > 0 && limits.max_streams <= 1024 &&
         limits.max_descriptor_metadata_bytes > 0 &&
         limits.max_descriptor_metadata_bytes <= 64 * 1024 * 1024);
 }

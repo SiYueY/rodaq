@@ -54,9 +54,15 @@ protected:
         std::ofstream(staging_ / "data.mcap", std::ios::binary) << "abc";
         seal_.files = {{"data.mcap", 3}};
         seal_.total_physical_bytes = 3;
-        envelope_.max_segment_file_count = 1;
+        seal_.final_output.unit_name[0] = 'r';
+        seal_.final_output.output_units = 1;
+        envelope_.header.struct_size = sizeof(envelope_);
+        envelope_.max_files = 1;
+        envelope_.max_dirs = 0;
+        envelope_.max_tree_depth = 1;
         envelope_.max_relative_path_bytes = 32;
-        envelope_.max_segment_physical_bytes = 1024;
+        envelope_.max_total_path_bytes = 32;
+        envelope_.max_segment_file_bytes = 1024;
         manifest_.identity = rodaq::test::manifest_identity(7);
         manifest_.identity.volume_id = volume_->identity();
         auto descriptor = rodaq::test::manifest_descriptor();

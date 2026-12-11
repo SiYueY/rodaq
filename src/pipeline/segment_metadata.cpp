@@ -228,9 +228,9 @@ Result<SegmentMetadata> SegmentMetadata::create(
     data::ManifestIdentity identity, std::vector<StreamId> streams,
     const storage::PrepareConfig& envelope, data::ManifestLimits limits) {
     if (streams.empty() || streams.size() > limits.max_streams ||
-        envelope.max_segment_records == 0 || envelope.max_segment_file_count == 0 ||
-        envelope.max_segment_file_count > limits.max_files ||
-        envelope.max_relative_path_bytes == 0 || envelope.max_relative_path_bytes > 4096) {
+        envelope.max_segment_records == 0 || envelope.max_files == 0 ||
+        envelope.max_files > limits.max_files || envelope.max_relative_path_bytes == 0 ||
+        envelope.max_relative_path_bytes > 4096) {
         return Status(StatusCode::InvalidArgument, {});
     }
     auto valid_limits = data::validate_manifest_limits(limits);
@@ -248,8 +248,7 @@ Result<SegmentMetadata> SegmentMetadata::create(
             return Status(StatusCode::InvalidArgument, {});
         }
         auto base_bytes = data::manifest_base_upper_bound(
-            identity, streams.size(), envelope.max_segment_file_count,
-            envelope.max_relative_path_bytes);
+            identity, streams.size(), envelope.max_files, envelope.max_relative_path_bytes);
         if (!base_bytes.ok()) {
             return base_bytes.status();
         }
@@ -262,7 +261,7 @@ Result<SegmentMetadata> SegmentMetadata::create(
         state->identity = std::move(identity);
         state->limits = limits;
         state->max_records = envelope.max_segment_records;
-        state->max_files = envelope.max_segment_file_count;
+        state->max_files = envelope.max_files;
         state->max_path_bytes = envelope.max_relative_path_bytes;
         state->facts.base_manifest_bytes = base_bytes.value();
         state->streams.reserve(streams.size());

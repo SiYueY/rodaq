@@ -619,7 +619,7 @@ TEST(
     const fs::path dep_file = root / "deployment.json";
     auto write_deployment = [&](const std::string& open_mode) {
         std::ofstream(dep_file) << nlohmann::json{
-            {"format_version", "1.0"},
+            {"format_version", "2.0"},
             {"static_assets_root", (root / "web").string()},
             {"server",
              {{"format_version", "1.0"},
@@ -639,6 +639,8 @@ TEST(
                  {"max_payload_bytes", 4096},
                  {"max_logical_bytes", 65536},
                  {"max_segment_physical_bytes", 1048576},
+                 {"max_segment_input_bytes", 1048576},
+                 {"max_batch_input_bytes", 65536},
                  {"max_descriptors", 16},
                  {"max_prepared_descriptors", 16},
                  {"max_streams", 8}}}},

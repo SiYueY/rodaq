@@ -89,7 +89,7 @@ protected:
         profile.max_batch_input_bytes = 4096;
         profile.max_streams = 8;
         profile.max_descriptors = 16;
-        profile.max_sealed_files = 4;
+        profile.max_segment_file_count = 4;
         profile.max_manifest_bytes = 65536;
         profile.max_prepared_descriptors = 16;
         opts.profiles.push_back(std::move(profile));

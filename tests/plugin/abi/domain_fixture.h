@@ -22,22 +22,31 @@ typedef struct domain_operations {
         rodaq_interface_context_t*, const rodaq_storage_descriptor_t*, rodaq_deadline_t,
         rodaq_error_t*);
     rodaq_status_code_t (*open_segment)(
-        rodaq_interface_context_t*, const rodaq_segment_spec_t*, rodaq_deadline_t, rodaq_error_t*);
-    rodaq_status_code_t (*write_batch)(
+        rodaq_interface_context_t*, const rodaq_storage_segment_spec_t*, rodaq_deadline_t,
+        rodaq_error_t*);
+    rodaq_status_code_t (*consume_batch)(
         rodaq_interface_context_t*, const rodaq_storage_record_t*, uint32_t, rodaq_deadline_t,
         rodaq_storage_batch_result_t*, rodaq_error_t*);
+    rodaq_status_code_t (*request_soft_cut)(rodaq_interface_context_t*, rodaq_error_t*);
     rodaq_status_code_t (*segment_usage)(
-        rodaq_interface_context_t*, rodaq_segment_usage_t*, rodaq_error_t*);
+        rodaq_interface_context_t*, rodaq_storage_segment_usage_t*, rodaq_error_t*);
+    rodaq_status_code_t (*output_facts)(
+        rodaq_interface_context_t*, rodaq_storage_output_facts_t*, rodaq_error_t*);
     rodaq_status_code_t (*seal_segment)(
-        rodaq_interface_context_t*, rodaq_deadline_t, rodaq_segment_seal_result_t*, rodaq_error_t*);
+        rodaq_interface_context_t*, rodaq_seal_reason_t, rodaq_deadline_t,
+        rodaq_storage_seal_result_t*, rodaq_error_t*);
+    rodaq_status_code_t (*abort_segment)(
+        rodaq_interface_context_t*, rodaq_deadline_t, rodaq_error_t*);
     rodaq_status_code_t (*quiesce)(rodaq_interface_context_t*, rodaq_deadline_t, rodaq_error_t*);
     rodaq_status_code_t (*optional_fact)(rodaq_interface_context_t*, uint64_t*, rodaq_error_t*);
 } domain_operations_t;
 
 typedef struct domain_batch_result {
     rodaq_struct_header_t header;
-    uint32_t confirmed_prefix;
+    uint32_t consumed_prefix;
     rodaq_storage_tail_state_t tail_state;
+    rodaq_storage_progress_t progress;
+    uint32_t reserved0;
     uint32_t optional_fact;
 } domain_batch_result_t;
 

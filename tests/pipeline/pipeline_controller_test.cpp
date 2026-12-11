@@ -153,8 +153,23 @@ protected:
         opts.limits.payloads = {32768, 256, 16, 64};
         opts.limits.queue_capacity = 32;
         opts.limits.callback_concurrency = 2;
-        opts.envelope = {
-            {sizeof(rodaq::storage::PrepareConfig)}, 16, 128, 8, 8, 1000, 16384, 1000000, 2, 64};
+        opts.envelope = {};
+        opts.envelope.header.struct_size = sizeof(rodaq::storage::PrepareConfig);
+        opts.envelope.max_record_bytes = 16;
+        opts.envelope.max_batch_bytes = 128;
+        opts.envelope.max_segment_file_bytes = 1000000;
+        opts.envelope.max_segment_input_bytes = 16384;
+        opts.envelope.max_segment_records = 1000;
+        opts.envelope.max_schema_bytes = 1024 * 1024;
+        opts.envelope.max_descriptor_metadata_bytes = 128 * 1024;
+        opts.envelope.max_batch_records = 8;
+        opts.envelope.max_descriptors_per_segment = 8;
+        opts.envelope.max_prepared_descriptors = 16;
+        opts.envelope.max_files = 2;
+        opts.envelope.max_dirs = 2;
+        opts.envelope.max_tree_depth = 2;
+        opts.envelope.max_relative_path_bytes = 64;
+        opts.envelope.max_total_path_bytes = 256;
         opts.segment_reservation_bytes = 1000000 + 65536;
         opts.manifest_limits.max_bytes = 65536;
         opts.max_prepared_descriptors = 16;

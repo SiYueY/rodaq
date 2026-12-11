@@ -123,7 +123,7 @@ TEST(ServerConfigTest, DerivesReservationFromFullManifestBudgetWithoutOverflow) 
     TempDir dir("deployment-capacity");
     const auto path = dir.path / "deployment.json";
     auto doc = nlohmann::json::parse(R"({
-        "format_version": "1.0",
+        "format_version": "2.0",
         "server": {
             "format_version": "1.0"
         },

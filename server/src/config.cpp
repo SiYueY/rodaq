@@ -292,6 +292,12 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
         !read_opt_ns_from_ms(d, "system_snapshot_max_age_ms", opts.system_snapshot_max_age)) {
         return Status(StatusCode::InvalidArgument, "invalid daq numeric setting");
     }
+    if (opts.max_tasks == 0 || opts.max_tasks > 16 || opts.max_pipelines_per_task == 0 ||
+        opts.max_pipelines_per_task > 64 || opts.max_tasks * opts.max_pipelines_per_task > 256) {
+        return Status(
+            StatusCode::InvalidArgument,
+            "daq.max_tasks or max_pipelines_per_task exceeds U1 limits");
+    }
     if (d.contains("qualified_runtime_profile_id")) {
         if (!d["qualified_runtime_profile_id"].is_string()) {
             return Status(
@@ -360,6 +366,7 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
                         "payload_min_chunk_bytes",
                         "payload_max_chunks",
                         "queue_capacity",
+                        "control_queue_capacity",
                         "callback_concurrency",
                         "max_segment_physical_bytes",
                         "segment_reservation_bytes",
@@ -369,8 +376,13 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
                         "max_batch_input_bytes",
                         "max_streams",
                         "max_descriptors",
-                        "max_sealed_files",
+                        "max_segment_file_count",
+                        "max_segment_dir_count",
+                        "max_tree_depth",
+                        "max_relative_path_bytes",
+                        "max_total_path_bytes",
                         "max_manifest_bytes",
+                        "max_descriptor_metadata_bytes",
                         "max_prepared_descriptors"})) {
                 return Status(StatusCode::InvalidArgument, "unexpected key in daq profile");
             }
@@ -387,6 +399,7 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
                 !read_opt_int(p, "payload_min_chunk_bytes", profile.payload_min_chunk_bytes) ||
                 !read_opt_int(p, "payload_max_chunks", profile.payload_max_chunks) ||
                 !read_opt_int(p, "queue_capacity", profile.queue_capacity) ||
+                !read_opt_int(p, "control_queue_capacity", profile.control_queue_capacity) ||
                 !read_opt_int(p, "callback_concurrency", profile.callback_concurrency) ||
                 !read_opt_int(
                     p, "max_segment_physical_bytes", profile.max_segment_physical_bytes) ||
@@ -397,22 +410,42 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
                 !read_opt_int(p, "max_batch_input_bytes", profile.max_batch_input_bytes) ||
                 !read_opt_int(p, "max_streams", profile.max_streams) ||
                 !read_opt_int(p, "max_descriptors", profile.max_descriptors) ||
-                !read_opt_int(p, "max_sealed_files", profile.max_sealed_files) ||
+                !read_opt_int(p, "max_segment_file_count", profile.max_segment_file_count) ||
+                !read_opt_int(p, "max_segment_dir_count", profile.max_segment_dir_count) ||
+                !read_opt_int(p, "max_tree_depth", profile.max_tree_depth) ||
+                !read_opt_int(p, "max_relative_path_bytes", profile.max_relative_path_bytes) ||
+                !read_opt_int(p, "max_total_path_bytes", profile.max_total_path_bytes) ||
                 !read_opt_int(p, "max_manifest_bytes", profile.max_manifest_bytes) ||
+                !read_opt_int(
+                    p, "max_descriptor_metadata_bytes", profile.max_descriptor_metadata_bytes) ||
                 !read_opt_int(p, "max_prepared_descriptors", profile.max_prepared_descriptors)) {
                 return Status(StatusCode::InvalidArgument, "invalid daq profile setting");
             }
-            if (profile.max_segment_input_bytes > profile.max_segment_physical_bytes) {
-                profile.max_segment_input_bytes = profile.max_segment_physical_bytes;
+            if (profile.max_segment_physical_bytes == 0 || profile.max_segment_records == 0 ||
+                profile.max_segment_input_bytes == 0 || profile.max_batch_records == 0 ||
+                profile.max_batch_input_bytes == 0 || profile.max_payload_bytes == 0 ||
+                profile.max_logical_bytes == 0 || profile.payload_pool_bytes == 0 ||
+                profile.max_manifest_bytes == 0 || profile.control_queue_capacity == 0 ||
+                profile.control_queue_capacity > 65536 || profile.max_segment_file_count == 0 ||
+                profile.max_segment_file_count > 4096 || profile.max_segment_dir_count > 4096 ||
+                profile.max_tree_depth == 0 || profile.max_tree_depth > 64 ||
+                profile.max_relative_path_bytes == 0 || profile.max_relative_path_bytes > 4096 ||
+                profile.max_total_path_bytes < profile.max_relative_path_bytes ||
+                profile.max_total_path_bytes > 16u * 1024u * 1024u ||
+                profile.max_descriptor_metadata_bytes == 0 ||
+                profile.max_descriptor_metadata_bytes > 64u * 1024u * 1024u) {
+                return Status(
+                    StatusCode::InvalidArgument, "daq profile value violates checked U1 bounds");
             }
-            if (profile.max_batch_input_bytes > profile.max_segment_input_bytes) {
-                profile.max_batch_input_bytes = profile.max_segment_input_bytes;
-            }
-            if (profile.max_payload_bytes > profile.max_batch_input_bytes) {
-                profile.max_payload_bytes = profile.max_batch_input_bytes;
-            }
-            if (profile.max_logical_bytes > profile.payload_pool_bytes) {
-                profile.max_logical_bytes = profile.payload_pool_bytes;
+            // Input workload limit is independent of physical output limit and must never be
+            // silently clamped; inconsistent batch/payload/memory bounds are explicitly rejected.
+            if (profile.max_batch_input_bytes > profile.max_segment_input_bytes ||
+                profile.max_payload_bytes > profile.max_batch_input_bytes ||
+                profile.max_logical_bytes > profile.payload_pool_bytes ||
+                profile.max_payload_bytes > profile.max_logical_bytes) {
+                return Status(
+                    StatusCode::InvalidArgument,
+                    "daq profile batch, payload, or memory limits are inconsistent");
             }
             if (!has_explicit_res) {
                 if (profile.max_manifest_bytes > std::numeric_limits<std::uint64_t>::max() -
@@ -421,6 +454,13 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
                 }
                 profile.segment_reservation_bytes =
                     profile.max_segment_physical_bytes + profile.max_manifest_bytes;
+            } else if (
+                profile.segment_reservation_bytes < profile.max_segment_physical_bytes ||
+                profile.max_manifest_bytes >
+                    profile.segment_reservation_bytes - profile.max_segment_physical_bytes) {
+                return Status(
+                    StatusCode::InvalidArgument,
+                    "segment_reservation_bytes must cover physical + manifest budgets");
             }
             opts.profiles.push_back(std::move(profile));
         }
@@ -602,11 +642,11 @@ Result<DeploymentConfig> load_deployment_config(const std::filesystem::path& pat
         return Status(StatusCode::InvalidArgument, "unexpected top-level key in deployment.json");
     }
     if (!root.contains("format_version") || !root["format_version"].is_string() ||
-        root["format_version"].get_ref<const std::string&>() != "1.0" || !root.contains("server") ||
+        root["format_version"].get_ref<const std::string&>() != "2.0" || !root.contains("server") ||
         !root.contains("daq")) {
         return Status(
             StatusCode::InvalidArgument,
-            "deployment.json requires format_version 1.0, server, daq");
+            "deployment.json requires format_version 2.0, server, daq");
     }
     auto server = parse_server_object(root["server"]);
     if (!server.ok()) {

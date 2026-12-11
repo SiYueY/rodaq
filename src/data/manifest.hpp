@@ -81,7 +81,11 @@ struct SegmentManifest {
 
 struct ManifestLimits {
     std::size_t max_bytes{4 * 1024 * 1024};
-    std::uint32_t max_files{64};
+    std::uint32_t max_files{256};
+    std::uint32_t max_dirs{256};
+    std::uint32_t max_tree_depth{8};
+    std::uint32_t max_relative_path_bytes{1024};
+    std::uint32_t max_total_path_bytes{128 * 1024};
     std::uint32_t max_descriptors{1024};
     std::uint32_t max_streams{1024};
     std::uint32_t max_descriptor_metadata_bytes{kDefaultMaxDescriptorMetadataBytes};

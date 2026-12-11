@@ -132,13 +132,19 @@ protected:
         cfg.header.struct_size = sizeof(cfg);
         cfg.max_record_bytes = 64;
         cfg.max_batch_bytes = 256;
+        cfg.max_segment_file_bytes = 65536;
+        cfg.max_segment_input_bytes = 4096;
+        cfg.max_segment_records = 100;
+        cfg.max_schema_bytes = 1024 * 1024;
+        cfg.max_descriptor_metadata_bytes = 128 * 1024;
         cfg.max_batch_records = 4;
         cfg.max_descriptors_per_segment = 4;
-        cfg.max_segment_records = 100;
-        cfg.max_segment_input_bytes = 4096;
-        cfg.max_segment_physical_bytes = 65536;
-        cfg.max_segment_file_count = 1;
+        cfg.max_prepared_descriptors = 4;
+        cfg.max_files = 1;
+        cfg.max_dirs = 0;
+        cfg.max_tree_depth = 1;
         cfg.max_relative_path_bytes = 32;
+        cfg.max_total_path_bytes = 32;
         return cfg;
     }
 
@@ -238,20 +244,20 @@ TEST_F(FakeStorageTest, MultiStreamFilesAreSelfDecodingAndPreparedDescriptorsSur
     ASSERT_TRUE(handle_->prepare_descriptor(descriptor(2, 1), soon()).ok());
     open();
     std::array<storage::Record, 3> records{record(1, 1, 10), record(2, 1, 20), record(1, 1, 30)};
-    auto written = handle_->write_batch({records.data(), records.size()}, soon());
+    auto written = handle_->consume_batch({records.data(), records.size()}, soon());
     ASSERT_TRUE(written.status.ok());
-    ASSERT_EQ(written.batch_result.confirmed_prefix, 3U);
+    ASSERT_EQ(written.batch_result.consumed_prefix, 3U);
     const auto usage = handle_->segment_usage();
     ASSERT_TRUE(usage.ok());
-    auto sealed = handle_->seal_segment(soon());
+    auto sealed = handle_->seal_segment(RODAQ_SEAL_REASON_ROTATION, soon());
     ASSERT_TRUE(sealed.ok());
     EXPECT_EQ(sealed.value().files.size(), 1U);
     EXPECT_EQ(sealed.value().total_physical_bytes, fs::file_size(staging_ / "records.fake"));
     EXPECT_EQ(read(3), (std::vector<std::uint64_t>{10, 20, 30}));
     open(2);
     auto next = record(1, 1, 40);
-    EXPECT_TRUE(handle_->write_batch({&next, 1}, soon()).status.ok());
-    ASSERT_TRUE(handle_->seal_segment(soon()).ok());
+    EXPECT_TRUE(handle_->consume_batch({&next, 1}, soon()).status.ok());
+    ASSERT_TRUE(handle_->seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
     EXPECT_EQ(read(1), (std::vector<std::uint64_t>{40}));
 }
 
@@ -261,11 +267,11 @@ TEST_F(FakeStorageTest, PartialUnwrittenKeepsPrefixAndOnlyConfirmedRecordsAppear
     ASSERT_TRUE(handle_->prepare_descriptor(descriptor(), soon()).ok());
     open();
     std::array<storage::Record, 3> records{record(1, 1, 10), record(1, 1, 20), record(1, 1, 30)};
-    auto result = handle_->write_batch({records.data(), records.size()}, soon());
+    auto result = handle_->consume_batch({records.data(), records.size()}, soon());
     EXPECT_EQ(result.status.code(), StatusCode::Unavailable);
-    EXPECT_EQ(result.batch_result.confirmed_prefix, 1U);
-    EXPECT_EQ(result.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNWRITTEN);
-    ASSERT_TRUE(handle_->seal_segment(soon()).ok());
+    EXPECT_EQ(result.batch_result.consumed_prefix, 1U);
+    EXPECT_EQ(result.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED);
+    ASSERT_TRUE(handle_->seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
     EXPECT_EQ(read(1), (std::vector<std::uint64_t>{10}));
 }
 
@@ -275,13 +281,13 @@ TEST_F(FakeStorageTest, UnknownSuffixMayHavePhysicalEffectsAndCannotSealOrContin
     ASSERT_TRUE(handle_->prepare_descriptor(descriptor(), soon()).ok());
     open();
     std::array<storage::Record, 3> records{record(1, 1, 10), record(1, 1, 20), record(1, 1, 30)};
-    auto result = handle_->write_batch({records.data(), records.size()}, soon());
+    auto result = handle_->consume_batch({records.data(), records.size()}, soon());
     EXPECT_EQ(result.status.code(), StatusCode::Unavailable);
-    EXPECT_EQ(result.batch_result.confirmed_prefix, 1U);
+    EXPECT_EQ(result.batch_result.consumed_prefix, 1U);
     EXPECT_EQ(result.batch_result.tail_state, RODAQ_STORAGE_TAIL_UNKNOWN);
-    EXPECT_GT(handle_->segment_usage().value().physical_bytes, 16ULL);
-    EXPECT_FALSE(handle_->seal_segment(soon()).ok());
-    EXPECT_FALSE(handle_->write_batch({records.data(), 1}, soon()).status.ok());
+    EXPECT_GT(handle_->segment_usage().value().file_bytes, 16ULL);
+    EXPECT_FALSE(handle_->seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
+    EXPECT_FALSE(handle_->consume_batch({records.data(), 1}, soon()).status.ok());
 }
 
 TEST_F(FakeStorageTest, NonOkAfterFullConfirmedPrefixDoesNotEraseWrittenFacts) {
@@ -290,11 +296,11 @@ TEST_F(FakeStorageTest, NonOkAfterFullConfirmedPrefixDoesNotEraseWrittenFacts) {
     ASSERT_TRUE(handle_->prepare_descriptor(descriptor(), soon()).ok());
     open();
     auto value = record(1, 1, 10);
-    auto result = handle_->write_batch({&value, 1}, soon());
+    auto result = handle_->consume_batch({&value, 1}, soon());
     EXPECT_EQ(result.status.code(), StatusCode::Unavailable);
-    EXPECT_EQ(result.batch_result.confirmed_prefix, 1U);
+    EXPECT_EQ(result.batch_result.consumed_prefix, 1U);
     EXPECT_EQ(result.batch_result.tail_state, RODAQ_STORAGE_TAIL_NONE);
-    ASSERT_TRUE(handle_->seal_segment(soon()).ok());
+    ASSERT_TRUE(handle_->seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
     EXPECT_EQ(read(1), (std::vector<std::uint64_t>{10}));
 }
 
@@ -304,9 +310,9 @@ TEST_F(FakeStorageTest, ActualInvalidAbiOutputBecomesEntireDispatchedBatchUnknow
     ASSERT_TRUE(handle_->prepare_descriptor(descriptor(), soon()).ok());
     open();
     auto value = record();
-    auto result = handle_->write_batch({&value, 1}, soon());
+    auto result = handle_->consume_batch({&value, 1}, soon());
     EXPECT_EQ(result.status.code(), StatusCode::Internal);
-    EXPECT_EQ(result.batch_result.confirmed_prefix, 0U);
+    EXPECT_EQ(result.batch_result.consumed_prefix, 0U);
     EXPECT_EQ(result.batch_result.tail_state, RODAQ_STORAGE_TAIL_UNKNOWN);
 }
 
@@ -317,13 +323,13 @@ TEST_F(FakeStorageTest, ActualLateReturnRetainsNativeInputsAndCanFinishAfterObse
     open();
     auto value = record(1, 1, 10);
     auto work = std::async(std::launch::async, [&] {
-        return handle_->write_batch({&value, 1}, plugin::Deadline::after(1ms).value());
+        return handle_->consume_batch({&value, 1}, plugin::Deadline::after(1ms).value());
     });
     EXPECT_EQ(work.wait_for(5ms), std::future_status::timeout);
     auto result = work.get();
     EXPECT_TRUE(result.status.ok());
-    EXPECT_EQ(result.batch_result.confirmed_prefix, 1U);
-    ASSERT_TRUE(handle_->seal_segment(soon()).ok());
+    EXPECT_EQ(result.batch_result.consumed_prefix, 1U);
+    ASSERT_TRUE(handle_->seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
     EXPECT_EQ(read(1), (std::vector<std::uint64_t>{10}));
 }
 
@@ -350,8 +356,8 @@ TEST_F(FakeStorageTest, FixedCatalogExhaustionAndIdentityConflictNeverReplacePre
     EXPECT_EQ(handle_->prepare_descriptor(conflict, soon()).status().code(), StatusCode::Conflict);
     open();
     auto value = record(1, 1, 10);
-    ASSERT_TRUE(handle_->write_batch({&value, 1}, soon()).status.ok());
-    ASSERT_TRUE(handle_->seal_segment(soon()).ok());
+    ASSERT_TRUE(handle_->consume_batch({&value, 1}, soon()).status.ok());
+    ASSERT_TRUE(handle_->seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
     EXPECT_EQ(read(1), (std::vector<std::uint64_t>{10}));
 }
 
@@ -363,11 +369,11 @@ TEST_F(FakeStorageTest, PreparedEnvelopeRejectsOversizedRecordBeforeEffects) {
     auto value = record();
     std::array<std::uint8_t, 65> oversized{};
     value.payload = {oversized.data(), 65};
-    auto rejected = handle_->write_batch({&value, 1}, soon());
+    auto rejected = handle_->consume_batch({&value, 1}, soon());
     EXPECT_EQ(rejected.status.code(), StatusCode::InvalidArgument);
-    EXPECT_EQ(rejected.batch_result.confirmed_prefix, 0U);
-    EXPECT_EQ(rejected.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNWRITTEN);
-    EXPECT_EQ(handle_->segment_usage().value().physical_bytes, 16ULL);
+    EXPECT_EQ(rejected.batch_result.consumed_prefix, 0U);
+    EXPECT_EQ(rejected.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED);
+    EXPECT_EQ(handle_->segment_usage().value().file_bytes, 16ULL);
 }
 
 TEST_F(FakeStorageTest, PermanentNativeHangRemainsLiveUntilItsDisposableProcessIsSupervised) {
@@ -459,9 +465,9 @@ TEST_P(FakeStorageFailureTest, ActualTypedOperationReportsInjectedFailureWithout
     }
     open();
     auto value = record();
-    ASSERT_TRUE(handle_->write_batch({&value, 1}, soon()).status.ok());
+    ASSERT_TRUE(handle_->consume_batch({&value, 1}, soon()).status.ok());
     if (mode == "fail_seal") {
-        EXPECT_FALSE(handle_->seal_segment(soon()).ok());
+        EXPECT_FALSE(handle_->seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
         EXPECT_TRUE(fs::exists(staging_ / "records.fake"));
     } else if (mode == "fail_quiesce") {
         EXPECT_FALSE(handle_->quiesce(soon()).ok());

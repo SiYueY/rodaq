@@ -38,18 +38,24 @@ struct DaqResourceProfile {
     std::uint32_t payload_min_chunk_bytes{4096};
     std::uint32_t payload_max_chunks{4096};
     std::uint32_t queue_capacity{1024};
+    std::uint32_t control_queue_capacity{16};
     std::uint32_t callback_concurrency{4};
     // Hard bound on backend file bytes, including seal-time format overhead.
     std::uint64_t max_segment_physical_bytes{512ull * 1024 * 1024};
     // Must cover the hard backend bound plus the full Manifest byte budget.
     std::uint64_t segment_reservation_bytes{513ull * 1024 * 1024};
     std::uint64_t max_segment_records{1000000};
+    // Independent of max_segment_physical_bytes; may exceed physical output size.
     std::uint64_t max_segment_input_bytes{512ull * 1024 * 1024};
     std::uint32_t max_batch_records{256};
     std::uint64_t max_batch_input_bytes{16ull * 1024 * 1024};
     std::uint32_t max_streams{128};
     std::uint32_t max_descriptors{1024};
-    std::uint32_t max_sealed_files{8};
+    std::uint32_t max_segment_file_count{256};
+    std::uint32_t max_segment_dir_count{256};
+    std::uint32_t max_tree_depth{8};
+    std::uint32_t max_relative_path_bytes{1024};
+    std::uint32_t max_total_path_bytes{128 * 1024};
     std::uint64_t max_manifest_bytes{1024 * 1024};
     std::uint32_t max_descriptor_metadata_bytes{128 * 1024};
     std::uint32_t max_prepared_descriptors{1024};

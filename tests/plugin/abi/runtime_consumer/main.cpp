@@ -11,6 +11,7 @@
 #include <cassert>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <string_view>
 
 namespace plugin = rodaq::plugin;
@@ -102,7 +103,8 @@ int main(int argc, char** argv) {
         auto queried = instance.query<storage::Interface>();
         assert(queried.ok());
         auto handle = std::move(queried).value();
-        const storage::PrepareConfig config{{sizeof(config)}, 8, 16, 2, 2, 100, 1024, 4096, 2, 31};
+        const storage::PrepareConfig config{
+            {sizeof(config)}, 8, 16, 4096, 1024, 100, 1024, 1024, 2, 2, 2, 2, 2, 4, 31, 64, 0};
         assert(handle.prepare(config, soon()).ok());
         const storage::SegmentSpec spec{{sizeof(spec)}, 1, {"/unused/compat", 14}};
         assert(handle.open_segment(spec, soon()).ok());
@@ -116,19 +118,26 @@ int main(int argc, char** argv) {
             record.recording_time = 1000 + i;
             record.payload = {payload.data(), payload.size()};
         }
-        auto written = handle.write_batch({records.data(), records.size()}, soon());
-        assert(written.status.ok() && written.batch_result.confirmed_prefix == 2);
-        written = handle.write_batch({records.data(), records.size()}, soon());
+        auto consumed = handle.consume_batch({records.data(), records.size()}, soon());
         assert(
-            written.status.code() == rodaq::StatusCode::Unavailable &&
-            written.batch_result.confirmed_prefix == 1 &&
-            written.batch_result.tail_state == RODAQ_STORAGE_TAIL_UNKNOWN);
-        assert(handle.segment_usage().value().physical_bytes == 9);
-        auto sealed = handle.seal_segment(soon());
+            consumed.status.ok() && consumed.batch_result.consumed_prefix == 2 &&
+            consumed.batch_result.progress == RODAQ_STORAGE_PROGRESS_COMPLETE);
+        consumed = handle.consume_batch({records.data(), records.size()}, soon());
+        assert(
+            consumed.status.code() == rodaq::StatusCode::Unavailable &&
+            consumed.batch_result.consumed_prefix == 1 &&
+            consumed.batch_result.tail_state == RODAQ_STORAGE_TAIL_UNKNOWN);
+        assert(handle.request_soft_cut().ok());
+        assert(handle.segment_usage().value().file_bytes == 9);
+        const auto facts = handle.output_facts().value();
+        assert(facts.output_units == 3 && std::strcmp(facts.unit_name, "messages") == 0);
+        auto sealed = handle.seal_segment(RODAQ_SEAL_REASON_STOP, soon());
         assert(
             sealed.ok() && sealed.value().files.size() == 1 &&
-            sealed.value().total_physical_bytes == 9);
+            sealed.value().total_physical_bytes == 9 &&
+            sealed.value().final_output.output_units == 3);
         assert(sealed.value().files[0].relative_path == "compat.bin");
+        assert(handle.abort_segment(soon()).ok());
         assert(handle.quiesce(soon()).ok());
     }
     assert(instance.close(soon()).ok());

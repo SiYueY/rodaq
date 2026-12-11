@@ -118,8 +118,8 @@ typedef struct rodaq_acquisition_record_attempt {
 /**
  * EXTENSIBLE_STRUCT. Application-owned callback table passed to Acquisition prepare(). Valid for
  * the prepared Recording Instance until quiesce completes. prepare_descriptor runs during prepare
- * only (bind-once per stream); submit_record is bounded/non-blocking COPY ingress; report_event is
- * bounded readiness/fault reporting.
+ * or deferred first-bind once at runtime (bind-once per stream); submit_record is
+ * bounded/non-blocking COPY ingress; report_event is bounded readiness/fault reporting.
  */
 typedef struct rodaq_acquisition_callbacks {
     rodaq_struct_header_t header;

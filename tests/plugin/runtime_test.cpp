@@ -359,12 +359,29 @@ protected:
         PluginRuntimeTest::TearDown();
     }
 
-    rodaq::Result<plugin::PluginInstance> create(std::string mode) {
-        return library_->create_instance(nlohmann::json{{"mode", std::move(mode)}}.dump());
+    rodaq::Result<plugin::PluginInstance> create(std::string mode, bool boundary = false) {
+        return library_->create_instance(
+            nlohmann::json{{"mode", std::move(mode)}, {"boundary", boundary}}.dump());
     }
 
     static storage::PrepareConfig envelope() {
-        return {{sizeof(storage::PrepareConfig)}, 4, 8, 2, 2, 100, 1024, 4096, 2, 64};
+        return {{sizeof(storage::PrepareConfig)},
+                4,
+                8,
+                4096,
+                8192,
+                100,
+                1024,
+                1024,
+                2,
+                2,
+                2,
+                2,
+                2,
+                8,
+                64,
+                128,
+                0};
     }
 
     static std::array<storage::Record, 2> records() {
@@ -383,30 +400,43 @@ protected:
     std::optional<plugin::PluginLibrary> library_;
 };
 
-TEST_F(StorageRuntimeTest, SinglePassOwnedSealResult) {
-    auto initialized = create("normal");
+TEST_F(StorageRuntimeTest, SinglePassOwnedSealResultAndOptionalBoundary) {
+    auto initialized = create("normal", true);
     ASSERT_TRUE(initialized.ok());
     auto instance = std::move(initialized).value();
     auto queried = instance.query<storage::Interface>();
     ASSERT_TRUE(queried.ok());
     auto handle = std::move(queried).value();
+    auto boundary_queried = instance.query<storage::BoundaryInterface>();
+    ASSERT_TRUE(boundary_queried.ok());
+    auto boundary = std::move(boundary_queried).value();
     ASSERT_TRUE(handle.prepare(envelope(), soon()).ok());
     const storage::SegmentSpec segment{{sizeof(segment)}, 1, {"/tmp", 4}};
     EXPECT_TRUE(handle.open_segment(segment, soon()).ok());
+    EXPECT_TRUE(handle.request_soft_cut().ok());
     EXPECT_EQ(handle.segment_usage().value().file_count, 1U);
-    auto sealed = handle.seal_segment(soon());
+    EXPECT_EQ(handle.output_facts().value().output_units, 1ULL);
+    storage::BoundaryCommand cmd{};
+    cmd.header.struct_size = sizeof(cmd);
+    cmd.action = RODAQ_BOUNDARY_BEGIN_UNIT;
+    auto applied = boundary.apply_boundary(cmd, soon());
+    ASSERT_TRUE(applied.ok());
+    EXPECT_EQ(applied.value().effect, RODAQ_BOUNDARY_EFFECT_CONTINUED);
+    auto sealed = handle.seal_segment(RODAQ_SEAL_REASON_STOP, soon());
     ASSERT_TRUE(sealed.ok()) << sealed.status().message();
     ASSERT_EQ(sealed.value().files.size(), 1U);
     EXPECT_EQ(sealed.value().files[0].relative_path, "probe.bin");
     EXPECT_EQ(sealed.value().files[0].physical_size, 1U);
     EXPECT_EQ(sealed.value().total_physical_bytes, 1U);
+    EXPECT_EQ(sealed.value().final_output.output_units, 1ULL);
+    EXPECT_TRUE(handle.abort_segment(soon()).ok());
     EXPECT_TRUE(handle.quiesce(soon()).ok());
     EXPECT_TRUE(instance.close(soon()).ok());
     EXPECT_EQ(sealed.value().files[0].relative_path, "probe.bin");
 }
 
-TEST_F(StorageRuntimeTest, NonOkPreservesBothConfirmedPrefixAndTailChannels) {
-    for (const auto* mode : {"partial_unwritten", "partial_unknown", "full_failed", "bad_error"}) {
+TEST_F(StorageRuntimeTest, NonOkPreservesBothConsumedPrefixAndTailChannels) {
+    for (const auto* mode : {"partial_unconsumed", "partial_unknown", "full_failed", "bad_error"}) {
         SCOPED_TRACE(mode);
         auto initialized = create(mode);
         ASSERT_TRUE(initialized.ok());
@@ -414,15 +444,18 @@ TEST_F(StorageRuntimeTest, NonOkPreservesBothConfirmedPrefixAndTailChannels) {
         auto queried = instance.query<storage::Interface>();
         ASSERT_TRUE(queried.ok());
         auto handle = std::move(queried).value();
+        EXPECT_EQ(
+            instance.query<storage::BoundaryInterface>().status().code(),
+            rodaq::StatusCode::NotFound);
         ASSERT_TRUE(handle.prepare(envelope(), soon()).ok());
         const auto batch = records();
-        auto outcome = handle.write_batch({batch.data(), batch.size()}, soon());
+        auto outcome = handle.consume_batch({batch.data(), batch.size()}, soon());
         EXPECT_EQ(outcome.status.code(), rodaq::StatusCode::Unavailable);
         const bool full = std::string_view(mode) == "full_failed";
-        EXPECT_EQ(outcome.batch_result.confirmed_prefix, full ? 2U : 1U);
+        EXPECT_EQ(outcome.batch_result.consumed_prefix, full ? 2U : 1U);
         const auto expected_tail = full ? RODAQ_STORAGE_TAIL_NONE
-                                        : (std::string_view(mode) == "partial_unwritten"
-                                               ? RODAQ_STORAGE_TAIL_DEFINITELY_UNWRITTEN
+                                        : (std::string_view(mode) == "partial_unconsumed"
+                                               ? RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED
                                                : RODAQ_STORAGE_TAIL_UNKNOWN);
         EXPECT_EQ(outcome.batch_result.tail_state, expected_tail);
         EXPECT_TRUE(instance.close(soon()).ok());
@@ -440,9 +473,9 @@ TEST_F(StorageRuntimeTest, MalformedResultsAndForeignExceptionsBecomeUnknown) {
         auto handle = std::move(queried).value();
         ASSERT_TRUE(handle.prepare(envelope(), soon()).ok());
         const auto batch = records();
-        auto outcome = handle.write_batch({batch.data(), batch.size()}, soon());
+        auto outcome = handle.consume_batch({batch.data(), batch.size()}, soon());
         EXPECT_EQ(outcome.status.code(), rodaq::StatusCode::Internal);
-        EXPECT_EQ(outcome.batch_result.confirmed_prefix, 0U);
+        EXPECT_EQ(outcome.batch_result.consumed_prefix, 0U);
         EXPECT_EQ(outcome.batch_result.tail_state, RODAQ_STORAGE_TAIL_UNKNOWN);
         EXPECT_TRUE(instance.close(soon()).ok());
     }
@@ -451,7 +484,7 @@ TEST_F(StorageRuntimeTest, MalformedResultsAndForeignExceptionsBecomeUnknown) {
 TEST_F(StorageRuntimeTest, AllNestedIdentitiesIncludingUnusedSlotsPrecedeDereference) {
     for (const auto* mode :
          {"bad_files_pointer", "bad_used_pointer", "bad_unused_pointer", "bad_unused_capacity",
-          "bad_unused_bytes", "bad_seal_total", "bad_seal_count"}) {
+          "bad_unused_bytes", "bad_seal_total", "bad_seal_count", "bad_output_facts_reserved"}) {
         SCOPED_TRACE(mode);
         auto initialized = create(mode);
         ASSERT_TRUE(initialized.ok());
@@ -460,12 +493,14 @@ TEST_F(StorageRuntimeTest, AllNestedIdentitiesIncludingUnusedSlotsPrecedeDerefer
         ASSERT_TRUE(queried.ok());
         auto handle = std::move(queried).value();
         ASSERT_TRUE(handle.prepare(envelope(), soon()).ok());
-        EXPECT_EQ(handle.seal_segment(soon()).status().code(), rodaq::StatusCode::Internal);
+        EXPECT_EQ(
+            handle.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).status().code(),
+            rodaq::StatusCode::Internal);
         EXPECT_TRUE(instance.close(soon()).ok());
     }
 }
 
-TEST_F(StorageRuntimeTest, ClosedAdmissionProvesUndispatchedBatchUnwritten) {
+TEST_F(StorageRuntimeTest, ClosedAdmissionProvesUndispatchedBatchUnconsumed) {
     auto initialized = create("normal");
     ASSERT_TRUE(initialized.ok());
     auto instance = std::move(initialized).value();
@@ -475,10 +510,10 @@ TEST_F(StorageRuntimeTest, ClosedAdmissionProvesUndispatchedBatchUnwritten) {
     ASSERT_TRUE(handle.prepare(envelope(), soon()).ok());
     ASSERT_TRUE(instance.close(soon()).ok());
     const auto batch = records();
-    auto outcome = handle.write_batch({batch.data(), batch.size()}, soon());
+    auto outcome = handle.consume_batch({batch.data(), batch.size()}, soon());
     EXPECT_EQ(outcome.status.code(), rodaq::StatusCode::InvalidState);
-    EXPECT_EQ(outcome.batch_result.confirmed_prefix, 0U);
-    EXPECT_EQ(outcome.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNWRITTEN);
+    EXPECT_EQ(outcome.batch_result.consumed_prefix, 0U);
+    EXPECT_EQ(outcome.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED);
 }
 
 namespace acquisition = rodaq::acquisition;
@@ -940,13 +975,13 @@ TEST_F(PluginRuntimeTest, PreResetAbiPluginRejectionMatrix) {
         EXPECT_TRUE(manager.value().shutdown(soon()).ok());
     }
 
-    // Cell 5: wrong abi.revision (2) + new SO -> rejected by Catalog.
+    // Cell 5: wrong abi.revision (1) + new rev2 SO -> rejected by Catalog.
     {
         const auto pkg = root_ / "wrong_rev_new_so";
         fs::copy(root_ / "counter", pkg, fs::copy_options::recursive);
         std::ifstream in(pkg / "manifest.json");
         auto doc = nlohmann::json::parse(in);
-        doc["plugin"]["abi"]["revision"] = 2;
+        doc["plugin"]["abi"]["revision"] = 1;
         std::ofstream(pkg / "manifest.json", std::ios::trunc) << doc.dump();
 
         auto policy = options();
@@ -979,14 +1014,14 @@ TEST_F(PluginRuntimeTest, PreResetAbiPluginRejectionMatrix) {
         EXPECT_TRUE(manager.value().shutdown(soon()).ok());
     }
 
-    // Cell 3: forged new manifest (abi.revision == 1) + real pre-reset 1.0 SO (struct_size 56 < 60)
+    // Cell 3: forged new manifest (abi.revision == 2) + real pre-reset 1.0 SO (struct_size 56 < 60)
     // -> rejected cleanly by Loader required-prefix check before create().
     {
         const auto pkg = root_ / "pre_reset_new_manifest";
         fs::copy(fixture, pkg, fs::copy_options::recursive);
         std::ifstream in(pkg / "manifest.json");
         auto doc = nlohmann::json::parse(in);
-        doc["plugin"]["abi"]["revision"] = 1;
+        doc["plugin"]["abi"]["revision"] = 2;
         std::ofstream(pkg / "manifest.json", std::ios::trunc) << doc.dump();
 
         auto policy = options();
@@ -996,6 +1031,43 @@ TEST_F(PluginRuntimeTest, PreResetAbiPluginRejectionMatrix) {
         EXPECT_EQ(
             manager.value().load("com.example.pre_reset", "1.0.0").status().code(),
             rodaq::StatusCode::InvalidArgument);
+        EXPECT_FALSE(manager.value().restart_required());
+        EXPECT_TRUE(manager.value().shutdown(soon()).ok());
+    }
+
+    // Real archived revision 1 DSO built at 252bc2a3 (positive-load verified on rev1 Loader):
+    // rejected both with original rev1 manifest (Catalog) and forged rev2 manifest (Loader before
+    // create/query).
+    const fs::path rev1_fixture(RODAQ_REV1_PLUGIN_FIXTURE);
+    ASSERT_TRUE(fs::is_regular_file(rev1_fixture / "lib/libdomain_provider.so"));
+    {
+        const auto pkg = root_ / "rev1_original_manifest";
+        fs::copy(rev1_fixture, pkg, fs::copy_options::recursive);
+        auto policy = options();
+        policy.search_paths = {pkg};
+        auto manager = plugin::PluginManager::create(policy);
+        ASSERT_TRUE(manager.ok());
+        EXPECT_EQ(
+            manager.value().load("com.example.storage.compat", "1.0.0").status().code(),
+            rodaq::StatusCode::NotFound);
+        EXPECT_FALSE(manager.value().restart_required());
+        EXPECT_TRUE(manager.value().shutdown(soon()).ok());
+    }
+    {
+        const auto pkg = root_ / "rev1_forged_rev2_manifest";
+        fs::copy(rev1_fixture, pkg, fs::copy_options::recursive);
+        std::ifstream in(pkg / "manifest.json");
+        auto doc = nlohmann::json::parse(in);
+        doc["plugin"]["abi"]["revision"] = 2;
+        std::ofstream(pkg / "manifest.json", std::ios::trunc) << doc.dump();
+
+        auto policy = options();
+        policy.search_paths = {pkg};
+        auto manager = plugin::PluginManager::create(policy);
+        ASSERT_TRUE(manager.ok());
+        EXPECT_EQ(
+            manager.value().load("com.example.storage.compat", "1.0.0").status().code(),
+            rodaq::StatusCode::Unavailable);
         EXPECT_FALSE(manager.value().restart_required());
         EXPECT_TRUE(manager.value().shutdown(soon()).ok());
     }

@@ -106,7 +106,24 @@ protected:
     }
 
     rodaq::storage::PrepareConfig envelope() const {
-        return {{sizeof(rodaq::storage::PrepareConfig)}, 8, 12, 3, 4, 100, 800, 1000000, 1, 32};
+        rodaq::storage::PrepareConfig cfg{};
+        cfg.header.struct_size = sizeof(cfg);
+        cfg.max_record_bytes = 8;
+        cfg.max_batch_bytes = 12;
+        cfg.max_segment_file_bytes = 1000000;
+        cfg.max_segment_input_bytes = 800;
+        cfg.max_segment_records = 100;
+        cfg.max_schema_bytes = 1024 * 1024;
+        cfg.max_descriptor_metadata_bytes = 128 * 1024;
+        cfg.max_batch_records = 3;
+        cfg.max_descriptors_per_segment = 4;
+        cfg.max_prepared_descriptors = 4;
+        cfg.max_files = 1;
+        cfg.max_dirs = 0;
+        cfg.max_tree_depth = 1;
+        cfg.max_relative_path_bytes = 32;
+        cfg.max_total_path_bytes = 32;
+        return cfg;
     }
 
     rodaq::Result<std::shared_ptr<pipeline::RecordingSegment>> new_segment(std::uint64_t id) {

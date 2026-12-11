@@ -71,9 +71,15 @@ protected:
         limits.max_descriptors_per_segment = 8;
         limits.max_segment_records = 1000;
         limits.max_segment_input_bytes = 8000;
-        limits.max_segment_physical_bytes = 100000;
-        limits.max_segment_file_count = 2;
+        limits.max_segment_file_bytes = 100000;
+        limits.max_schema_bytes = 1024 * 1024;
+        limits.max_descriptor_metadata_bytes = 128 * 1024;
+        limits.max_prepared_descriptors = 8;
+        limits.max_files = 2;
+        limits.max_dirs = 2;
+        limits.max_tree_depth = 2;
         limits.max_relative_path_bytes = 64;
+        limits.max_total_path_bytes = 256;
         storage_limits_ = limits;
 
         data::ManifestLimits manifest_limits;
@@ -372,6 +378,8 @@ TEST_F(AdmissionTest, AcceptedCopyAndActualFileTransferAllOwnershipIntoAtomicCom
     rodaq::storage::SegmentSealResult seal;
     seal.files = {{"data.mcap", 4}};
     seal.total_physical_bytes = 4;
+    seal.final_output.unit_name[0] = 'r';
+    seal.final_output.output_units = 1;
     auto files = data::SealedFiles::open(managed_volume_, 7, seal, storage_limits_, 8192);
     ASSERT_TRUE(files.ok());
     auto manifest = stream_.segment->metadata.capture_manifest(

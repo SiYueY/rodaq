@@ -142,7 +142,7 @@ typedef struct rodaq_plugin_entry {
     ((((uint32_t)(major)) << 16u) | ((uint32_t)(minor)&0xffffu))
 
 #define RODAQ_PLUGIN_ABI_VERSION RODAQ_PLUGIN_ABI_ENCODE(1, 0)
-#define RODAQ_PLUGIN_ABI_REVISION 1u
+#define RODAQ_PLUGIN_ABI_REVISION 2u
 
 #define RODAQ_PLUGIN_ABI_MAJOR(value) ((uint16_t)(((uint32_t)(value)) >> 16u))
 

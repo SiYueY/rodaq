@@ -35,8 +35,23 @@ int main(int argc, char** argv) {
         return 5;
     }
     auto handle = instance.value().query<storage::Interface>();
-    const storage::PrepareConfig limits{
-        {sizeof(storage::PrepareConfig)}, 64, 256, 4, 4, 100, 4096, 65536, 1, 32};
+    storage::PrepareConfig limits{};
+    limits.header.struct_size = sizeof(limits);
+    limits.max_record_bytes = 64;
+    limits.max_batch_bytes = 256;
+    limits.max_segment_file_bytes = 65536;
+    limits.max_segment_input_bytes = 4096;
+    limits.max_segment_records = 100;
+    limits.max_schema_bytes = 1024 * 1024;
+    limits.max_descriptor_metadata_bytes = 128 * 1024;
+    limits.max_batch_records = 4;
+    limits.max_descriptors_per_segment = 4;
+    limits.max_prepared_descriptors = 4;
+    limits.max_files = 1;
+    limits.max_dirs = 0;
+    limits.max_tree_depth = 1;
+    limits.max_relative_path_bytes = 32;
+    limits.max_total_path_bytes = 32;
     if (!handle.ok() || !handle.value().prepare(limits, deadline).ok()) {
         return 6;
     }
@@ -58,6 +73,6 @@ int main(int argc, char** argv) {
     record.stream_id = 1;
     record.descriptor_id = 1;
     record.recording_time = 200;
-    (void)handle.value().write_batch({&record, 1}, deadline);
+    (void)handle.value().consume_batch({&record, 1}, deadline);
     return 99;  // A hung Native call must never report a fabricated return.
 }

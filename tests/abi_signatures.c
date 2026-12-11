@@ -36,26 +36,36 @@ typedef rodaq_status_code_t (*prepare_descriptor_fn)(
     rodaq_interface_context_t*, const rodaq_storage_descriptor_t*, rodaq_deadline_t,
     rodaq_error_t*);
 typedef rodaq_status_code_t (*open_fn)(
-    rodaq_interface_context_t*, const rodaq_segment_spec_t*, rodaq_deadline_t, rodaq_error_t*);
-typedef rodaq_status_code_t (*write_fn)(
+    rodaq_interface_context_t*, const rodaq_storage_segment_spec_t*, rodaq_deadline_t,
+    rodaq_error_t*);
+typedef rodaq_status_code_t (*consume_fn)(
     rodaq_interface_context_t*, const rodaq_storage_record_t*, uint32_t, rodaq_deadline_t,
     rodaq_storage_batch_result_t*, rodaq_error_t*);
+typedef rodaq_status_code_t (*soft_cut_fn)(rodaq_interface_context_t*, rodaq_error_t*);
 typedef rodaq_status_code_t (*usage_fn)(
-    rodaq_interface_context_t*, rodaq_segment_usage_t*, rodaq_error_t*);
+    rodaq_interface_context_t*, rodaq_storage_segment_usage_t*, rodaq_error_t*);
+typedef rodaq_status_code_t (*output_facts_fn)(
+    rodaq_interface_context_t*, rodaq_storage_output_facts_t*, rodaq_error_t*);
 typedef rodaq_status_code_t (*seal_fn)(
-    rodaq_interface_context_t*, rodaq_deadline_t, rodaq_segment_seal_result_t*, rodaq_error_t*);
+    rodaq_interface_context_t*, rodaq_seal_reason_t, rodaq_deadline_t, rodaq_storage_seal_result_t*,
+    rodaq_error_t*);
+typedef rodaq_status_code_t (*boundary_fn)(
+    rodaq_interface_context_t*, const rodaq_boundary_command_t*, rodaq_deadline_t,
+    rodaq_boundary_result_t*, rodaq_error_t*);
 
 #ifdef __cplusplus
 #include <type_traits>
 #define RODAQ_CHECK_SIGNATURE(expression, type) \
     static_assert(std::is_same_v<decltype(expression), type>, "Signature mismatch: " #expression)
 #define RODAQ_STATIC_ASSERT static_assert
+#define RODAQ_ALIGNOF(type) alignof(type)
 #else
 #define RODAQ_CHECK_SIGNATURE(expression, type) \
     _Static_assert(                             \
         _Generic((expression), type : 1, default : 0), "Signature mismatch: " #expression)
 
 #define RODAQ_STATIC_ASSERT _Static_assert
+#define RODAQ_ALIGNOF(type) _Alignof(type)
 #endif
 
 RODAQ_CHECK_SIGNATURE(&rodaq_plugin_abi_version, abi_version_fn);
@@ -78,11 +88,16 @@ RODAQ_CHECK_SIGNATURE(((rodaq_storage_interface_vtable_t*)0)->prepare, storage_p
 RODAQ_CHECK_SIGNATURE(
     ((rodaq_storage_interface_vtable_t*)0)->prepare_descriptor, prepare_descriptor_fn);
 RODAQ_CHECK_SIGNATURE(((rodaq_storage_interface_vtable_t*)0)->open_segment, open_fn);
-RODAQ_CHECK_SIGNATURE(((rodaq_storage_interface_vtable_t*)0)->write_batch, write_fn);
+RODAQ_CHECK_SIGNATURE(((rodaq_storage_interface_vtable_t*)0)->consume_batch, consume_fn);
+RODAQ_CHECK_SIGNATURE(((rodaq_storage_interface_vtable_t*)0)->request_soft_cut, soft_cut_fn);
 RODAQ_CHECK_SIGNATURE(((rodaq_storage_interface_vtable_t*)0)->segment_usage, usage_fn);
+RODAQ_CHECK_SIGNATURE(((rodaq_storage_interface_vtable_t*)0)->output_facts, output_facts_fn);
 RODAQ_CHECK_SIGNATURE(((rodaq_storage_interface_vtable_t*)0)->seal_segment, seal_fn);
+RODAQ_CHECK_SIGNATURE(((rodaq_storage_interface_vtable_t*)0)->abort_segment, control_fn);
 RODAQ_CHECK_SIGNATURE(((rodaq_storage_interface_vtable_t*)0)->quiesce, control_fn);
+RODAQ_CHECK_SIGNATURE(((rodaq_storage_boundary_vtable_t*)0)->apply_boundary, boundary_fn);
 
+RODAQ_STATIC_ASSERT(RODAQ_PLUGIN_ABI_REVISION == 2u, "U1 ABI revision 2");
 RODAQ_STATIC_ASSERT(sizeof(rodaq_source_id_t) == 32, "Source ID layout");
 RODAQ_STATIC_ASSERT(
     sizeof(rodaq_descriptor_metadata_t) == 2 * sizeof(rodaq_string_t),
@@ -91,3 +106,23 @@ RODAQ_STATIC_ASSERT(
     offsetof(rodaq_plugin_descriptor_t, abi_revision) + sizeof(uint32_t) <=
         sizeof(rodaq_plugin_descriptor_t),
     "Plugin descriptor abi_revision layout");
+RODAQ_STATIC_ASSERT(sizeof(rodaq_storage_output_facts_t) == 80, "OutputFacts LP64 size");
+RODAQ_STATIC_ASSERT(RODAQ_ALIGNOF(rodaq_storage_output_facts_t) == 8, "OutputFacts LP64 align");
+RODAQ_STATIC_ASSERT(offsetof(rodaq_storage_output_facts_t, header) == 0, "OutputFacts header");
+RODAQ_STATIC_ASSERT(
+    offsetof(rodaq_storage_output_facts_t, unit_name) == 4, "OutputFacts unit_name");
+RODAQ_STATIC_ASSERT(
+    offsetof(rodaq_storage_output_facts_t, reserved0) == 36, "OutputFacts reserved0");
+RODAQ_STATIC_ASSERT(
+    offsetof(rodaq_storage_output_facts_t, output_units) == 40, "OutputFacts output_units");
+RODAQ_STATIC_ASSERT(
+    offsetof(rodaq_storage_output_facts_t, policy_unused) == 48, "OutputFacts policy_unused");
+RODAQ_STATIC_ASSERT(
+    offsetof(rodaq_storage_output_facts_t, output_failures) == 56, "OutputFacts output_failures");
+RODAQ_STATIC_ASSERT(
+    offsetof(rodaq_storage_output_facts_t, buffered_bytes) == 64, "OutputFacts buffered_bytes");
+RODAQ_STATIC_ASSERT(
+    offsetof(rodaq_storage_output_facts_t, first_failure_status) == 72,
+    "OutputFacts first_failure_status");
+RODAQ_STATIC_ASSERT(
+    offsetof(rodaq_storage_output_facts_t, reserved1) == 76, "OutputFacts reserved1");

@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
     const rodaq_deadline_t deadline = {RODAQ_DEADLINE_INFINITE};
 #if DOMAIN_STORAGE
     const rodaq_storage_prepare_config_t prepare = {
-        {sizeof(prepare)}, 8, 16, 2, 2, 100, 1024, 4096, 2, 31};
+        {sizeof(prepare)}, 8, 16, 4096, 1024, 100, 1024, 1024, 2, 2, 2, 2, 2, 4, 31, 64, 0};
     assert(table->prepare(reference.context, &prepare, deadline, NULL) == RODAQ_STATUS_OK);
     rodaq_storage_descriptor_t descriptor = {0};
     descriptor.header.struct_size = sizeof(descriptor);
@@ -98,7 +98,7 @@ int main(int argc, char** argv) {
     assert(
         table->prepare_descriptor(reference.context, &descriptor, deadline, NULL) ==
         RODAQ_STATUS_OK);
-    const rodaq_segment_spec_t segment = {{sizeof(segment)}, 1, {"/unused/compat", 14}};
+    const rodaq_storage_segment_spec_t segment = {{sizeof(segment)}, 1, {"/unused/compat", 14}};
     assert(table->open_segment(reference.context, &segment, deadline, NULL) == RODAQ_STATUS_OK);
     uint8_t payload[3] = {3, 2, 1};
     rodaq_storage_record_t records[2];
@@ -117,10 +117,12 @@ int main(int argc, char** argv) {
     batch.value.header.struct_size = sizeof(batch.value);
     memset(batch.guard, 0xa5, sizeof(batch.guard));
     assert(
-        table->write_batch(
+        table->consume_batch(
             reference.context, records, 2, deadline, (rodaq_storage_batch_result_t*)&batch.value,
             NULL) == RODAQ_STATUS_OK);
-    assert(batch.value.confirmed_prefix == 2 && batch.value.tail_state == RODAQ_STORAGE_TAIL_NONE);
+    assert(
+        batch.value.consumed_prefix == 2 && batch.value.tail_state == RODAQ_STORAGE_TAIL_NONE &&
+        batch.value.progress == RODAQ_STORAGE_PROGRESS_COMPLETE && batch.value.reserved0 == 0);
     assert(batch.value.header.struct_size == sizeof(batch.value));
     for (size_t i = 0; i < sizeof(batch.guard); ++i) {
         assert(batch.guard[i] == 0xa5);
@@ -138,28 +140,42 @@ int main(int argc, char** argv) {
 #endif
     payload[0] = 3;
     assert(
-        table->write_batch(
+        table->consume_batch(
             reference.context, records, 2, deadline, (rodaq_storage_batch_result_t*)&batch.value,
             NULL) == RODAQ_STATUS_UNAVAILABLE);
     assert(
-        batch.value.confirmed_prefix == 1 && batch.value.tail_state == RODAQ_STORAGE_TAIL_UNKNOWN);
-    rodaq_segment_usage_t usage = {{sizeof(usage)}, 0, 0, 0};
+        batch.value.consumed_prefix == 1 && batch.value.tail_state == RODAQ_STORAGE_TAIL_UNKNOWN &&
+        batch.value.progress == RODAQ_STORAGE_PROGRESS_COMPLETE);
+    assert(table->request_soft_cut(reference.context, NULL) == RODAQ_STATUS_OK);
+    rodaq_storage_segment_usage_t usage = {{sizeof(usage)}, 0, 0, 0, 0, 0, 0, {0}};
     assert(
         table->segment_usage(reference.context, &usage, NULL) == RODAQ_STATUS_OK &&
-        usage.physical_bytes == 9);
+        usage.file_bytes == 9 && usage.seal_ready == 1 && usage.has_output_data == 1);
+    rodaq_storage_output_facts_t facts = {0};
+    facts.header.struct_size = sizeof(facts);
+    assert(
+        table->output_facts(reference.context, &facts, NULL) == RODAQ_STATUS_OK &&
+        facts.output_units == 3 && strcmp(facts.unit_name, "messages") == 0);
     char path[32] = {0};
     char unused[32] = {0};
     rodaq_sealed_file_t files[2] = {{{path, sizeof(path), 0}, 0}, {{unused, sizeof(unused), 0}, 0}};
-    rodaq_segment_seal_result_t sealed = {{sizeof(sealed)}, files, 2, 0, 0};
-    assert(table->seal_segment(reference.context, deadline, &sealed, NULL) == RODAQ_STATUS_OK);
+    rodaq_storage_seal_result_t sealed = {0};
+    sealed.header.struct_size = sizeof(sealed);
+    sealed.files = files;
+    sealed.file_capacity = 2;
+    sealed.final_output.header.struct_size = sizeof(sealed.final_output);
+    assert(
+        table->seal_segment(reference.context, RODAQ_SEAL_REASON_STOP, deadline, &sealed, NULL) ==
+        RODAQ_STATUS_OK);
     assert(
         sealed.files == files && sealed.file_capacity == 2 && sealed.file_count == 1 &&
-        sealed.total_physical_bytes == 9);
+        sealed.total_physical_bytes == 9 && sealed.final_output.output_units == 3);
     assert(files[0].relative_path.data == path && files[0].relative_path.capacity == sizeof(path));
     assert(
         files[1].relative_path.data == unused && files[1].relative_path.capacity == sizeof(unused));
     assert(files[1].relative_path.size == 0 && files[1].physical_size == 0);
     assert(strcmp(path, "compat.bin") == 0);
+    assert(table->abort_segment(reference.context, deadline, NULL) == RODAQ_STATUS_OK);
 #else
     struct host_context host = {{0}, 0, 0};
     const rodaq_acquisition_callbacks_t callbacks = {

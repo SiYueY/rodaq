@@ -26,9 +26,9 @@ namespace rodaq::pipeline {
 std::uint64_t effective_segment_reservation(const PipelineOptions& options) noexcept {
     constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
     const auto envelope_sum =
-        options.manifest_limits.max_bytes > kMax - options.envelope.max_segment_physical_bytes
+        options.manifest_limits.max_bytes > kMax - options.envelope.max_segment_file_bytes
             ? kMax
-            : options.envelope.max_segment_physical_bytes + options.manifest_limits.max_bytes;
+            : options.envelope.max_segment_file_bytes + options.manifest_limits.max_bytes;
     return std::min(options.segment_reservation_bytes, envelope_sum);
 }
 
@@ -53,10 +53,10 @@ Result<std::shared_ptr<PipelineController>> PipelineController::create(PipelineO
     if (!options.plugins || !options.writer_lane || !options.volume || !options.capacity ||
         !options.receive_clock || options.identity.pipeline_id != options.definition.pipeline_id ||
         options.definition.streams.size() != options.streams.size() ||
-        options.envelope.max_segment_physical_bytes == 0 ||
-        options.segment_reservation_bytes < options.envelope.max_segment_physical_bytes ||
+        options.envelope.max_segment_file_bytes == 0 ||
+        options.segment_reservation_bytes < options.envelope.max_segment_file_bytes ||
         options.manifest_limits.max_bytes >
-            options.segment_reservation_bytes - options.envelope.max_segment_physical_bytes ||
+            options.segment_reservation_bytes - options.envelope.max_segment_file_bytes ||
         options.max_prepared_descriptors == 0 || options.max_prepared_descriptors > 65536 ||
         options.native_timeout <= std::chrono::nanoseconds::zero() ||
         options.native_timeout > std::chrono::hours{1}) {
