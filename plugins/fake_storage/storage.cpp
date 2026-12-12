@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <iterator>
 #include <stdexcept>
@@ -43,7 +45,7 @@ public:
     Result<void> configure(std::string_view input) {
         try {
             const auto config = nlohmann::json::parse(input);
-            if (!config.is_object() || config.size() > 5) {
+            if (!config.is_object() || config.size() > 8) {
                 return Status(StatusCode::InvalidArgument, {});
             }
             for (const auto& item : config.items()) {
@@ -51,7 +53,10 @@ public:
                     item.key() != "descriptor_bytes" && item.key() != "catalog_slots" &&
                     item.key() != "output_cap" && item.key() != "policy_unused" &&
                     item.key() != "boundary_after" && item.key() != "fail_after_records" &&
-                    item.key() != "force_output_failures" && item.key() != "abort_facts_unknown") {
+                    item.key() != "force_output_failures" && item.key() != "abort_facts_unknown" &&
+                    item.key() != "unit_drift_call" && item.key() != "abort_entered_path" &&
+                    item.key() != "abort_release_path" && item.key() != "write_entered_path" &&
+                    item.key() != "write_release_path" && item.key() != "fail_on_non_ok") {
                     return Status(StatusCode::InvalidArgument, {});
                 }
             }
@@ -84,7 +89,8 @@ public:
                 "buffered_empty",
                 "fail_abort",
                 "fail_abort_once",
-                "abort_facts_unknown"};
+                "abort_facts_unknown",
+                "seal_drift"};
             if (std::find(std::begin(modes), std::end(modes), mode_) == std::end(modes)) {
                 return Status(StatusCode::InvalidArgument, {});
             }
@@ -101,6 +107,12 @@ public:
                 }
                 return value;
             };
+            abort_entered_path_ = config.value("abort_entered_path", std::string{});
+            abort_release_path_ = config.value("abort_release_path", std::string{});
+            write_entered_path_ = config.value("write_entered_path", std::string{});
+            write_release_path_ = config.value("write_release_path", std::string{});
+            unit_drift_call_ = integer("unit_drift_call", 0, 1000000);
+            fail_on_non_ok_ = integer("fail_on_non_ok", 0, 1) != 0;
             prefix_ = static_cast<std::uint32_t>(integer("prefix", 1, 1024));
             delay_ms_ = static_cast<std::uint32_t>(integer("delay_ms", 100, 5000));
             descriptor_bytes_ = integer("descriptor_bytes", 65536, 1024 * 1024);
@@ -112,7 +124,8 @@ public:
             boundary_after_ = integer("boundary_after", 1, 1024);
             fail_after_records_ = integer(
                 "fail_after_records", output_cap_, std::numeric_limits<std::uint64_t>::max());
-            if (integer("force_output_failures", 0, 1) != 0) {
+            force_failures_ = integer("force_output_failures", 0, 1) != 0;
+            if (force_failures_) {
                 output_failures_ = 1;
                 first_failure_ = RODAQ_STATUS_UNAVAILABLE;
             }
@@ -236,8 +249,8 @@ public:
         input_bytes_ = 0;
         segment_descriptors_ = 0;
         consumed_total_ = 0;
-        output_failures_ = 0;
-        first_failure_ = RODAQ_STATUS_OK;
+        output_failures_ = force_failures_ ? 1 : 0;
+        first_failure_ = force_failures_ ? RODAQ_STATUS_UNAVAILABLE : RODAQ_STATUS_OK;
         boundary_once_ = false;
         async_failure_armed_ = false;
         buffered_records_.clear();
@@ -271,6 +284,14 @@ public:
         }
         if (mode_ == "late_write") {
             std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
+        }
+        if (!write_entered_path_.empty()) {
+            std::ofstream(write_entered_path_).put('1');
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            while (!std::filesystem::exists(write_release_path_) &&
+                   std::chrono::steady_clock::now() < limit) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         if (batch.count > limits_.max_batch_records) {
             return Status(StatusCode::ResourceExhausted, {});
@@ -358,6 +379,10 @@ public:
                 (void)write_record(batch.records[consumed]);
                 poisoned_ = true;
             }
+            if (fail_on_non_ok_) {
+                output_failures_ = 1;
+                first_failure_ = RODAQ_STATUS_UNAVAILABLE;
+            }
             return {
                 Status(StatusCode::Unavailable, {}),
                 {{sizeof(storage::BatchResult)},
@@ -423,7 +448,10 @@ public:
         }
         storage::OutputFacts facts{};
         facts.header.struct_size = sizeof(facts);
-        std::memcpy(facts.unit_name, "record", 6);
+        ++facts_calls_;
+        const char* unit =
+            (unit_drift_call_ != 0 && facts_calls_ > unit_drift_call_) ? "other" : "record";
+        std::memcpy(facts.unit_name, unit, std::strlen(unit) + 1);
         const auto unused = (mode_ == "buffered_empty" || mode_ == "discard_all") ? consumed_total_
                                                                                   : policy_unused_;
         facts.output_units = records_ > unused ? records_ - unused : 0;
@@ -492,12 +520,25 @@ public:
         if (facts.ok()) {
             result.final_output = facts.value();
         }
+        if (mode_ == "seal_drift") {
+            // Deliberately inconsistent with the trusted current facts to prove
+            // the Writer rejects a SealResult that violates the owner contract.
+            std::memcpy(result.final_output.unit_name, "other", 6);
+        }
         return result;
     }
 
     Result<void> abort_segment(Deadline) {
         if (!prepared_) {
             return Status(StatusCode::InvalidState, {});
+        }
+        if (!abort_entered_path_.empty()) {
+            std::ofstream(abort_entered_path_).put('1');
+            const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            while (!std::filesystem::exists(abort_release_path_) &&
+                   std::chrono::steady_clock::now() < limit) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
         }
         if (mode_ == "fail_abort" || (mode_ == "fail_abort_once" && !abort_failed_once_)) {
             abort_failed_once_ = true;
@@ -636,6 +677,12 @@ private:
     }
 
     std::string mode_{"normal"};
+    std::string abort_entered_path_;
+    std::string abort_release_path_;
+    std::string write_entered_path_;
+    std::string write_release_path_;
+    std::uint64_t unit_drift_call_{0};
+    mutable std::uint64_t facts_calls_{0};
     std::uint32_t prefix_{1};
     std::uint32_t delay_ms_{100};
     std::uint64_t descriptor_bytes_{65536};
@@ -651,6 +698,8 @@ private:
     mutable rodaq_status_code_t first_failure_{RODAQ_STATUS_OK};
     bool boundary_once_{false};
     bool abort_failed_once_{false};
+    bool force_failures_{false};
+    bool fail_on_non_ok_{false};
     bool abort_facts_unknown_configured_{false};
     mutable bool facts_fail_after_abort_{false};
     mutable bool async_failure_armed_{false};

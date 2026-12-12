@@ -1192,6 +1192,10 @@ TEST_F(PipelineControllerTest, ReservationFailureSettlesAcceptedInputAsKnownUnco
     EXPECT_EQ(facts.value().records.consumed, 0U);
     EXPECT_EQ(facts.value().records.unknown, 0U);
     EXPECT_EQ(facts.value().records.known_unconsumed, facts.value().gate.accepted_records);
+    // A Segment that was never opened has no native side effect and owns no
+    // ended output fact.
+    EXPECT_FALSE(facts.value().ended_output.has_value());
+    EXPECT_FALSE(facts.value().ended_output_unknown);
     EXPECT_EQ(limited_capacity->snapshot().segment_slots, 0U);
     EXPECT_FALSE(fs::exists(volume_->data_directory() / "13.tmp"));
     ASSERT_TRUE(controller->cleanup(soon()).ok());
@@ -1809,4 +1813,152 @@ TEST_F(PipelineControllerTest, BufferedEmptyRotationPromotesSuccessorWithoutPhan
     EXPECT_EQ(catalog_->snapshot().visible, 0U);
     ASSERT_TRUE(controller->cleanup(soon()).ok());
     EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
+}
+
+TEST_F(PipelineControllerTest, OpenedZeroConsumedFailureStillProducesEndedOutput) {
+    auto created = pipeline::PipelineController::create(make_options(
+        40, 1, R"({"mode":"prefix_unknown","prefix":0,"fail_on_non_ok":1})",
+        R"({"streams":["first","second"],"period_us":200000,"payload_bytes":4})"));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] {
+        const auto snap = controller->snapshot();
+        return snap.ok() && snap.value().records.unknown >= 1;
+    }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    EXPECT_FALSE(drained.ok());
+
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_GE(facts.value().records.accepted, 1U);
+    EXPECT_EQ(facts.value().records.consumed, 0U);
+    EXPECT_GE(facts.value().records.unknown, 1U);
+    EXPECT_EQ(
+        facts.value().records.accepted,
+        facts.value().records.known_unconsumed + facts.value().records.unknown);
+    EXPECT_NE(facts.value().failure, StatusCode::Ok);
+    // Opened with a K=0 non-OK tail: the Segment owns a trustworthy final fact
+    // set, so ended output must be accumulated even though consumed == 0.
+    EXPECT_FALSE(facts.value().ended_output_unknown);
+    ASSERT_TRUE(facts.value().ended_output.has_value());
+    EXPECT_EQ(facts.value().ended_output->output_units, 0U);
+    EXPECT_EQ(facts.value().ended_output->policy_unused, 0U);
+    EXPECT_EQ(facts.value().ended_output->output_failures, 1U);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+}
+
+TEST_F(PipelineControllerTest, ZeroConsumedUnknownFinalLatchesEndedOutputUnknown) {
+    auto created = pipeline::PipelineController::create(make_options(
+        42, 1, R"({"mode":"prefix_unknown","prefix":0,"fail_on_non_ok":1,"abort_facts_unknown":1})",
+        R"({"streams":["first","second"],"period_us":200000,"payload_bytes":4})"));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] {
+        const auto snap = controller->snapshot();
+        return snap.ok() && snap.value().records.unknown >= 1;
+    }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    EXPECT_FALSE(drained.ok());
+
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_GE(facts.value().records.accepted, 1U);
+    EXPECT_EQ(facts.value().records.consumed, 0U);
+    EXPECT_GE(facts.value().records.unknown, 1U);
+    EXPECT_EQ(
+        facts.value().records.accepted,
+        facts.value().records.known_unconsumed + facts.value().records.unknown);
+    EXPECT_NE(facts.value().failure, StatusCode::Ok);
+    // An opened Segment whose final query cannot be trusted latches ended
+    // Unknown even with zero consumed.
+    EXPECT_TRUE(facts.value().ended_output_unknown);
+    EXPECT_FALSE(facts.value().ended_output.has_value());
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+}
+
+TEST_F(PipelineControllerTest, StorageUnitDriftFencesWithoutPublication) {
+    auto opts = make_options(
+        41, 1, R"({"mode":"normal","unit_drift_call":1})",
+        R"({"streams":["first","second"],"period_us":1000,"payload_bytes":4,"record_limit":6})");
+    opts.envelope.max_batch_records = 1;
+    auto created = pipeline::PipelineController::create(std::move(opts));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] {
+        const auto snap = controller->snapshot();
+        return snap.ok() && snap.value().failure != StatusCode::Ok;
+    }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    EXPECT_FALSE(drained.ok());
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_NE(facts.value().failure, StatusCode::Ok);
+    EXPECT_TRUE(facts.value().ended_output_unknown);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+}
+
+TEST_F(PipelineControllerTest, SealResultUnitMismatchIsRejectedWithoutPublication) {
+    auto created = pipeline::PipelineController::create(make_options(
+        43, 1, R"({"mode":"seal_drift"})",
+        R"({"streams":["first","second"],"period_us":200000,"payload_bytes":4})"));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] {
+        const auto snap = controller->snapshot();
+        return snap.ok() && snap.value().records.consumed >= 1;
+    }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    EXPECT_FALSE(drained.ok());
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().records.consumed, facts.value().records.accepted);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
 }

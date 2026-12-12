@@ -16,6 +16,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <future>
 #include <optional>
 #include <string>
@@ -462,6 +463,86 @@ TEST_F(PipelineWriterTest, ObserverDeadlineRetainsOwnerUntilActualNativeReturn) 
     EXPECT_EQ(budget_->snapshot().records, 1U);
     EXPECT_EQ(pool_->snapshot().live_buffers, 1U);
     EXPECT_EQ(segment_->metadata.snapshot().consumed, 0U);
+    auto step = pending.get();
+    ASSERT_TRUE(step.ok()) << step.status().message();
+    EXPECT_EQ(step.value().consumed, 1U);
+    EXPECT_EQ(segment_->metadata.snapshot().consumed, 1U);
+    EXPECT_EQ(budget_->snapshot().records, 0U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
+}
+
+TEST_F(PipelineWriterTest, AbortRetainsActualBufferedBytesUntilRealReturn) {
+    const auto entered = root_ / "abort.entered";
+    const auto release = root_ / "abort.release";
+    const std::string config = std::string(R"({"mode":"buffered","abort_entered_path":")") +
+                               entered.string() + R"(","abort_release_path":")" + release.string() +
+                               R"("})";
+    prepare(config);
+
+    for (int i = 0; i < 4; ++i) {
+        submit(*first_, 4);
+    }
+    for (int i = 0; i < 8 && segment_->metadata.snapshot().consumed < 4; ++i) {
+        auto step = writer_->write_available(*queue_, segment_, soon());
+        ASSERT_TRUE(step.ok()) << step.status().message();
+        if (step.value().consumed == 0 && !step.value().control_processed) {
+            break;
+        }
+    }
+    const auto buffered = segment_->metadata.snapshot();
+    ASSERT_EQ(buffered.consumed, 4U);
+    ASSERT_TRUE(buffered.current_output.has_value());
+    EXPECT_EQ(buffered.buffered_bytes, 16U);
+
+    // The Abort native call blocks after the Writer sampled current facts.
+    auto pending =
+        std::async(std::launch::async, [&] { return writer_->abort_segment(segment_, soon()); });
+    for (int i = 0; i < 2000 && !fs::exists(entered); ++i) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_TRUE(fs::exists(entered));
+
+    const auto during = segment_->metadata.snapshot();
+    EXPECT_EQ(during.consumed, 4U);
+    EXPECT_EQ(during.buffered_bytes, 16U);  // actual Storage buffered state, not zeroed
+    EXPECT_EQ(during.first_failure_status, StatusCode::Ok);
+    EXPECT_FALSE(during.final_output.has_value());
+    EXPECT_FALSE(during.final_output_unknown);
+
+    { std::ofstream(release).put('1'); }
+    auto aborted = pending.get();
+    ASSERT_TRUE(aborted.ok()) << aborted.status().message();
+    const auto done = segment_->metadata.snapshot();
+    EXPECT_EQ(done.consumed, 4U);
+    ASSERT_TRUE(done.final_output.has_value());
+    EXPECT_EQ(done.final_output->output_units, 0U);
+    EXPECT_FALSE(done.final_output_unknown);
+}
+
+TEST_F(PipelineWriterTest, ConsumeLatchRetainsOwnerUntilRealNativeReturn) {
+    const auto entered = root_ / "write.entered";
+    const auto release = root_ / "write.release";
+    const std::string config = std::string(R"({"mode":"normal","write_entered_path":")") +
+                               entered.string() + R"(","write_release_path":")" + release.string() +
+                               R"("})";
+    prepare(config);
+    submit(*first_, 4);
+    const auto short_deadline = plugin::Deadline::after(1ms).value();
+    auto pending = std::async(std::launch::async, [&] {
+        return writer_->write_available(*queue_, segment_, short_deadline);
+    });
+    for (int i = 0; i < 2000 && !fs::exists(entered); ++i) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_TRUE(fs::exists(entered));
+
+    // Observer deadline expires while the native consume is still in flight: the
+    // owner, budget and payload backing must remain pinned.
+    EXPECT_EQ(budget_->snapshot().records, 1U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 1U);
+    EXPECT_EQ(segment_->metadata.snapshot().consumed, 0U);
+
+    { std::ofstream(release).put('1'); }
     auto step = pending.get();
     ASSERT_TRUE(step.ok()) << step.status().message();
     EXPECT_EQ(step.value().consumed, 1U);

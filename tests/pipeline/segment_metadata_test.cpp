@@ -136,7 +136,8 @@ TEST(SegmentMetadata, CaptureManifestRequiresEveryAcceptedInputConsumed) {
 
 TEST(SegmentMetadata, OutputEvidenceKeepsUnknownDistinctFromZero) {
     auto metadata = prepare();
-    metadata.record_current_output(rodaq::OutputSummary{"record", 3, 1, 0}, 12);
+    ASSERT_TRUE(
+        metadata.observe_output(rodaq::OutputSummary{"record", 3, 1, 0}, 12, StatusCode::Ok).ok());
     auto snapshot = metadata.snapshot();
     ASSERT_TRUE(snapshot.current_output.has_value());
     EXPECT_EQ(snapshot.current_output->output_units, 3U);
@@ -155,6 +156,84 @@ TEST(SegmentMetadata, OutOfOrderOrOverflowingCountersAreRejected) {
     snapshot.consumed = 1;
     snapshot.known_unconsumed = 2;
     EXPECT_EQ(pipeline::unsettled_record_count(snapshot).status().code(), StatusCode::DataLoss);
+}
+
+TEST(SegmentMetadata, OutputObservationEnforcesOwnerCrossSnapshotContract) {
+    auto metadata = prepare();
+    ASSERT_TRUE(
+        metadata.observe_output(rodaq::OutputSummary{"record", 10, 0, 0}, 16, StatusCode::Ok).ok());
+    auto snapshot = metadata.snapshot();
+    ASSERT_TRUE(snapshot.current_output.has_value());
+    EXPECT_EQ(snapshot.current_output->output_units, 10U);
+    EXPECT_EQ(snapshot.buffered_bytes, 16U);
+
+    // unit_name is stable within the Segment; a drift is a contract fault and
+    // must not overwrite the trusted snapshot.
+    EXPECT_EQ(
+        metadata.observe_output(rodaq::OutputSummary{"other", 10, 0, 0}, 16, StatusCode::Ok)
+            .status()
+            .code(),
+        StatusCode::DataLoss);
+    snapshot = metadata.snapshot();
+    EXPECT_EQ(snapshot.current_output->unit_name, "record");
+    EXPECT_EQ(snapshot.buffered_bytes, 16U);
+
+    // output_units may legitimately fall on a domain discard.
+    ASSERT_TRUE(
+        metadata.observe_output(rodaq::OutputSummary{"record", 4, 3, 0}, 16, StatusCode::Ok).ok());
+    EXPECT_EQ(metadata.snapshot().current_output->output_units, 4U);
+}
+
+TEST(SegmentMetadata, OutputObservationLatchesFailuresAndFirstError) {
+    auto metadata = prepare();
+    ASSERT_TRUE(
+        metadata.observe_output(rodaq::OutputSummary{"record", 3, 0, 1}, 0, StatusCode::Unavailable)
+            .ok());
+    auto snapshot = metadata.snapshot();
+    ASSERT_TRUE(snapshot.current_output.has_value());
+    EXPECT_EQ(snapshot.current_output->output_failures, 1U);
+    EXPECT_EQ(snapshot.first_failure_status, StatusCode::Unavailable);
+
+    // output_failures never decreases.
+    EXPECT_EQ(
+        metadata.observe_output(rodaq::OutputSummary{"record", 4, 0, 0}, 0, StatusCode::Ok)
+            .status()
+            .code(),
+        StatusCode::DataLoss);
+    // The first non-OK failure status is latched.
+    EXPECT_EQ(
+        metadata.observe_output(rodaq::OutputSummary{"record", 4, 0, 2}, 0, StatusCode::Internal)
+            .status()
+            .code(),
+        StatusCode::DataLoss);
+    // A later snapshot that does not carry the failure is accepted and keeps the latch.
+    ASSERT_TRUE(
+        metadata.observe_output(rodaq::OutputSummary{"record", 5, 0, 1}, 0, StatusCode::Ok).ok());
+    EXPECT_EQ(metadata.snapshot().first_failure_status, StatusCode::Unavailable);
+}
+
+TEST(SegmentMetadata, FinalizeRejectsFinalFactsInconsistentWithTrustedCurrent) {
+    auto metadata = prepare();
+    ASSERT_TRUE(
+        metadata.observe_output(rodaq::OutputSummary{"record", 10, 0, 0}, 0, StatusCode::Ok).ok());
+    // A smaller final output_units is fine (legal discard); unit must still match.
+    ASSERT_TRUE(
+        metadata.finalize_output(rodaq::OutputSummary{"record", 6, 4, 0}, 0, StatusCode::Ok).ok());
+    auto snapshot = metadata.snapshot();
+    ASSERT_TRUE(snapshot.final_output.has_value());
+    EXPECT_EQ(snapshot.final_output->output_units, 6U);
+    EXPECT_FALSE(snapshot.final_output_unknown);
+
+    auto other = prepare();
+    ASSERT_TRUE(
+        other.observe_output(rodaq::OutputSummary{"record", 10, 0, 1}, 0, StatusCode::Unavailable)
+            .ok());
+    EXPECT_EQ(
+        other.finalize_output(rodaq::OutputSummary{"record", 10, 0, 0}, 0, StatusCode::Ok)
+            .status()
+            .code(),
+        StatusCode::DataLoss);
+    EXPECT_FALSE(other.snapshot().final_output.has_value());
 }
 
 }  // namespace
