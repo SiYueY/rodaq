@@ -183,7 +183,18 @@ TEST(StorageSdk, OutputFactsEnforcesFrozenValueSizeAndReservedFields) {
     EXPECT_EQ(facts.reserved0, 0U);
     EXPECT_EQ(facts.reserved1, 0U);
 
+    facts.header.struct_size = sizeof(facts) + 1;
+    EXPECT_EQ(
+        storage::Provider<Backend>::output_facts(context, &facts, nullptr),
+        RODAQ_STATUS_INVALID_ARGUMENT);
+
     auto bad = make_facts("frames", 1);
+    bad.header.struct_size = sizeof(bad) - 1;
+    EXPECT_FALSE(storage::abi::valid_output_facts(bad));
+    bad.header.struct_size = sizeof(bad) + 1;
+    EXPECT_FALSE(storage::abi::valid_output_facts(bad));
+
+    bad = make_facts("frames", 1);
     bad.reserved0 = 1;
     EXPECT_FALSE(storage::abi::valid_output_facts(bad));
     bad = make_facts("frames", 1);
