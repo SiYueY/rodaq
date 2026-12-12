@@ -47,10 +47,11 @@ def main(args):
         missing = copy.deepcopy(continuous)
         del pipe(missing)[field]
         cases.append(("missing pipeline " + field, missing, False))
-    for field in ("mode", "max_duration_ms", "max_physical_bytes"):
-        missing = copy.deepcopy(continuous)
-        del pipe(missing)["segment_policy"][field]
-        cases.append(("missing segment " + field, missing, False))
+    for policy in ("segment_policy", "retention_policy"):
+        for field in ("mode", "max_duration_ms", "max_physical_bytes"):
+            missing = copy.deepcopy(continuous)
+            del pipe(missing)[policy][field]
+            cases.append(("missing " + policy + " " + field, missing, False))
 
     for obsolete in ("recording_mode", "start_policy", "recovery_policy"):
         legacy = copy.deepcopy(continuous)

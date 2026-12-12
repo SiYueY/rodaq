@@ -95,6 +95,8 @@ public:
 
 private:
     friend class daq::Composition;
+    // Contract fixtures drive maintenance against real Catalog publication.
+    friend struct TaskServiceContractAccess;
     // Composition supplies immutable Deployment admissions and execution lanes.
     static Result<std::unique_ptr<TaskService>> open(task::ServiceOptions options);
     Result<void> close_admission();

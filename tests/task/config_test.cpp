@@ -95,6 +95,21 @@ TEST(TaskConfig, LimitTargetsFactoriesEnforceBoundsAndKinds) {
     EXPECT_EQ(LimitTargets{}.kind(), rodaq::LimitKind::None);
 }
 
+TEST(TaskConfig, TypedInvalidPolicyEnumsAreRejectedAtTheCodecBoundary) {
+    auto config = rodaq::parse_task_config(portable().dump());
+    ASSERT_TRUE(config.ok());
+    for (auto value : {-1, 2, 255}) {
+        auto invalid = config.value();
+        invalid.pipelines.front().segment_policy.mode = static_cast<rodaq::SegmentMode>(value);
+        EXPECT_EQ(
+            rodaq::export_task_config(invalid).status().code(), rodaq::StatusCode::InvalidArgument);
+        invalid = config.value();
+        invalid.pipelines.front().retention_policy.mode = static_cast<rodaq::RetentionMode>(value);
+        EXPECT_EQ(
+            rodaq::export_task_config(invalid).status().code(), rodaq::StatusCode::InvalidArgument);
+    }
+}
+
 TEST(TaskConfig, RejectsInvalidPolicyCombinations) {
     auto boundary_with_target = portable();
     boundary_with_target["pipelines"][0]["segment_policy"] = {

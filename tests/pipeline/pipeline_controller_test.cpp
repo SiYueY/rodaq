@@ -23,6 +23,16 @@
 #include <string>
 #include <thread>
 
+namespace rodaq {
+
+struct TaskServiceContractAccess {
+    static Result<void> apply_retention(TaskService& service, data::DataCatalog& catalog) {
+        return service.apply_retention(catalog);
+    }
+};
+
+}  // namespace rodaq
+
 namespace {
 
 namespace pipeline = rodaq::pipeline;
@@ -311,7 +321,8 @@ protected:
 
     rodaq::Result<std::unique_ptr<rodaq::TaskService>> open_test_task_service(
         const std::shared_ptr<rodaq::ExecutionLane>& control,
-        std::shared_ptr<pipeline::PipelineController>& controller) {
+        std::shared_ptr<pipeline::PipelineController>& controller,
+        std::shared_ptr<rodaq::task::RunExecutionOptions>* retained_execution = nullptr) {
         rodaq::task::ServiceOptions options;
         options.root = root_ / "state";
         fs::create_directory(options.root);
@@ -366,6 +377,9 @@ protected:
             return catalog_->delete_data(id, deadline);
         };
         execution->allocate_segment_id = []() -> rodaq::Result<std::uint64_t> { return 8; };
+        if (retained_execution) {
+            *retained_execution = execution;
+        }
         options.execution = execution;
         return rodaq::daq::Composition::open_task_service(std::move(options));
     }
@@ -377,6 +391,175 @@ protected:
     std::shared_ptr<data::DataCatalog> catalog_;
     std::shared_ptr<rodaq::ExecutionLane> lane_;
 };
+
+class WatermarkLifecycleTest : public PipelineControllerTest,
+                               public testing::WithParamInterface<bool> {};
+
+TEST_P(WatermarkLifecycleTest, PublicationDeletionConfigureAndRestartUseCorrectFloor) {
+    auto made = rodaq::ExecutionLane::create(2, 16);
+    ASSERT_TRUE(made.ok());
+    auto control = made.value();
+    struct Guard {
+        std::shared_ptr<rodaq::ExecutionLane> lane;
+        ~Guard() { (void)lane->shutdown(std::chrono::steady_clock::now() + 3s); }
+    } guard{control};
+    std::shared_ptr<pipeline::PipelineController> controller;
+    std::shared_ptr<rodaq::task::RunExecutionOptions> execution;
+    auto opened = open_test_task_service(control, controller, &execution);
+    ASSERT_TRUE(opened.ok());
+    auto service = std::move(opened.value());
+    execution->maintenance_lane = control;
+    execution->retention_catalog = catalog_;
+    std::promise<void> publication_entered, publication_release;
+    auto publication_reached = publication_entered.get_future();
+    auto publication_released = publication_release.get_future().share();
+    const auto commit = execution->commit_with_ack;
+    std::atomic<unsigned> commit_count{0};
+    execution->commit_with_ack = [&, commit](auto& sealed, auto ack) -> rodaq::Result<void> {
+        if (++commit_count == 2) {
+            publication_entered.set_value();
+            (void)publication_released.wait_for(2s);
+        }
+        return commit(sealed, ack);
+    };
+    std::uint64_t next_segment = 50;
+    execution->resolve = [&](auto id, auto version, auto generation,
+                             const auto& config) -> rodaq::Result<rodaq::task::RunInputs> {
+        auto options = make_options(next_segment++, config.pipelines.front().pipeline_id);
+        options.definition = config.pipelines.front();
+        options.streams = {
+            {options.definition.streams[0].stream_id, "first", 16},
+            {options.definition.streams[1].stream_id, "second", 16}};
+        options.identity.task_id = id;
+        options.identity.control_generation = generation;
+        options.manifest.task_id = id;
+        options.manifest.config_version = version;
+        options.manifest.control_generation = generation;
+        auto created = pipeline::PipelineController::create(std::move(options));
+        if (!created.ok()) {
+            return created.status();
+        }
+        controller = created.value();
+        rodaq::task::RunInputs inputs;
+        inputs.pipelines.push_back({controller, true, {}, false});
+        return inputs;
+    };
+    rodaq::TaskConfig config;
+    config.pipelines = {make_options(7, 1).definition};
+    config.pipelines.front().pipeline_id = 0;
+    for (auto& stream : config.pipelines.front().streams) {
+        stream.stream_id = 0;
+    }
+    auto created = service->create_task(config, {"create"});
+    ASSERT_TRUE(created.ok());
+    for (unsigned epoch = 0; epoch < 2; ++epoch) {
+        auto started = service->start(
+            created.value(), {"start-" + std::to_string(epoch)}, {true, 1 + 2 * epoch});
+        ASSERT_TRUE(started.ok());
+        ASSERT_TRUE(wait_until([&] {
+            return service->get_operation(created.value(), started.value()).value().state ==
+                   rodaq::OperationState::Succeeded;
+        }));
+        ASSERT_TRUE(
+            wait_until([&] { return controller->snapshot().value().records.consumed >= 4; }));
+        auto stopped = service->stop(
+            created.value(), {"stop-" + std::to_string(epoch)}, {true, 2 + 2 * epoch});
+        ASSERT_TRUE(stopped.ok());
+        if (epoch == 1) {
+            EXPECT_EQ(publication_reached.wait_for(1s), std::future_status::ready);
+            EXPECT_EQ(catalog_->get({51}).status().code(), StatusCode::NotFound);
+            auto replacement = service->get_active_config(created.value()).value();
+            replacement.name = "must-not-replace-live-publication";
+            EXPECT_EQ(
+                service->configure(created.value(), replacement, {"late-replacement"}, {true, 5})
+                    .status()
+                    .code(),
+                StatusCode::InvalidState);
+            publication_release.set_value();
+        }
+        ASSERT_TRUE(wait_until([&] {
+            return service->get_operation(created.value(), stopped.value())
+                .value()
+                .terminal_at.has_value();
+        }));
+        ASSERT_EQ(
+            service->get_operation(created.value(), stopped.value()).value().state,
+            rodaq::OperationState::Succeeded);
+    }
+    const auto older = catalog_->get({50});
+    const auto newest = catalog_->get({51});
+    ASSERT_TRUE(older.ok());
+    ASSERT_TRUE(newest.ok());
+    ASSERT_GT(
+        newest.value().summary.recording_range.end_ns,
+        older.value().summary.recording_range.end_ns + 1000000);
+    ASSERT_TRUE(catalog_->delete_data({51}, std::chrono::steady_clock::now() + 2s).ok());
+    ASSERT_FALSE(fs::exists(volume_->data_directory() / "51"));
+    if (GetParam()) {
+        ASSERT_TRUE(control->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+        service.reset();
+        opened = open_test_task_service(control, controller, &execution);
+        ASSERT_TRUE(opened.ok());
+        service = std::move(opened.value());
+        execution->maintenance_lane = control;
+        execution->retention_catalog = catalog_;
+    }
+    auto rolling = service->get_active_config(created.value()).value();
+    rolling.pipelines.front().retention_policy.mode = rodaq::RetentionMode::Rolling;
+    rolling.pipelines.front().retention_policy.targets = rodaq::LimitTargets::duration(1ms).value();
+    const auto generation = service->get_task(created.value()).value().control_generation;
+    ASSERT_TRUE(service->configure(created.value(), rolling, {"rolling"}, {true, generation}).ok());
+    ASSERT_TRUE(rodaq::TaskServiceContractAccess::apply_retention(*service, *catalog_).ok());
+    ASSERT_TRUE(control->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    // This physical directory is removed only when the process retains the later
+    // published end. Restart reconstructs from the remaining legitimate final.
+    EXPECT_EQ(fs::exists(volume_->data_directory() / "50"), GetParam());
+    EXPECT_EQ(catalog_->get({50}).ok(), GetParam());
+    if (!GetParam()) {
+        const auto reset_generation = service->get_task(created.value()).value().control_generation;
+        auto reset = service->reset(created.value(), {"reset"}, {true, reset_generation});
+        ASSERT_TRUE(reset.ok());
+        ASSERT_TRUE(wait_until([&] {
+            return service->get_operation(created.value(), reset.value())
+                .value()
+                .terminal_at.has_value();
+        }));
+        ASSERT_EQ(
+            service->get_operation(created.value(), reset.value()).value().state,
+            rodaq::OperationState::Succeeded);
+        auto start =
+            service->start(created.value(), {"post-reset-start"}, {true, reset_generation + 1});
+        ASSERT_TRUE(start.ok());
+        ASSERT_TRUE(wait_until([&] {
+            return service->get_operation(created.value(), start.value()).value().state ==
+                   rodaq::OperationState::Succeeded;
+        }));
+        ASSERT_TRUE(
+            wait_until([&] { return controller->snapshot().value().records.consumed >= 4; }));
+        auto stop =
+            service->stop(created.value(), {"post-reset-stop"}, {true, reset_generation + 2});
+        ASSERT_TRUE(stop.ok());
+        ASSERT_TRUE(wait_until([&] {
+            return service->get_operation(created.value(), stop.value())
+                .value()
+                .terminal_at.has_value();
+        }));
+        ASSERT_EQ(
+            service->get_operation(created.value(), stop.value()).value().state,
+            rodaq::OperationState::Succeeded);
+        const auto fresh = catalog_->get({52});
+        ASSERT_TRUE(fresh.ok());
+        ASSERT_GT(
+            newest.value().summary.recording_range.end_ns,
+            fresh.value().summary.recording_range.end_ns + 1000000);
+        ASSERT_TRUE(rodaq::TaskServiceContractAccess::apply_retention(*service, *catalog_).ok());
+        ASSERT_TRUE(control->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+        EXPECT_TRUE(fs::exists(volume_->data_directory() / "52"));
+    }
+    service.reset();
+}
+
+INSTANTIATE_TEST_SUITE_P(ProcessLifetime, WatermarkLifecycleTest, testing::Bool());
 
 TEST_F(PipelineControllerTest, UnverifiedClosingTimelineBlocksStartUntilCompleteReset) {
     auto control_result = rodaq::ExecutionLane::create(2, 16);
@@ -656,6 +839,113 @@ TEST_F(PipelineControllerTest, ConfigureWaitsForOldDeletionAndTimeoutCannotPubli
     EXPECT_EQ(composition->tasks().get_active_config(id).value().name, rolling.name);
     EXPECT_EQ(composition->tasks().get_task(id).value().control_generation, 6U);
     EXPECT_TRUE(composition->shutdown(std::chrono::steady_clock::now() + 2s).ok());
+}
+
+TEST_F(PipelineControllerTest, KeepAllSwitchRevokesFailedPreRenameRetentionCandidate) {
+    std::promise<void> entered, release;
+    auto reached = entered.get_future();
+    auto released = release.get_future().share();
+    std::atomic<bool> fail_once{true};
+    std::atomic<bool> reject_rename{true};
+    auto options = composition_options();
+    options.delete_faults = [&](data::DeleteStep step) {
+        if (step == data::DeleteStep::RenameToDeleting) {
+            if (fail_once.exchange(false)) {
+                entered.set_value();
+                (void)released.wait_for(2s);
+            }
+            if (reject_rename) {
+                return EIO;
+            }
+        }
+        return 0;
+    };
+    auto opened = rodaq::daq::Composition::create(std::move(options));
+    ASSERT_TRUE(opened.ok());
+    auto composition = std::move(opened.value());
+    struct Guard {
+        rodaq::daq::Composition& owner;
+        std::promise<void>& release;
+        bool done{false};
+        ~Guard() {
+            if (!done) {
+                release.set_value();
+            }
+            (void)owner.shutdown(std::chrono::steady_clock::now() + 3s);
+        }
+    } guard{*composition, release};
+    rodaq::TaskConfig config;
+    auto definition = make_options(7, 1).definition;
+    definition.pipeline_id = 0;
+    definition.segment_policy.targets = rodaq::LimitTargets::duration(100ms).value();
+    for (auto& stream : definition.streams) {
+        stream.stream_id = 0;
+    }
+    config.pipelines = {definition};
+    const auto task = composition->tasks().create_task(config, {"create"});
+    ASSERT_TRUE(task.ok());
+    auto start = composition->tasks().start(task.value(), {"start"}, {true, 1});
+    ASSERT_TRUE(start.ok());
+    ASSERT_TRUE(wait_until([&] {
+        (void)composition->observe();
+        auto state = composition->tasks().get_runtime_snapshot(task.value());
+        return state.ok() && !state.value().pipelines.empty() &&
+               state.value().pipelines.front().facts &&
+               state.value().pipelines.front().facts->consumed_records >= 4;
+    }));
+    auto stop = composition->tasks().stop(task.value(), {"stop"}, {true, 2});
+    ASSERT_TRUE(stop.ok());
+    ASSERT_TRUE(wait_until([&] {
+        (void)composition->observe();
+        return composition->tasks().get_task(task.value()).value().execution_condition ==
+               rodaq::ExecutionCondition::Idle;
+    }));
+    rodaq::DataQuery query;
+    query.task_id = task.value();
+    const auto before = composition->data().query_data(query);
+    ASSERT_TRUE(before.ok());
+    ASSERT_FALSE(before.value().items.empty());
+    const auto inventory = [&] {
+        std::vector<std::pair<std::string, std::string>> result;
+        for (const auto& file : fs::recursive_directory_iterator(volume_->data_directory())) {
+            if (file.is_regular_file()) {
+                std::ifstream bytes(file.path(), std::ios::binary);
+                result.emplace_back(
+                    file.path().lexically_relative(volume_->data_directory()).string(),
+                    std::string(std::istreambuf_iterator<char>(bytes), {}));
+            }
+        }
+        std::sort(result.begin(), result.end());
+        return result;
+    };
+    const auto original_files = inventory();
+    auto rolling = composition->tasks().get_active_config(task.value()).value();
+    rolling.pipelines.front().retention_policy.mode = rodaq::RetentionMode::Rolling;
+    rolling.pipelines.front().retention_policy.targets =
+        rodaq::LimitTargets::physical_bytes(1).value();
+    ASSERT_TRUE(composition->tasks().configure(task.value(), rolling, {"rolling"}, {true, 3}).ok());
+    ASSERT_TRUE(composition->observe().ok());
+    EXPECT_EQ(reached.wait_for(1s), std::future_status::ready);
+    auto keep = rolling;
+    keep.pipelines.front().retention_policy = {};
+    auto update = std::async(std::launch::async, [&] {
+        return composition->tasks().configure(task.value(), keep, {"keep"}, {true, 4});
+    });
+    release.set_value();
+    guard.done = true;
+    ASSERT_TRUE(update.get().ok());
+    reject_rename = false;
+    // A later maintenance pass cannot inherit authorization from the failed rename.
+    for (int i = 0; i < 5; ++i) {
+        ASSERT_TRUE(composition->observe().ok());
+    }
+    EXPECT_EQ(inventory(), original_files);
+    const auto after = composition->data().query_data(query);
+    ASSERT_TRUE(after.ok());
+    ASSERT_EQ(after.value().items.size(), before.value().items.size());
+    for (const auto& item : before.value().items) {
+        EXPECT_TRUE(composition->data().get_data(item.data_id).ok());
+    }
 }
 
 TEST_F(PipelineControllerTest, FullPrepareOpenRotateDrainCommitAndCleanupLifecycle) {
@@ -1028,6 +1318,62 @@ TEST_F(PipelineControllerTest, StorageUnknownFailurePreventsNormalDataCommit) {
     EXPECT_FALSE(fs::exists(volume_->data_directory() / "11.tmp"));
     ASSERT_TRUE(controller->cleanup(soon()).ok());
     EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
+}
+
+TEST_F(PipelineControllerTest, TwoPipelineControllersRetainIndependentImmutablePolicies) {
+    std::vector<std::shared_ptr<pipeline::PipelineController>> controllers;
+    std::vector<std::uint64_t> started;
+    const auto release = root_ / "two-policy.release";
+    const auto source = R"({"mode":"scripted","streams":["first","second"],"record_limit":1,)"
+                        R"("period_us":1000,"payload_bytes":4,"script_release_path":")" +
+                        release.string() + R"("})";
+    for (unsigned index = 0; index < 2; ++index) {
+        auto options = make_options(90 + index, 1 + index, "{}", source);
+        options.definition.segment_policy.targets =
+            index == 0 ? rodaq::LimitTargets::duration(100ms).value()
+                       : rodaq::LimitTargets::physical_bytes(1).value();
+        auto created = pipeline::PipelineController::create(options);
+        ASSERT_TRUE(created.ok());
+        // The caller's mutable draft is no longer the running definition owner.
+        options.definition.segment_policy.mode = rodaq::SegmentMode::BoundaryOnly;
+        options.definition.segment_policy.targets = {};
+        auto controller = created.value();
+        auto prepared = controller->prepare(soon());
+        ASSERT_TRUE(prepared.ok());
+        pipeline::OpenAuthorization auth{
+            options.identity.task_id,
+            1 + index,
+            prepared.value().instance_id,
+            7,
+            prepared.value().prepared_monotonic,
+            prepared.value().prepared_monotonic,
+            0};
+        ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+        controllers.push_back(controller);
+    }
+    std::ofstream(release).put('1');
+    for (const auto& controller : controllers) {
+        ASSERT_TRUE(wait_until([&] {
+            const auto snapshot = controller->snapshot();
+            return snapshot.ok() && snapshot.value().records.consumed == 1 &&
+                   snapshot.value().current_seal_ready;
+        }));
+        started.push_back(controller->snapshot().value().segment_started_monotonic);
+    }
+    EXPECT_FALSE(controllers[0]->rotation_due(started[0] + 99000000).value());
+    EXPECT_TRUE(controllers[0]->rotation_due(started[0] + 100000000).value());
+    EXPECT_TRUE(controllers[1]->rotation_due(started[1]).value());
+    for (unsigned index = 0; index < 2; ++index) {
+        auto& controller = controllers[index];
+        ASSERT_TRUE(controller->close_admission(7).ok());
+        auto drained = controller->drain(soon());
+        ASSERT_TRUE(drained.ok());
+        ASSERT_TRUE(drained.value());
+        const auto work = drained.value()->work_id;
+        ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
+        ASSERT_TRUE(controller->acknowledge_data(work, 90 + index).ok());
+        ASSERT_TRUE(controller->cleanup(soon()).ok());
+    }
 }
 
 TEST_F(PipelineControllerTest, EffectiveRotationPolicyDistinguishesSoftTargetAndHardEnvelope) {

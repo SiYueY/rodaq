@@ -529,4 +529,93 @@ TEST_F(TaskServiceTest, ActiveConfigDocumentUsesOneImmutableSnapshotDuringConfig
     EXPECT_EQ(now.value().json, std::string(std::istreambuf_iterator<char>(bytes), {}));
 }
 
+TEST_F(TaskServiceTest, TwoPipelinePolicyReplayPreservesIdsAndRestartAuthority) {
+    auto second = config_.pipelines.front();
+    second.streams.front().stream_key = "other";
+    second.acquisition.json = R"({"streams":["other"]})";
+    config_.pipelines.push_back(second);
+    open_service();
+    auto id = service_->create_task(config_, {"two-pipelines"});
+    ASSERT_TRUE(id.ok());
+    const auto before = service_->get_active_config(id.value()).value();
+    auto changed = before;
+    changed.pipelines[1].segment_policy.targets = rodaq::LimitTargets::physical_bytes(128).value();
+    const auto op = service_->configure(id.value(), changed, {"change-b"}, {true, 1});
+    ASSERT_TRUE(op.ok());
+    EXPECT_EQ(
+        service_->configure(id.value(), changed, {"change-b"}, {true, 1}).value(), op.value());
+    auto conflict = changed;
+    conflict.pipelines[1].segment_policy.targets = rodaq::LimitTargets::physical_bytes(129).value();
+    EXPECT_EQ(
+        service_->configure(id.value(), conflict, {"change-b"}, {true, 1}).status().code(),
+        StatusCode::Conflict);
+    const auto active = service_->get_active_config(id.value()).value();
+    ASSERT_EQ(active.pipelines.size(), 2U);
+    for (std::size_t i = 0; i < 2; ++i) {
+        EXPECT_EQ(active.pipelines[i].pipeline_id, before.pipelines[i].pipeline_id);
+        EXPECT_EQ(
+            active.pipelines[i].streams.front().stream_id,
+            before.pipelines[i].streams.front().stream_id);
+    }
+    EXPECT_EQ(
+        active.pipelines[0].segment_policy.targets.duration_value(),
+        before.pipelines[0].segment_policy.targets.duration_value());
+    EXPECT_EQ(active.pipelines[1].segment_policy.targets.physical_bytes_value(), 128U);
+    const auto doc = service_->get_active_config_document(id.value()).value();
+    restart();
+    EXPECT_EQ(service_->get_active_config_document(id.value()).value().json, doc.json);
+    EXPECT_EQ(
+        service_->get_active_config_document(id.value()).value().config_version,
+        doc.config_version);
+    EXPECT_EQ(
+        service_->get_operation(id.value(), op.value()).status().code(), StatusCode::NotFound);
+}
+
+TEST_F(TaskServiceTest, ConfigureObserverTimeoutRetainsPublicationOwnerAndReplay) {
+    using rodaq::persistence::FileStep;
+    std::promise<void> entered, release;
+    auto entered_future = entered.get_future();
+    auto released = release.get_future().share();
+    std::atomic<bool> armed{false};
+    options_.request_wait = 100ms;
+    options_.file_faults = [&](FileStep step) {
+        if (armed && step == FileStep::Publish) {
+            armed = false;
+            entered.set_value();
+            (void)released.wait_for(2s);
+        }
+        return 0;
+    };
+    open_service();
+    auto id = service_->create_task(config_, {"create"});
+    ASSERT_TRUE(id.ok());
+    const auto old = service_->get_active_config_document(id.value()).value();
+    auto changed = service_->get_active_config(id.value()).value();
+    changed.name = "actual-late-publication";
+    armed = true;
+    auto call = std::async(std::launch::async, [&] {
+        return service_->configure(id.value(), changed, {"late"}, {true, 1});
+    });
+    EXPECT_EQ(entered_future.wait_for(1s), std::future_status::ready);
+    const auto observed = call.get();
+    EXPECT_EQ(observed.status().code(), StatusCode::DeadlineExceeded);
+    EXPECT_EQ(service_->get_active_config_document(id.value()).value().json, old.json);
+    EXPECT_EQ(
+        service_->configure(id.value(), changed, {"overlap"}, {true, 1}).status().code(),
+        StatusCode::InvalidState);
+    release.set_value();
+    ASSERT_TRUE(control_lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    const auto replay = service_->configure(id.value(), changed, {"late"}, {true, 1});
+    ASSERT_TRUE(replay.ok()) << replay.status().message();
+    const auto actual = service_->get_active_config_document(id.value()).value();
+    EXPECT_NE(actual.config_version, old.config_version);
+    const auto path = root_ / "state/tasks" / rodaq::to_string(id.value()) / "configs" /
+                      (actual.config_version + ".json");
+    std::ifstream bytes(path, std::ios::binary);
+    EXPECT_EQ(actual.json, std::string(std::istreambuf_iterator<char>(bytes), {}));
+    EXPECT_EQ(
+        service_->get_operation(id.value(), replay.value()).value().state,
+        OperationState::Succeeded);
+}
+
 }  // namespace
