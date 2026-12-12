@@ -987,8 +987,33 @@ TEST_F(PipelineControllerTest, KeepAllSwitchRevokesFailedPreRenameRetentionCandi
     reject_rename = false;
     // Each KeepAll maintenance pass must actually return before its effects
     // are checked. Successful syscalls are now permitted if an old retry leaks.
+    const auto maintenance_lane =
+        rodaq::TaskServiceContractAccess::maintenance_lane(composition->tasks());
     for (int i = 0; i < 3; ++i) {
+        std::promise<void> unblock;
+        auto unblocked = unblock.get_future().share();
+        struct ReleaseWorkers {
+            std::promise<void>& unblock;
+            bool released{false};
+            ~ReleaseWorkers() {
+                if (!released) {
+                    unblock.set_value();
+                }
+            }
+        } release_workers{unblock};
+        // Hold every worker to witness admission of the actual maintenance job.
+        for (std::size_t worker = 0; worker < maintenance_lane->snapshot().worker_count; ++worker) {
+            auto blocker = std::make_shared<Blocker>();
+            blocker->release = unblocked;
+            auto entered_worker = blocker->entered.get_future();
+            ASSERT_TRUE(maintenance_lane->submit(blocker).ok());
+            ASSERT_EQ(entered_worker.wait_for(1s), std::future_status::ready);
+        }
         ASSERT_TRUE(composition->observe().ok());
+        EXPECT_TRUE(rodaq::TaskServiceContractAccess::maintenance_active(
+            composition->tasks(), task.value()));
+        unblock.set_value();
+        release_workers.released = true;
         ASSERT_TRUE(
             rodaq::TaskServiceContractAccess::wait_maintenance(composition->tasks(), task.value())
                 .ok());
