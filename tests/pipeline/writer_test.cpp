@@ -16,8 +16,10 @@
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <optional>
 #include <string>
+#include <thread>
 
 namespace {
 
@@ -121,6 +123,11 @@ protected:
     }
 
     rodaq::Result<std::shared_ptr<pipeline::RecordingSegment>> new_segment(std::uint64_t id) {
+        return new_segment_with(id, envelope());
+    }
+
+    rodaq::Result<std::shared_ptr<pipeline::RecordingSegment>> new_segment_with(
+        std::uint64_t id, const rodaq::storage::PrepareConfig& cfg) {
         auto identity = rodaq::test::manifest_identity(id);
         identity.volume_id = volume_->identity();
         identity.storage = library_->info();
@@ -131,7 +138,7 @@ protected:
         limits.max_streams = 2;
         limits.max_descriptors = 4;
         return pipeline::RecordingSegment::prepare(
-            std::move(identity), {1, 2}, envelope(), limits, *capacity_, 1016384, 100);
+            std::move(identity), {1, 2}, cfg, limits, *capacity_, 1016384, 100);
     }
 
     pipeline::DescriptorRef make_descriptor(rodaq::StreamId stream, std::uint64_t id) {
@@ -146,16 +153,22 @@ protected:
     }
 
     void prepare(std::string_view config = "{}", std::uint32_t catalog_capacity = 8) {
+        prepare_with(envelope(), config, catalog_capacity);
+    }
+
+    void prepare_with(
+        const rodaq::storage::PrepareConfig& cfg, std::string_view config = "{}",
+        std::uint32_t catalog_capacity = 8) {
         auto instance = library_->create_instance(config);
         ASSERT_TRUE(instance.ok()) << instance.status().message();
         instance_.emplace(std::move(instance.value()));
         auto handle = instance_->query<rodaq::storage::Interface>();
         ASSERT_TRUE(handle.ok());
         auto writer = pipeline::PipelineWriter::prepare(
-            std::move(handle.value()), envelope(), volume_, *gate_, id_, catalog_capacity, soon());
+            std::move(handle.value()), cfg, volume_, *gate_, id_, catalog_capacity, soon());
         ASSERT_TRUE(writer.ok()) << writer.status().message();
         writer_ = std::move(writer.value());
-        auto segment = new_segment(7);
+        auto segment = new_segment_with(7, cfg);
         ASSERT_TRUE(segment.ok());
         segment_ = std::move(segment.value());
         first_->active_descriptor = make_descriptor(1, 1);
@@ -397,6 +410,60 @@ TEST_F(PipelineWriterTest, LateNativeReturnSettlesTheOriginalBatchOnce) {
     auto step = writer_->write_available(*queue_, segment_, short_deadline);
     ASSERT_TRUE(step.ok()) << step.status().message();
     EXPECT_EQ(step.value().failure, StatusCode::Ok);
+    EXPECT_EQ(step.value().consumed, 1U);
+    EXPECT_EQ(segment_->metadata.snapshot().consumed, 1U);
+    EXPECT_EQ(budget_->snapshot().records, 0U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
+}
+
+TEST_F(PipelineWriterTest, ActualNextRecordControlsTheInputHardEnvelope) {
+    auto cfg = envelope();
+    cfg.max_record_bytes = 8;
+    cfg.max_batch_bytes = 12;
+    cfg.max_batch_records = 1;
+    cfg.max_segment_input_bytes = 12;
+    prepare_with(cfg);
+
+    submit(*first_, 8);
+    auto first = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(first.ok()) << first.status().message();
+    EXPECT_EQ(first.value().consumed, 1U);
+    EXPECT_FALSE(first.value().segment_full);
+    EXPECT_FALSE(writer_->hard_envelope_reached());
+    EXPECT_EQ(segment_->capacity_snapshot().input_bytes, 8U);
+
+    submit(*second_, 4);
+    auto second = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(second.ok()) << second.status().message();
+    EXPECT_EQ(second.value().consumed, 1U);
+    EXPECT_FALSE(second.value().segment_full);
+    EXPECT_FALSE(writer_->hard_envelope_reached());
+    EXPECT_EQ(segment_->capacity_snapshot().input_bytes, 12U);
+
+    submit(*first_, 4);
+    auto third = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(third.ok()) << third.status().message();
+    EXPECT_TRUE(third.value().segment_full);
+    EXPECT_TRUE(writer_->hard_envelope_reached());
+    EXPECT_EQ(third.value().consumed, 0U);
+    EXPECT_EQ(segment_->capacity_snapshot().input_bytes, 12U);
+}
+
+TEST_F(PipelineWriterTest, ObserverDeadlineRetainsOwnerUntilActualNativeReturn) {
+    prepare(R"({"mode":"late_write","delay_ms":200})");
+    submit(*first_, 4);
+    const auto short_deadline = plugin::Deadline::after(1ms).value();
+    auto pending = std::async(std::launch::async, [&] {
+        return writer_->write_available(*queue_, segment_, short_deadline);
+    });
+    for (int i = 0; i < 50 && budget_->snapshot().records != 1; ++i) {
+        std::this_thread::sleep_for(2ms);
+    }
+    EXPECT_EQ(budget_->snapshot().records, 1U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 1U);
+    EXPECT_EQ(segment_->metadata.snapshot().consumed, 0U);
+    auto step = pending.get();
+    ASSERT_TRUE(step.ok()) << step.status().message();
     EXPECT_EQ(step.value().consumed, 1U);
     EXPECT_EQ(segment_->metadata.snapshot().consumed, 1U);
     EXPECT_EQ(budget_->snapshot().records, 0U);

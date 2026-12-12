@@ -50,7 +50,8 @@ public:
                 if (item.key() != "mode" && item.key() != "prefix" && item.key() != "delay_ms" &&
                     item.key() != "descriptor_bytes" && item.key() != "catalog_slots" &&
                     item.key() != "output_cap" && item.key() != "policy_unused" &&
-                    item.key() != "boundary_after" && item.key() != "fail_after_records") {
+                    item.key() != "boundary_after" && item.key() != "fail_after_records" &&
+                    item.key() != "force_output_failures" && item.key() != "abort_facts_unknown") {
                     return Status(StatusCode::InvalidArgument, {});
                 }
             }
@@ -78,7 +79,12 @@ public:
                 "output_failure_after",
                 "policy_unused",
                 "discard_all",
-                "async_output_failure"};
+                "async_output_failure",
+                "buffered",
+                "buffered_empty",
+                "fail_abort",
+                "fail_abort_once",
+                "abort_facts_unknown"};
             if (std::find(std::begin(modes), std::end(modes), mode_) == std::end(modes)) {
                 return Status(StatusCode::InvalidArgument, {});
             }
@@ -106,6 +112,11 @@ public:
             boundary_after_ = integer("boundary_after", 1, 1024);
             fail_after_records_ = integer(
                 "fail_after_records", output_cap_, std::numeric_limits<std::uint64_t>::max());
+            if (integer("force_output_failures", 0, 1) != 0) {
+                output_failures_ = 1;
+                first_failure_ = RODAQ_STATUS_UNAVAILABLE;
+            }
+            abort_facts_unknown_configured_ = integer("abort_facts_unknown", 0, 1) != 0;
             if (descriptor_bytes_ < 128 || catalog_slots_ == 0) {
                 return Status(StatusCode::InvalidArgument, {});
             }
@@ -200,6 +211,19 @@ public:
         if (directory < 0) {
             return Status(StatusCode::Unavailable, {});
         }
+        if (mode_ == "buffered_empty" || mode_ == "discard_all") {
+            close(directory);
+            file_ = -1;
+            file_created_ = false;
+            physical_ = 0;
+            records_ = 0;
+            input_bytes_ = 0;
+            segment_descriptors_ = 0;
+            buffered_records_.clear();
+            buffered_bytes_ = 0;
+            consumed_total_ = 0;
+            return {};
+        }
         file_ = openat(
             directory, "records.fake", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         close(directory);
@@ -216,6 +240,8 @@ public:
         first_failure_ = RODAQ_STATUS_OK;
         boundary_once_ = false;
         async_failure_armed_ = false;
+        buffered_records_.clear();
+        buffered_bytes_ = 0;
         for (auto& entry : catalog_) {
             entry.emitted = false;
         }
@@ -228,7 +254,8 @@ public:
     }
 
     storage::ConsumeOutcome consume_batch(storage::Batch batch, Deadline) {
-        if (file_ < 0 || poisoned_ || stopped_) {
+        if ((file_ < 0 && mode_ != "buffered_empty" && mode_ != "discard_all") || poisoned_ ||
+            stopped_) {
             return Status(StatusCode::InvalidState, {});
         }
         if (mode_ == "hang_write") {
@@ -254,6 +281,29 @@ public:
                 return Status(StatusCode::ResourceExhausted, {});
             }
             batch_bytes += batch.records[i].payload.size;
+        }
+        if (mode_ == "buffered" || mode_ == "buffered_empty") {
+            for (std::uint32_t i = 0; i < batch.count; ++i) {
+                BufferedRecord entry;
+                entry.stream = batch.records[i].stream_id;
+                entry.descriptor = batch.records[i].descriptor_id;
+                entry.recording_time = batch.records[i].recording_time;
+                entry.publish_time = batch.records[i].publish_time;
+                entry.has_publish_time = batch.records[i].has_publish_time;
+                entry.payload.assign(
+                    batch.records[i].payload.data,
+                    batch.records[i].payload.data + batch.records[i].payload.size);
+                buffered_bytes_ += entry.payload.size();
+                buffered_records_.push_back(std::move(entry));
+            }
+            consumed_total_ += batch.count;
+            return {
+                Status{},
+                {{sizeof(storage::BatchResult)},
+                 batch.count,
+                 RODAQ_STORAGE_TAIL_NONE,
+                 RODAQ_STORAGE_PROGRESS_COMPLETE,
+                 0}};
         }
         auto write_one = [&](std::uint32_t index) -> Result<void> {
             if (mode_ == "discard_all") {
@@ -353,13 +403,17 @@ public:
         usage.seal_reserve_bytes = 9;
         usage.file_count = file_created_ ? 1u : 0u;
         usage.dir_count = 0;
-        usage.seal_ready = file_ >= 0 && !poisoned_ && output_failures_ == 0 ? 1u : 0u;
+        const bool no_file_close = mode_ == "buffered_empty" || mode_ == "discard_all";
+        usage.seal_ready = (no_file_close || file_ >= 0) && !poisoned_ && output_failures_ == 0 &&
+                                   mode_ != "buffered"
+                               ? 1u
+                               : 0u;
         usage.has_output_data = records_ > policy_unused_ ? 1u : 0u;
         return usage;
     }
 
     Result<storage::OutputFacts> output_facts() const {
-        if (!prepared_) {
+        if (!prepared_ || facts_fail_after_abort_) {
             return Status(StatusCode::InvalidState, {});
         }
         if (mode_ == "async_output_failure" && async_failure_armed_ &&
@@ -370,17 +424,51 @@ public:
         storage::OutputFacts facts{};
         facts.header.struct_size = sizeof(facts);
         std::memcpy(facts.unit_name, "record", 6);
-        facts.output_units = records_ > policy_unused_ ? records_ - policy_unused_ : 0;
-        facts.policy_unused = policy_unused_;
+        const auto unused = (mode_ == "buffered_empty" || mode_ == "discard_all") ? consumed_total_
+                                                                                  : policy_unused_;
+        facts.output_units = records_ > unused ? records_ - unused : 0;
+        facts.policy_unused = unused;
         facts.output_failures = output_failures_;
         facts.first_failure_status = first_failure_;
-        facts.buffered_bytes = 0;
+        facts.buffered_bytes = buffered_bytes_;
         return facts;
     }
 
     Result<storage::SegmentSealResult> seal_segment(storage::SealReason, Deadline) {
+        if (mode_ == "buffered_empty" || mode_ == "discard_all") {
+            if (poisoned_ || stopped_ || output_failures_ != 0 || mode_ == "fail_seal") {
+                return Status(StatusCode::InvalidState, {});
+            }
+            buffered_records_.clear();
+            buffered_bytes_ = 0;
+            storage::SegmentSealResult result;
+            auto facts = output_facts();
+            if (facts.ok()) {
+                result.final_output = facts.value();
+            }
+            return result;
+        }
         if (file_ < 0 || poisoned_ || stopped_ || output_failures_ != 0 || mode_ == "fail_seal") {
             return Status(StatusCode::InvalidState, {});
+        }
+        if (mode_ == "buffered") {
+            for (const auto& entry : buffered_records_) {
+                storage::Record record{};
+                record.header.struct_size = sizeof(record);
+                record.stream_id = entry.stream;
+                record.descriptor_id = entry.descriptor;
+                record.recording_time = entry.recording_time;
+                record.publish_time = entry.publish_time;
+                record.has_publish_time = entry.has_publish_time;
+                record.payload = {
+                    entry.payload.data(), static_cast<std::uint32_t>(entry.payload.size())};
+                auto written = write_record(record);
+                if (!written.ok()) {
+                    return written.status();
+                }
+            }
+            buffered_records_.clear();
+            buffered_bytes_ = 0;
         }
         buffer_.clear();
         append(3, 1);
@@ -410,6 +498,15 @@ public:
     Result<void> abort_segment(Deadline) {
         if (!prepared_) {
             return Status(StatusCode::InvalidState, {});
+        }
+        if (mode_ == "fail_abort" || (mode_ == "fail_abort_once" && !abort_failed_once_)) {
+            abort_failed_once_ = true;
+            return Status(StatusCode::Unavailable, {});
+        }
+        buffered_records_.clear();
+        buffered_bytes_ = 0;
+        if (mode_ == "abort_facts_unknown" || abort_facts_unknown_configured_) {
+            facts_fail_after_abort_ = true;
         }
         if (file_ >= 0 && close(std::exchange(file_, -1)) != 0) {
             poisoned_ = true;
@@ -441,6 +538,15 @@ private:
         std::uint64_t stream{0};
         std::vector<std::uint8_t> encoded;
         bool emitted{false};
+    };
+
+    struct BufferedRecord {
+        std::uint64_t stream{0};
+        std::uint64_t descriptor{0};
+        std::uint64_t recording_time{0};
+        std::uint64_t publish_time{0};
+        std::uint8_t has_publish_time{0};
+        std::vector<std::uint8_t> payload;
     };
 
     void append(std::uint64_t value, unsigned width) {
@@ -539,9 +645,14 @@ private:
     std::uint64_t boundary_after_{1};
     std::uint64_t fail_after_records_{0};
     std::uint64_t consumed_total_{0};
+    std::vector<BufferedRecord> buffered_records_;
+    std::uint64_t buffered_bytes_{0};
     mutable std::uint64_t output_failures_{0};
     mutable rodaq_status_code_t first_failure_{RODAQ_STATUS_OK};
     bool boundary_once_{false};
+    bool abort_failed_once_{false};
+    bool abort_facts_unknown_configured_{false};
+    mutable bool facts_fail_after_abort_{false};
     mutable bool async_failure_armed_{false};
     mutable std::chrono::steady_clock::time_point async_failure_deadline_{};
     storage::PrepareConfig limits_{};
