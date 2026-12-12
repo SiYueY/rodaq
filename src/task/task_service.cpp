@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "../uuid.hpp"
+#include "../data/data_catalog.hpp"
 #include "config.hpp"
 #include "identity.hpp"
 
@@ -28,6 +29,31 @@ bool valid_options(const task::ServiceOptions& options) {
            options.max_requests <= 1024 &&
            options.request_wait > std::chrono::nanoseconds::zero() &&
            options.runtime_snapshot_max_age > std::chrono::nanoseconds::zero();
+}
+
+std::vector<task::PipelineRetentionWatermark> retention_watermarks(
+    TaskId id, const TaskConfig& config, const task::RunExecutionOptions* execution,
+    const std::vector<task::PipelineRetentionWatermark>& previous = {}) {
+    std::vector<task::PipelineRetentionWatermark> result;
+    result.reserve(config.pipelines.size());
+    for (const auto& pipe : config.pipelines) {
+        task::PipelineRetentionWatermark item{pipe.pipeline_id, 0, true};
+        if (execution && execution->retention_catalog) {
+            auto end = execution->retention_catalog->recording_end(id, pipe.pipeline_id);
+            item.verified = end.ok();
+            if (end.ok()) {
+                item.recording_end_ns = end.value();
+            }
+        }
+        const auto old = std::find_if(previous.begin(), previous.end(), [&](const auto& value) {
+            return value.pipeline_id == pipe.pipeline_id;
+        });
+        if (old != previous.end()) {
+            item.recording_end_ns = std::max(item.recording_end_ns, old->recording_end_ns);
+        }
+        result.push_back(item);
+    }
+    return result;
 }
 
 TaskSummary build_summary(const task::PublishedTask& pub, std::chrono::nanoseconds max_age) {
@@ -107,6 +133,9 @@ Result<void> TaskService::State::validate_deployment(const TaskConfig& config) c
         if (profile == options->resource_profiles.end()) {
             return Status(StatusCode::PermissionDenied, "Unknown resource_profile");
         }
+        if (pipe.streams.size() > profile->max_streams) {
+            return Status(StatusCode::ResourceExhausted, "Pipeline exceeds profile Stream limit");
+        }
         if (pipe.segment_policy.targets.physical_bytes_enabled() &&
             profile->max_segment_physical_bytes != 0 &&
             pipe.segment_policy.targets.physical_bytes_value() >
@@ -135,6 +164,10 @@ std::shared_ptr<task::TaskEntry> TaskService::State::find(TaskId id) {
 }
 
 void TaskService::State::publish_locked(task::TaskEntry& entry) noexcept {
+    if (entry.config_authority == task::ConfigAuthority::Unknown) {
+        // The preallocated protected publication is authoritative until restart.
+        return;
+    }
     try {
         const auto previous = std::atomic_load(&entry.published);
         auto pub = task::make_task_publication(
@@ -164,7 +197,7 @@ Result<std::unique_ptr<TaskService>> TaskService::open(task::ServiceOptions opti
         if (!store.ok()) {
             return store.status();
         }
-        auto loaded = store.value().load_all();
+        auto loaded = store.value().load_all(options.max_tasks);
         if (!loaded.ok()) {
             return loaded.status();
         }
@@ -185,6 +218,8 @@ Result<std::unique_ptr<TaskService>> TaskService::open(task::ServiceOptions opti
             entry->config = std::make_shared<const TaskConfig>(std::move(item.active_config));
             entry->desired_state = DesiredState::Stopped;
             entry->control_generation = 1;
+            entry->retention_watermarks =
+                retention_watermarks(entry->id, *entry->config, state->options->execution.get());
             if (state->options->execution && state->options->execution->data.recording_end) {
                 auto end = state->options->execution->data.recording_end(entry->id);
                 if (!end.ok()) {
@@ -281,6 +316,8 @@ Result<TaskId> TaskService::create_task(const TaskConfig& config, const RequestI
                 entry->metadata = std::move(prepared.value().metadata);
                 entry->config =
                     std::make_shared<const TaskConfig>(std::move(prepared.value().active_config));
+                entry->retention_watermarks = retention_watermarks(
+                    entry->id, *entry->config, owner->options->execution.get());
                 auto publication =
                     task::make_task_publication(*entry, entry->config, entry->snapshot_sequence++);
                 if (!publication.ok()) {
@@ -367,6 +404,11 @@ Result<OperationId> TaskService::configure(
         if (entry->retired) {
             return Status(StatusCode::NotFound, {});
         }
+        if (entry->config_authority == task::ConfigAuthority::Unknown) {
+            return Status(
+                StatusCode::Unavailable,
+                "Active configuration authority is uncertain; restart required");
+        }
         auto dup = entry->operations.find_request(request.request_key, sig, now);
         if (dup.ok()) {
             return dup.value();
@@ -381,6 +423,9 @@ Result<OperationId> TaskService::configure(
         if (entry->desired_state != DesiredState::Stopped || entry->execution ||
             entry->configuring || entry->resetting || entry->retiring) {
             return Status(StatusCode::InvalidState, "Task must be Stopped and idle to Configure");
+        }
+        if (entry->control_generation == std::numeric_limits<ControlGeneration>::max()) {
+            return Status(StatusCode::ResourceExhausted, {});
         }
         auto op_id = task::new_operation_id();
         if (!op_id.ok()) {
@@ -408,41 +453,160 @@ Result<OperationId> TaskService::configure(
         std::chrono::steady_clock::time_point maintenance_deadline;
 
         void run() noexcept override {
-            Result<task::LoadedTask> updated(Status(StatusCode::Internal, {}));
+            auto finish_error = [&](Status status) {
+                std::lock_guard<std::mutex> lock(entry->control_mutex);
+                entry->configuring = false;
+                reply->complete(std::move(status));
+            };
+            task::ConfigPublication disposition = task::ConfigPublication::NotPublished;
             try {
                 if (!task::wait_maintenance(*entry, maintenance_deadline) ||
                     std::chrono::steady_clock::now() >= maintenance_deadline) {
-                    updated = Status(
+                    finish_error(Status(
                         StatusCode::DeadlineExceeded,
-                        "Configure waiting for previous maintenance timed out; original "
-                        "configuration retained");
-                } else {
-                    std::lock_guard<std::mutex> slock(owner->store_mutex);
-                    updated = owner->store->update_config(base_meta, config);
+                        "Configure waiting for previous maintenance timed out"));
+                    return;
                 }
-            } catch (const std::bad_alloc&) {
-                updated = Status(StatusCode::ResourceExhausted, {});
+
+                // The store lane serializes preflight and publication. No Task
+                // control lock is held while waiting for filesystem operations.
+                std::unique_lock<std::mutex> slock(owner->store_mutex);
+                auto prepared = owner->store->prepare_update(base_meta, config);
+                if (!prepared.ok()) {
+                    finish_error(prepared.status());
+                    return;
+                }
+                auto next_config =
+                    std::make_shared<const TaskConfig>(prepared.value().active_config);
+                task::OperationRegistry next_history(owner->options->store.history);
+                std::shared_ptr<task::PublishedTask> success_pub;
+                std::shared_ptr<task::PublishedTask> unknown_pub;
+                OperationSnapshot unknown_op;
+                std::vector<task::PipelineRetentionWatermark> previous_watermarks;
+                {
+                    std::lock_guard<std::mutex> lock(entry->control_mutex);
+                    next_history = entry->operations;
+                    op.state = OperationState::Succeeded;
+                    op.terminal_at = task::control_wall_now();
+                    op.status_code = StatusCode::Ok;
+                    auto recorded =
+                        next_history.record(request.request_key, sig, op, *op.terminal_at);
+                    if (!recorded.ok()) {
+                        entry->configuring = false;
+                        reply->complete(recorded.status());
+                        return;
+                    }
+                    // Allocate both possible publications and diagnostics before
+                    // touching the active pointer. The preview has no runtime owner.
+                    task::TaskEntry preview(owner->options->store.history);
+                    preview.id = entry->id;
+                    preview.metadata = prepared.value().metadata;
+                    preview.config = next_config;
+                    preview.control_generation = op.control_generation;
+                    preview.desired_state = entry->desired_state;
+                    preview.protected_state = entry->protected_state;
+                    preview.current_operation = op;
+                    preview.last_data_impact = entry->last_data_impact;
+                    auto built =
+                        task::make_task_publication(preview, next_config, entry->snapshot_sequence);
+                    if (!built.ok()) {
+                        entry->configuring = false;
+                        reply->complete(built.status());
+                        return;
+                    }
+                    success_pub = std::make_shared<task::PublishedTask>(*built.value());
+                    unknown_op = op;
+                    unknown_op.state = OperationState::Failed;
+                    unknown_op.failure_domain = FailureDomain::PersistenceState;
+                    unknown_op.status_code = StatusCode::Unavailable;
+                    unknown_op.diagnostic =
+                        "Active configuration publication uncertain; restart required";
+                    unknown_pub = std::make_shared<task::PublishedTask>();
+                    unknown_pub->snapshot = success_pub->snapshot;
+                    unknown_pub->snapshot.execution_condition = ExecutionCondition::Protected;
+                    unknown_pub->snapshot.active_config_version.clear();
+                    unknown_pub->snapshot.name.clear();
+                    unknown_pub->snapshot.current_operation = unknown_op;
+                    unknown_pub->snapshot.freshness = SnapshotFreshness::NotObserved;
+                    unknown_pub->runtime.task_id = entry->id;
+                    unknown_pub->runtime.control_generation = op.control_generation;
+                    unknown_pub->runtime.snapshot_sequence = entry->snapshot_sequence;
+                    previous_watermarks = entry->retention_watermarks;
+                }
+                auto next_watermarks = retention_watermarks(
+                    entry->id, *next_config, owner->options->execution.get(), previous_watermarks);
+                if (std::chrono::steady_clock::now() >= maintenance_deadline) {
+                    finish_error(Status(
+                        StatusCode::DeadlineExceeded, "Configure expired before publication"));
+                    return;
+                }
+                auto persisted = owner->store->publish_update(prepared.value(), disposition);
+                const auto finished_at = task::control_wall_now();
+                std::lock_guard<std::mutex> lock(entry->control_mutex);
+                entry->configuring = false;
+                if (disposition == task::ConfigPublication::NotPublished) {
+                    reply->complete(
+                        persisted.ok() ? Status(StatusCode::Internal, {}) : persisted.status());
+                    return;
+                }
+                entry->control_generation = op.control_generation;
+                // No potentially allocating construction remains on the durable
+                // success path. Preserve any later publication watermark.
+                if (disposition == task::ConfigPublication::Durable && persisted.ok()) {
+                    for (auto& next : next_watermarks) {
+                        for (const auto& old : entry->retention_watermarks) {
+                            if (old.pipeline_id == next.pipeline_id) {
+                                next.recording_end_ns =
+                                    std::max(next.recording_end_ns, old.recording_end_ns);
+                            }
+                        }
+                    }
+                    op.terminal_at = finished_at;
+                    success_pub->snapshot.current_operation->terminal_at = finished_at;
+                    success_pub->snapshot.captured_at = finished_at;
+                    success_pub->runtime.captured_at = finished_at;
+                    success_pub->observed_at = std::chrono::steady_clock::now();
+                    next_history.update(op);
+                    entry->metadata = std::move(prepared.value().metadata);
+                    entry->config = std::move(next_config);
+                    entry->retention_watermarks = std::move(next_watermarks);
+                    entry->current_operation = std::move(op);
+                    entry->operations.swap(next_history);
+                    ++entry->snapshot_sequence;
+                    std::atomic_store(
+                        &entry->published,
+                        std::shared_ptr<const task::PublishedTask>(std::move(success_pub)));
+                    reply->complete(entry->current_operation->operation_id);
+                    return;
+                }
+
+                entry->config_authority = task::ConfigAuthority::Unknown;
+                entry->protected_state = true;
+                unknown_op.terminal_at = finished_at;
+                unknown_pub->snapshot.current_operation->terminal_at = finished_at;
+                unknown_pub->snapshot.captured_at = finished_at;
+                unknown_pub->runtime.captured_at = finished_at;
+                unknown_pub->observed_at = std::chrono::steady_clock::now();
+                next_history.update(unknown_op);
+                entry->current_operation = std::move(unknown_op);
+                entry->operations.swap(next_history);
+                ++entry->snapshot_sequence;
+                std::atomic_store(
+                    &entry->published,
+                    std::shared_ptr<const task::PublishedTask>(std::move(unknown_pub)));
+                reply->complete(
+                    Status(StatusCode::Unavailable, "Active configuration authority uncertain"));
             } catch (...) {
-                updated = Status(StatusCode::Internal, {});
+                std::lock_guard<std::mutex> lock(entry->control_mutex);
+                entry->configuring = false;
+                if (disposition != task::ConfigPublication::NotPublished) {
+                    // Even an unexpected failure must fence all subsequent
+                    // mutation and active-config reads.
+                    entry->config_authority = task::ConfigAuthority::Unknown;
+                    entry->protected_state = true;
+                }
+                reply->complete(Status(StatusCode::ResourceExhausted, {}));
             }
-            const auto finished_at = task::control_wall_now();
-            std::lock_guard<std::mutex> lock(entry->control_mutex);
-            entry->configuring = false;
-            if (!updated.ok()) {
-                reply->complete(updated.status());
-                return;
-            }
-            entry->metadata = std::move(updated.value().metadata);
-            entry->config =
-                std::make_shared<const TaskConfig>(std::move(updated.value().active_config));
-            entry->control_generation = op.control_generation;
-            op.state = OperationState::Succeeded;
-            op.terminal_at = finished_at;
-            op.status_code = StatusCode::Ok;
-            entry->current_operation = op;
-            (void)entry->operations.record(request.request_key, std::move(sig), op, finished_at);
-            owner->publish_locked(*entry);
-            reply->complete(op.operation_id);
         }
     };
 
@@ -511,6 +675,11 @@ Result<OperationId> TaskService::lifecycle(
         std::lock_guard<std::mutex> lock(entry->control_mutex);
         if (entry->retired) {
             return Status(StatusCode::NotFound, {});
+        }
+        if (entry->config_authority == task::ConfigAuthority::Unknown) {
+            return Status(
+                StatusCode::Unavailable,
+                "Active configuration authority is uncertain; restart required");
         }
         auto dup = entry->operations.find_request(request.request_key, sig, now);
         if (dup.ok()) {
@@ -710,6 +879,16 @@ Result<TaskSnapshot> TaskService::get_task(TaskId task_id) const {
         return Status(StatusCode::Unavailable, {});
     }
     auto snap = pub->snapshot;
+    {
+        std::lock_guard<std::mutex> lock(entry->control_mutex);
+        if (entry->config_authority == task::ConfigAuthority::Unknown) {
+            snap.execution_condition = ExecutionCondition::Protected;
+            snap.active_config_version.clear();
+            snap.name.clear();
+            snap.freshness = SnapshotFreshness::NotObserved;
+            return snap;
+        }
+    }
     if (snap.freshness != SnapshotFreshness::NotObserved) {
         auto age = std::chrono::duration_cast<std::chrono::nanoseconds>(
             std::chrono::steady_clock::now() - pub->observed_at);
@@ -761,11 +940,43 @@ Result<TaskConfig> TaskService::get_active_config(TaskId task_id) const {
     if (!entry) {
         return Status(StatusCode::NotFound, {});
     }
+    std::lock_guard<std::mutex> lock(entry->control_mutex);
     const auto pub = std::atomic_load(&entry->published);
-    if (!pub || !pub->config) {
+    if (entry->config_authority != task::ConfigAuthority::Known || !pub || !pub->config) {
         return Status(StatusCode::Unavailable, {});
     }
     return *pub->config;
+}
+
+Result<ActiveTaskConfigDocument> TaskService::get_active_config_document(TaskId task_id) const {
+    if (!uuid::nonzero(task_id.value)) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+    auto entry = state_->find(task_id);
+    if (!entry) {
+        return Status(StatusCode::NotFound, {});
+    }
+    try {
+        std::shared_ptr<const task::PublishedTask> pub;
+        {
+            std::lock_guard<std::mutex> lock(entry->control_mutex);
+            if (entry->config_authority != task::ConfigAuthority::Known) {
+                return Status(StatusCode::Unavailable, "Active configuration authority uncertain");
+            }
+            pub = std::atomic_load(&entry->published);
+        }
+        if (!pub || !pub->config) {
+            return Status(StatusCode::Unavailable, {});
+        }
+        auto encoded = task::encode_id_complete_config(*pub->config, state_->options->store.config);
+        if (!encoded.ok()) {
+            return encoded.status();
+        }
+        return ActiveTaskConfigDocument{
+            pub->snapshot.active_config_version, std::move(encoded.value())};
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
 }
 
 Result<TaskPage> TaskService::list_tasks(const PageRequest& request) const {

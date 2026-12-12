@@ -1,3 +1,5 @@
+#include <fstream>
+#include <iterator>
 #include "service_config.hpp"
 #include "daq/composition.hpp"
 #include "task/identity.hpp"
@@ -388,6 +390,105 @@ TEST_F(TaskServiceTest, ThrowingDataCallbacksCompleteResetAndRetire) {
     ASSERT_TRUE(retire.ok());
     check_failure(retire.value(), StatusCode::Internal);
     EXPECT_TRUE(service_->get_task(id.value()).ok());
+}
+
+TEST_F(TaskServiceTest, ActiveConfigUncertainRenameFencesReadsAndMutationsUntilRestart) {
+    using rodaq::persistence::FileStep;
+    int syncs = 0;
+    bool fail = false;
+    options_.file_faults = [&](FileStep step) {
+        return fail && step == FileStep::SyncDirectory && ++syncs == 2 ? EIO : 0;
+    };
+    open_service();
+    ASSERT_TRUE(service_);
+    auto id = service_->create_task(config_, {"create"});
+    ASSERT_TRUE(id.ok());
+    const auto old = service_->get_active_config_document(id.value());
+    ASSERT_TRUE(old.ok());
+    auto config = service_->get_active_config(id.value()).value();
+    config.name = "published-but-uncertain";
+    fail = true;
+    auto result = service_->configure(id.value(), config, {"configure"}, {true, 1});
+    fail = false;
+    EXPECT_EQ(result.status().code(), StatusCode::Unavailable);
+    EXPECT_EQ(syncs, 2);
+    EXPECT_EQ(service_->get_active_config(id.value()).status().code(), StatusCode::Unavailable);
+    EXPECT_EQ(
+        service_->get_active_config_document(id.value()).status().code(), StatusCode::Unavailable);
+    const auto snapshot = service_->get_task(id.value());
+    ASSERT_TRUE(snapshot.ok());
+    EXPECT_EQ(snapshot.value().execution_condition, rodaq::ExecutionCondition::Protected);
+    EXPECT_TRUE(snapshot.value().active_config_version.empty());
+    EXPECT_EQ(
+        service_->configure(id.value(), config, {"retry"}, {}).status().code(),
+        StatusCode::Unavailable);
+    EXPECT_EQ(service_->start(id.value(), {"start"}, {}).status().code(), StatusCode::Unavailable);
+    EXPECT_EQ(service_->reset(id.value(), {"reset"}, {}).status().code(), StatusCode::Unavailable);
+    EXPECT_EQ(
+        service_->retire(id.value(), {"retire"}, {}).status().code(), StatusCode::Unavailable);
+    restart();
+    auto current = service_->get_active_config_document(id.value());
+    ASSERT_TRUE(current.ok());
+    EXPECT_NE(current.value().config_version, old.value().config_version);
+    auto decoded = rodaq::parse_task_config(current.value().json);
+    ASSERT_TRUE(decoded.ok());
+    EXPECT_EQ(decoded.value().name, config.name);
+    EXPECT_EQ(decoded.value().pipelines[0].pipeline_id, config.pipelines[0].pipeline_id);
+    EXPECT_EQ(
+        decoded.value().pipelines[0].streams[0].stream_id,
+        config.pipelines[0].streams[0].stream_id);
+}
+
+TEST_F(TaskServiceTest, ActiveConfigDocumentUsesOneImmutableSnapshotDuringConfigure) {
+    using rodaq::persistence::FileStep;
+    std::promise<void> entered, release;
+    auto entered_future = entered.get_future();
+    auto release_future = release.get_future();
+    std::atomic<bool> block{false};
+    int syncs = 0;
+    options_.file_faults = [&](FileStep step) {
+        if (block && step == FileStep::SyncDirectory && ++syncs == 2) {
+            entered.set_value();
+            release_future.wait();
+        }
+        return 0;
+    };
+    open_service();
+    ASSERT_TRUE(service_);
+    auto id = service_->create_task(config_, {"create"});
+    ASSERT_TRUE(id.ok());
+    auto old = service_->get_active_config_document(id.value());
+    ASSERT_TRUE(old.ok());
+    auto config = service_->get_active_config(id.value()).value();
+    config.name = "next";
+    block = true;
+    auto update = std::async(std::launch::async, [&] {
+        return service_->configure(id.value(), config, {"configure"}, {true, 1});
+    });
+    const bool reached = entered_future.wait_for(2s) == std::future_status::ready;
+    EXPECT_TRUE(reached);
+    // Do not strand the persistence lane if a check fails.
+    auto during = service_->get_active_config_document(id.value());
+    release.set_value();
+    auto applied = update.get();
+    block = false;
+    ASSERT_TRUE(applied.ok()) << applied.status().message();
+    ASSERT_TRUE(during.ok());
+    EXPECT_EQ(during.value().config_version, old.value().config_version);
+    EXPECT_EQ(during.value().json, old.value().json);
+    auto now = service_->get_active_config_document(id.value());
+    ASSERT_TRUE(now.ok());
+    EXPECT_NE(now.value().config_version, old.value().config_version);
+    auto parsed = rodaq::parse_task_config(now.value().json);
+    ASSERT_TRUE(parsed.ok());
+    EXPECT_EQ(parsed.value().name, "next");
+    EXPECT_EQ(parsed.value().pipelines[0].pipeline_id, config.pipelines[0].pipeline_id);
+    EXPECT_EQ(
+        parsed.value().pipelines[0].streams[0].stream_id, config.pipelines[0].streams[0].stream_id);
+    const auto path = root_ / "state/tasks" / rodaq::to_string(id.value()) / "configs" /
+                      (now.value().config_version + ".json");
+    std::ifstream bytes(path, std::ios::binary);
+    EXPECT_EQ(now.value().json, std::string(std::istreambuf_iterator<char>(bytes), {}));
 }
 
 }  // namespace

@@ -81,6 +81,11 @@ Result<bool> PipelineController::rotation_due(std::uint64_t now_monotonic) const
         // No soft target: rotation is driven only by the hard/terminal/pending cut.
         return false;
     }
+    const auto observed = current->metadata.snapshot();
+    if (!current->effects_possible() || !observed.seal_ready ||
+        observed.first_failure_status != StatusCode::Ok || observed.accepted == 0) {
+        return false;
+    }
     const auto started = state_->segment_started_at.load();
     if (now_monotonic < started) {
         return false;
@@ -506,7 +511,7 @@ void PipelineController::State::add_segmentless(std::uint64_t records, std::uint
 }
 
 Result<std::optional<data::SealedSegment>> PipelineController::rotate(
-    std::uint64_t successor_segment_id, plugin::Deadline deadline) {
+    std::uint64_t successor_segment_id, plugin::Deadline deadline, RotationTrigger trigger) {
     PipelineControlCall call(state_->control);
     if (!call) {
         return Status(StatusCode::Conflict, {});
@@ -600,9 +605,36 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
             return aborted.ok() ? cut.status() : aborted.status();
         }
         const auto cut_watermark = output->instance->gate.accepted_records_locked();
+        bool defer_soft = false;
         {
             std::lock_guard<std::mutex> serial(output->mutex);
-            output->rotating = true;
+            const bool forced = output->writer && (output->writer->hard_envelope_reached() ||
+                                                   output->writer->has_pending_tail());
+            if (trigger == RotationTrigger::Scheduled && !forced) {
+                // Under Gate + Writer scheduling locks, no new Record can be
+                // admitted or native mutation scheduled before this cut.
+                // If any input remains, defer rather than force a soft seal.
+                const auto queue = output->instance->queue.snapshot();
+                const auto observed = old->metadata.snapshot();
+                defer_soft =
+                    output->scheduled || output->jobs != 0 || queue.queued_records != 0 ||
+                    queue.queued_controls != 0 || queue.reserved_slots != 0 ||
+                    queue.reserved_controls != 0 || queue.terminal_cut_queued ||
+                    !old->effects_possible() || !observed.seal_ready || observed.accepted == 0 ||
+                    observed.first_failure_status != StatusCode::Ok ||
+                    state_->options.definition.segment_policy.mode == SegmentMode::BoundaryOnly;
+            }
+            if (!defer_soft) {
+                output->rotating = true;
+            }
+        }
+        if (defer_soft) {
+            cut.value().unlock();
+            auto aborted = abort_unopened(successor, state_->options.volume);
+            return aborted.ok() ? Result<std::optional<data::SealedSegment>>(Status(
+                                      StatusCode::Unavailable,
+                                      "Soft rotation deferred until a trusted quiescent boundary"))
+                                : Result<std::optional<data::SealedSegment>>(aborted.status());
         }
         {
             std::lock_guard<std::mutex> slots(state_->segments);

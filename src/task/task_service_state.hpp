@@ -109,6 +109,8 @@ struct PipelineRetentionWatermark {
     bool verified{false};
 };
 
+enum class ConfigAuthority { Known, Unknown };
+
 struct TaskEntry {
     TaskId id;
     std::mutex control_mutex;
@@ -134,6 +136,7 @@ struct TaskEntry {
     bool retiring{false};
     bool retired{false};
     bool protected_state{false};
+    ConfigAuthority config_authority{ConfigAuthority::Known};
     DataImpact last_data_impact{DataImpact::None};
 
     explicit TaskEntry(HistoryPolicy history) : operations(history) {}

@@ -8,6 +8,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <utility>
 
 #include <rodaq/task/config.hpp>
 #include <rodaq/task/types.hpp>
@@ -55,6 +56,13 @@ public:
         WallTime now, std::optional<OperationId> supersede = {});
 
     bool update(const OperationSnapshot& updated) noexcept;
+    void swap(OperationRegistry& other) noexcept {
+        using std::swap;
+        swap(policy_, other.policy_);
+        swap(next_order_, other.next_order_);
+        entries_.swap(other.entries_);
+        swap(truncated_, other.truncated_);
+    }
     Result<OperationSnapshot> get(OperationId id, WallTime now) const;
     Result<OperationPage> list(TaskId task_id, const PageRequest& request, WallTime now) const;
 

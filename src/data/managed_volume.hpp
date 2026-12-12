@@ -53,6 +53,8 @@ public:
     const std::filesystem::path& data_directory() const noexcept;
     StatusCode protection() const noexcept;
     Result<void> verify() const;
+    // Startup-only, after global read-only preflight under both root leases.
+    Result<void> sync_authority() const;
     // Internal filesystem authority: resolve the Data parent beneath the
     // pinned Volume root and verify the captured mount/inode identity.
     Result<persistence::FileDescriptor> open_data_directory() const;

@@ -28,6 +28,7 @@ struct StartupScanReport {
 // 5. Parses each final <id>/manifest.json and verifies flat regular-file set
 //    and exact physical sizes. Invalid/corrupt final data remain in place
 //    for operator diagnostics and are excluded from the normal Catalog.
+Result<void> preflight_volume(const CatalogOptions& options);
 Result<StartupScanReport> scan_volume(const CatalogOptions& options);
 
 }  // namespace rodaq::data

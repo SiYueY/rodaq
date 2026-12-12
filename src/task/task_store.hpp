@@ -31,6 +31,8 @@ struct TaskMetadata {
     std::map<StreamId, std::string> known_streams;
 };
 
+enum class ConfigPublication { NotPublished, ActiveUnknown, Durable };
+
 struct LoadedTask {
     TaskMetadata metadata;
     TaskConfig active_config;
@@ -48,7 +50,10 @@ public:
         persistence::FileFaultHook faults = {});
 
     // Cleans stale *.tmp directories and loads all valid Tasks at startup.
-    Result<std::vector<LoadedTask>> load_all();
+    Result<std::vector<LoadedTask>> load_all(std::size_t max_tasks = 64);
+    static Result<void> preflight_existing(
+        const std::filesystem::path& tasks_root, const TaskStorePolicy& policy,
+        std::size_t max_tasks);
 
     // Prepare identities without I/O; the service prepares its initial snapshot
     // before publishing the immutable config and meta.json via atomic rename.
@@ -59,6 +64,10 @@ public:
 
     // Validates stream_id stability, assigns new IDs as needed, writes immutable
     // configs/<new-uuid>.json, and atomically updates meta.json.
+    Result<LoadedTask> prepare_update(const TaskMetadata& current, const TaskConfig& input) const;
+    Result<void> publish_update(const LoadedTask& prepared, ConfigPublication& disposition);
+    Result<LoadedTask> update_config(
+        const TaskMetadata& current, const TaskConfig& input, ConfigPublication& disposition);
     Result<LoadedTask> update_config(const TaskMetadata& current, const TaskConfig& input);
 
     // Atomically removes <task-id> by renaming <task-id> -> <task-id>.tmp and

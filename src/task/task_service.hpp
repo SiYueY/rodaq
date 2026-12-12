@@ -32,6 +32,7 @@ struct AllowedPlugin {
 struct ResourceProfileAdmission {
     std::string name;
     std::uint64_t max_segment_physical_bytes{0};
+    std::size_t max_streams{64};
 };
 
 struct RunPipeline {

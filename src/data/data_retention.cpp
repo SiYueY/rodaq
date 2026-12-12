@@ -150,9 +150,8 @@ Result<bool> DataCatalog::retry_pending_delete(
     {
         std::lock_guard<std::mutex> lock(state_->index);
         for (const auto& slot : state_->slots) {
-            if ((slot.deleting_pending || slot.delete_failure != StatusCode::Ok) && slot.entry &&
-                slot.entry->info.summary.task_id == task && slot.work == CatalogWork::None &&
-                now >= slot.delete_retry_after) {
+            if (slot.deleting_pending && slot.entry && slot.entry->info.summary.task_id == task &&
+                slot.work == CatalogWork::None && now >= slot.delete_retry_after) {
                 target = DataId{slot.segment_id};
                 break;
             }
@@ -174,11 +173,6 @@ Result<std::uint64_t> DataCatalog::recording_end(TaskId task) const {
 
 Result<std::uint64_t> DataCatalog::recording_end(TaskId task, PipelineId pipeline) const {
     return recording_end_impl(state_, task, pipeline);
-}
-
-Result<RetentionSelection> DataCatalog::select_retention(
-    TaskId task, const RetentionPolicy& policy, std::uint64_t committed_recording_floor_ns) const {
-    return select_retention_impl(state_, task, std::nullopt, policy, committed_recording_floor_ns);
 }
 
 Result<RetentionSelection> DataCatalog::select_retention(

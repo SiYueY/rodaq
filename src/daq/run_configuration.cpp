@@ -105,6 +105,14 @@ Result<task::RunInputs> resolve_run(
                 definition.output_root != options.settings.output_root) {
                 return Status(StatusCode::PermissionDenied, {});
             }
+            if (definition.streams.size() > profile->manifest.max_streams ||
+                definition.streams.size() > profile->manifest.max_descriptors ||
+                definition.streams.size() > profile->max_prepared_descriptors ||
+                (definition.segment_policy.targets.physical_bytes_enabled() &&
+                 definition.segment_policy.targets.physical_bytes_value() >
+                     profile->storage.max_segment_file_bytes)) {
+                return Status(StatusCode::InvalidArgument, "Pipeline exceeds effective profile");
+            }
             const auto format = std::find_if(
                 options.settings.storage.begin(), options.settings.storage.end(),
                 [&](const auto& value) {

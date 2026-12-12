@@ -147,6 +147,15 @@ Result<std::unique_ptr<Composition>> Composition::open(StartupOptions startup) {
              startup.mode != DeploymentOpenMode::Existing)) {
             return Status(StatusCode::InvalidArgument, {});
         }
+        if (startup.mode == DeploymentOpenMode::Initialize &&
+            (std::filesystem::symlink_status(startup.state_root).type() !=
+                 std::filesystem::file_type::directory ||
+             !std::filesystem::is_empty(startup.state_root) ||
+             std::filesystem::symlink_status(startup.volume_root).type() !=
+                 std::filesystem::file_type::directory ||
+             !std::filesystem::is_empty(startup.volume_root))) {
+            return Status(StatusCode::Conflict, "Initialize requires two empty roots");
+        }
         auto lease = acquire(startup.state_root, startup.mode);
         if (!lease.ok()) {
             return lease.status();

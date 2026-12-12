@@ -1030,6 +1030,92 @@ TEST_F(PipelineControllerTest, StorageUnknownFailurePreventsNormalDataCommit) {
     EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
 }
 
+TEST_F(PipelineControllerTest, EffectiveRotationPolicyDistinguishesSoftTargetAndHardEnvelope) {
+    // Each run uses a fresh immutable definition with a known finite input.
+    // The exact elapsed-time oracle does not depend on scheduler wall time.
+    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+        SCOPED_TRACE(scenario);
+        const auto release = root_ / ("policy-" + std::to_string(scenario) + ".release");
+        const unsigned count = scenario == 2 ? 2 : 1;
+        const std::string source =
+            R"({"mode":"scripted","streams":["first","second"],"record_limit":)" +
+            std::to_string(count) +
+            R"(,"period_us":1000,"payload_bytes":4,"script_release_path":")" + release.string() +
+            R"("})";
+        const std::uint64_t segment = 70 + 2 * scenario;
+        auto options = make_options(segment, 1, "{}", source);
+        if (scenario == 0) {
+            options.definition.segment_policy.mode = rodaq::SegmentMode::AutoRotation;
+            options.definition.segment_policy.targets =
+                rodaq::LimitTargets::duration(100ms).value();
+        } else {
+            options.definition.segment_policy.mode = rodaq::SegmentMode::BoundaryOnly;
+            options.definition.segment_policy.targets = {};
+        }
+        if (scenario == 2) {
+            options.envelope.max_segment_records = 1;
+        }
+        auto made = pipeline::PipelineController::create(std::move(options));
+        ASSERT_TRUE(made.ok());
+        auto controller = std::move(made.value());
+        auto prepared = controller->prepare(soon());
+        ASSERT_TRUE(prepared.ok());
+        pipeline::OpenAuthorization auth{
+            rodaq::test::manifest_identity().task_id,
+            1,
+            prepared.value().instance_id,
+            7,
+            prepared.value().prepared_monotonic,
+            prepared.value().prepared_monotonic,
+            0};
+        ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+        std::ofstream(release).put('1');
+        ASSERT_TRUE(wait_until([&] {
+            auto snap = controller->snapshot();
+            return snap.ok() && snap.value().records.consumed >= 1 &&
+                   snap.value().gate.accepted_records == count && snap.value().current_seal_ready;
+        }));
+        const auto snap = controller->snapshot().value();
+        const auto started = snap.segment_started_monotonic;
+        if (scenario == 0) {
+            EXPECT_FALSE(controller->rotation_due(started + 99000000).value());
+            EXPECT_TRUE(controller->rotation_due(started + 100000000).value());
+            EXPECT_TRUE(controller->rotation_due(started + 101000000).value());
+        } else if (scenario == 1) {
+            EXPECT_FALSE(controller->rotation_due(started + 100000000000ULL).value());
+        } else {
+            EXPECT_TRUE(wait_until([&] { return controller->rotation_due(started).value(); }))
+                << "BoundaryOnly must still cut at a hard input envelope";
+        }
+        if (scenario == 2) {
+            auto rotated = controller->rotate(
+                segment + 1, soon(), pipeline::PipelineController::RotationTrigger::Scheduled);
+            ASSERT_TRUE(rotated.ok()) << rotated.status().message();
+            ASSERT_TRUE(rotated.value());
+            const auto work = rotated.value()->work_id;
+            ASSERT_TRUE(catalog_->commit(std::move(*rotated.value())).ok());
+            ASSERT_TRUE(controller->acknowledge_data(work, segment).ok());
+            ASSERT_TRUE(wait_until([&] {
+                auto value = controller->snapshot();
+                return value.ok() && value.value().records.consumed == 2;
+            }));
+        }
+        ASSERT_TRUE(controller->close_admission(7).ok());
+        for (;;) {
+            auto drained = controller->drain(soon());
+            ASSERT_TRUE(drained.ok()) << drained.status().message();
+            if (!drained.value()) {
+                break;
+            }
+            const auto work = drained.value()->work_id;
+            const auto sid = drained.value()->manifest.identity.segment_id;
+            ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
+            ASSERT_TRUE(controller->acknowledge_data(work, sid).ok());
+        }
+        ASSERT_TRUE(controller->cleanup(soon()).ok());
+    }
+}
+
 }  // namespace
 
 TEST_F(PipelineControllerTest, TaskCloseTimeoutRetainsQueuedPipelineOwnership) {
@@ -1654,6 +1740,10 @@ TEST_F(PipelineControllerTest, BufferedStorageProducesOutputOnlyAtSeal) {
     EXPECT_EQ(before.value().current_output->output_units, 0U);
     EXPECT_GT(before.value().current_buffered_bytes, 0U);
     EXPECT_FALSE(before.value().current_has_output_data);
+    EXPECT_FALSE(before.value().current_seal_ready);
+    auto due = controller->rotation_due(std::numeric_limits<std::uint64_t>::max());
+    ASSERT_TRUE(due.ok());
+    EXPECT_FALSE(due.value()) << "elapsed soft target cannot authorize a buffered seal";
 
     ASSERT_TRUE(controller->close_admission(7).ok());
     auto drained = controller->drain(soon());

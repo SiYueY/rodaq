@@ -237,6 +237,7 @@ TEST_F(ManagedVolumeTest, VolumeMarkerContentDigestMatchesFixedVector) {
             root_ / ".rodaq", "volume.json", reordered, persistence::FilePublishMode::Create, 4096)
             .status.ok());
 
+    std::ofstream(root_ / ".rodaq/.volume.lock").close();
     const auto expected_id = data::parse_volume_id(kVolumeId).value();
     auto opened = ManagedVolume::open(root_, VolumeOpenMode::Existing, expected_id);
     ASSERT_TRUE(opened.ok()) << opened.status().message();

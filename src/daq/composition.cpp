@@ -476,6 +476,29 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
         catalog.durability = o.settings.durability;
         catalog.manifest = catalog_manifest_limits(o.settings);
         catalog.delete_faults = o.delete_faults;
+        const auto tasks_root = o.task_root / "tasks";
+        std::error_code root_error;
+        const auto root_status = std::filesystem::symlink_status(tasks_root, root_error);
+        if (root_error && root_error != std::errc::no_such_file_or_directory) {
+            return Status(StatusCode::Unavailable, "Cannot inspect Task root");
+        }
+        if (root_status.type() != std::filesystem::file_type::not_found) {
+            auto tasks_checked = task::TaskConfigStore::preflight_existing(
+                tasks_root, o.settings.tasks, o.settings.max_tasks);
+            if (!tasks_checked.ok()) {
+                return tasks_checked.status();
+            }
+        }
+        auto volume_checked = data::preflight_volume(catalog);
+        if (!volume_checked.ok()) {
+            return volume_checked.status();
+        }
+        // Both namespaces have passed the read-only preflight. Only now may
+        // recovery synchronize authority or remove staging/deleting objects.
+        auto synced = o.volume->sync_authority();
+        if (!synced.ok()) {
+            return synced.status();
+        }
         auto index = data::DataCatalog::create(std::move(catalog));
         if (!index.ok()) {
             return index.status();
@@ -514,7 +537,10 @@ Result<std::unique_ptr<Composition>> Composition::create(CompositionOptions opti
         service.output_roots = {o.settings.output_root};
         for (const auto& profile : o.settings.profiles) {
             service.resource_profiles.push_back(
-                {profile.name, profile.storage.max_segment_file_bytes});
+                {profile.name, profile.storage.max_segment_file_bytes,
+                 std::min<std::size_t>(
+                     {profile.manifest.max_streams, profile.manifest.max_descriptors,
+                      profile.max_prepared_descriptors})});
         }
         auto execution = std::make_shared<task::RunExecutionOptions>();
         execution->data.recording_end = [catalog = state->catalog](TaskId task) {

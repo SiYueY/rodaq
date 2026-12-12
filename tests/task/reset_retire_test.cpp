@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
 #include <string>
 #include <thread>
 #include <vector>
@@ -415,7 +417,7 @@ TEST_F(ResetRetireTest, UnattributedCorruptDataBlocksResetAndRetireWithoutDeleti
 
     const auto corrupt = root_ / "volume/.rodaq/data/42";
     ASSERT_TRUE(fs::create_directory(corrupt));
-    std::ofstream(corrupt / "manifest.json") << "{corrupt";
+    std::ofstream(corrupt / "manifest.json") << R"({"format_version":"4.0","invalid":true})";
     std::ofstream(corrupt / "data.mcap") << "preserve";
     opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Existing));
     ASSERT_TRUE(opened.ok()) << opened.status().message();
@@ -592,6 +594,114 @@ TEST_F(ResetRetireTest, FixedRequiredOptionalPrepareBarrierAllowsOptionalFailure
         ControlPrecondition{true, detail.value().control_generation});
     ASSERT_TRUE(stop_op.ok());
     ASSERT_EQ(wait_operation(task_id, stop_op.value()), OperationState::Succeeded);
+}
+
+TEST_F(ResetRetireTest, ExistingStartupPreflightsBothRootsBeforeAnyRecoveryMutation) {
+    auto opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Initialize));
+    ASSERT_TRUE(opened.ok()) << opened.status().message();
+    runtime_ = std::move(opened.value());
+    auto id = runtime_->tasks().create_task(make_task_config(), {"create"});
+    ASSERT_TRUE(id.ok());
+    auto doc = runtime_->tasks().get_active_config_document(id.value());
+    ASSERT_TRUE(doc.ok());
+    ASSERT_TRUE(runtime_->shutdown(std::chrono::steady_clock::now() + 5s).ok());
+    runtime_.reset();
+
+    const auto state = root_ / "state";
+    const auto volume = root_ / "volume";
+    const auto tasks = state / "service/tasks";
+    const auto data = volume / ".rodaq/data";
+    const auto config_dir = tasks / rodaq::to_string(id.value()) / "configs";
+    const auto active = config_dir / (doc.value().config_version + ".json");
+    const auto inactive = config_dir / "01234567-89ab-4cde-8fab-0123456789ab.json";
+    const auto state_tmp = tasks / "pending.tmp";
+    const auto volume_tmp = data / "81.tmp";
+    const auto deleting = data / "82.deleting";
+    for (const auto& path : {state_tmp, volume_tmp, deleting}) {
+        ASSERT_TRUE(fs::create_directory(path));
+        std::ofstream(path / "sentinel", std::ios::binary) << "preserve until global preflight";
+    }
+    auto read = [](const fs::path& path) {
+        std::ifstream bytes(path, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(bytes), {});
+    };
+    auto write = [](const fs::path& path, const std::string& bytes) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        out << bytes;
+    };
+    // Independent inventory includes every directory and file's exact bytes.
+    // No production parser or digest implementation is used as the oracle.
+    auto inventory = [&] {
+        std::map<std::string, std::pair<fs::file_type, std::string>> result;
+        for (const auto& root : {state, volume}) {
+            for (const auto& entry : fs::recursive_directory_iterator(root)) {
+                const auto type = entry.symlink_status().type();
+                result.emplace(
+                    entry.path().lexically_relative(root_).string(),
+                    std::make_pair(
+                        type, type == fs::file_type::regular ? read(entry.path()) : std::string{}));
+            }
+        }
+        return result;
+    };
+    auto reject_without_mutation = [&](StatusCode expected) {
+        const auto before = inventory();
+        auto rejected = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Existing));
+        EXPECT_FALSE(rejected.ok());
+        EXPECT_EQ(rejected.status().code(), expected) << rejected.status().message();
+        if (rejected.ok()) {
+            EXPECT_TRUE(rejected.value()->shutdown(std::chrono::steady_clock::now() + 5s).ok());
+        }
+        EXPECT_EQ(inventory(), before);
+    };
+
+    const auto original = read(active);
+    auto legacy = nlohmann::json::parse(original);
+    legacy["format_version"] = "1.0";
+    write(active, legacy.dump());
+    reject_without_mutation(StatusCode::Unavailable);
+    write(active, original);
+
+    write(inactive, legacy.dump());
+    reject_without_mutation(StatusCode::Unavailable);
+    ASSERT_TRUE(fs::remove(inactive));
+
+    const auto final = data / "83";
+    ASSERT_TRUE(fs::create_directory(final));
+    for (const auto* version : {"1.0", "2.0", "3.0"}) {
+        SCOPED_TRACE(version);
+        write(final / "manifest.json", nlohmann::json{{"format_version", version}}.dump());
+        reject_without_mutation(StatusCode::Unavailable);
+    }
+    write(final / "manifest.json", "unreadable format version");
+    reject_without_mutation(StatusCode::DataLoss);
+    ASSERT_TRUE(fs::remove(final / "manifest.json"));
+    ASSERT_TRUE(fs::remove(final));
+
+    const auto marker = volume / ".rodaq/volume.json";
+    const auto marker_bytes = read(marker);
+    auto old_marker = nlohmann::json::parse(marker_bytes);
+    old_marker["format_version"] = "2.0";
+    write(marker, old_marker.dump());
+    reject_without_mutation(StatusCode::Unavailable);
+    write(marker, marker_bytes);
+
+    for (const auto& lock : {state / ".daq.lock", volume / ".rodaq/.volume.lock"}) {
+        SCOPED_TRACE(lock.string());
+        const auto bytes = read(lock);
+        ASSERT_TRUE(fs::remove(lock));
+        reject_without_mutation(StatusCode::DataLoss);
+        write(lock, bytes);
+    }
+
+    // Successful recovery is allowed only after the same roots pass preflight.
+    opened = rodaq::DaqRuntime::open(make_options(rodaq::DaqOpenMode::Existing));
+    ASSERT_TRUE(opened.ok()) << opened.status().message();
+    runtime_ = std::move(opened.value());
+    EXPECT_FALSE(fs::exists(state_tmp));
+    EXPECT_FALSE(fs::exists(volume_tmp));
+    EXPECT_FALSE(fs::exists(deleting));
+    EXPECT_EQ(runtime_->tasks().get_active_config_document(id.value()).value().json, original);
 }
 
 }  // namespace

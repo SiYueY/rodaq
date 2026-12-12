@@ -90,10 +90,6 @@ public:
     Result<bool> retire_eligible(TaskId task) const;
     // Snapshot of currently visible final Data IDs belonging to task.
     Result<std::vector<DataId>> reset_targets(TaskId task) const;
-    // Selects the oldest eligible data violating the Task's current policy.
-    Result<RetentionSelection> select_retention(
-        TaskId task, const RetentionPolicy& policy,
-        std::uint64_t committed_recording_floor_ns = 0) const;
     // Per-(TaskId, PipelineId) retention selection (§7).
     Result<RetentionSelection> select_retention(
         TaskId task, PipelineId pipeline, const RetentionPolicy& policy,
@@ -102,6 +98,8 @@ public:
     Result<std::uint64_t> recording_end(TaskId task) const;
     // Rebuilds the per-(TaskId, PipelineId) retention baseline from verified final Data only.
     Result<std::uint64_t> recording_end(TaskId task, PipelineId pipeline) const;
+    // Resume physical cleanup only after an actual rename. A failed
+    // pre-rename candidate needs fresh authorization from the current policy.
     Result<bool> retry_pending_delete(
         TaskId task, std::chrono::steady_clock::time_point now,
         std::chrono::steady_clock::time_point deadline);

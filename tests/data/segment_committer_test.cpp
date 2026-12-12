@@ -423,7 +423,15 @@ TEST_F(SegmentCommitterTest, DeleteFailuresKeepChargesAndRetryUntilPhysicalSettl
             manifest_.identity.task_id, std::chrono::steady_clock::now() + 2s,
             std::chrono::steady_clock::now() + 2s);
         ASSERT_TRUE(retried.ok());
-        EXPECT_TRUE(retried.value());
+        if (step == data::DeleteStep::RenameToDeleting) {
+            // No background authorization survives a failed pre-rename attempt.
+            EXPECT_FALSE(retried.value());
+            EXPECT_TRUE(cat->get({7}).ok());
+            EXPECT_EQ(volume_capacity_->snapshot().actual_bytes, retained);
+            ASSERT_TRUE(cat->delete_data({7}, std::chrono::steady_clock::now() + 2s).ok());
+        } else {
+            EXPECT_TRUE(retried.value());
+        }
         EXPECT_EQ(volume_capacity_->snapshot().actual_bytes, 0u);
         EXPECT_EQ(cat->snapshot().pending_deletes, 0u);
         EXPECT_EQ(cat->snapshot().delete_failure, StatusCode::Ok);
@@ -457,13 +465,15 @@ TEST_F(SegmentCommitterTest, RetentionUsesTaskTimelineInsteadOfCommitWallClock) 
     rodaq::RetentionPolicy policy;
     policy.mode = rodaq::RetentionMode::Rolling;
     policy.targets = rodaq::LimitTargets::physical_bytes(1).value();
-    auto selected = cat->select_retention(manifest_.identity.task_id, policy);
+    auto selected =
+        cat->select_retention(manifest_.identity.task_id, manifest_.identity.pipeline_id, policy);
     ASSERT_TRUE(selected.ok());
     ASSERT_TRUE(selected.value().candidate);
     EXPECT_EQ(selected.value().candidate->value, 7u);
     EXPECT_EQ(cat->recording_end(manifest_.identity.task_id).value(), 400000000u);
     policy.targets = rodaq::LimitTargets::both(500ms, 1).value();
-    selected = cat->select_retention(manifest_.identity.task_id, policy);
+    selected =
+        cat->select_retention(manifest_.identity.task_id, manifest_.identity.pipeline_id, policy);
     ASSERT_TRUE(selected.ok());
     EXPECT_FALSE(selected.value().candidate);
     EXPECT_FALSE(selected.value().byte_target_satisfied);
@@ -499,7 +509,8 @@ TEST_F(SegmentCommitterTest, StartupScanCleansTmpAndDeletingSkipsCorruptAndRebui
     fs::create_directory(volume_->data_directory() / "9.deleting");
     std::ofstream(volume_->data_directory() / "9.deleting/old.mcap") << "del";
     fs::create_directory(volume_->data_directory() / "10");
-    std::ofstream(volume_->data_directory() / "10/manifest.json") << "{corrupt";
+    std::ofstream(volume_->data_directory() / "10/manifest.json")
+        << R"({"format_version":"4.0","invalid":true})";
 
     auto fresh_cap = std::make_shared<data::VolumeCapacity>(
         data::VolumeCapacity::create({1000000, 1000000, 0, 100, 16, 16, 32}).value());
@@ -564,7 +575,11 @@ TEST_F(SegmentCommitterTest, RuntimeCorruptDataBlocksItsTaskResetAndRetire) {
     rolling.mode = rodaq::RetentionMode::Rolling;
     rolling.targets = rodaq::LimitTargets::physical_bytes(1).value();
     EXPECT_EQ(
-        cat.value()->select_retention(task, rolling).status().code(), StatusCode::Unavailable);
+        cat.value()
+            ->select_retention(task, manifest_.identity.pipeline_id, rolling)
+            .status()
+            .code(),
+        StatusCode::Unavailable);
     EXPECT_EQ(fs::file_size(final_dir() / "data.mcap"), 10U);
 }
 
@@ -582,7 +597,8 @@ TEST_F(SegmentCommitterTest, StartupScanExceedingMaxDataFailsClosed) {
     EXPECT_FALSE(data::DataCatalog::create(opts).ok());
 
     fs::create_directory(volume_->data_directory() / "11");
-    std::ofstream(volume_->data_directory() / "11/manifest.json") << "{corrupt";
+    std::ofstream(volume_->data_directory() / "11/manifest.json")
+        << R"({"format_version":"4.0","invalid":true})";
     opts.max_data = 1;
     auto catalog = data::DataCatalog::create(opts);
     ASSERT_TRUE(catalog.ok());
@@ -898,7 +914,10 @@ TEST_F(SegmentCommitterTest, PublishedButParentSyncFailedRetainsActualChargeAndR
     policy.mode = rodaq::RetentionMode::Rolling;
     policy.targets = rodaq::LimitTargets::physical_bytes(1).value();
     EXPECT_EQ(
-        cat.value()->select_retention(manifest_.identity.task_id, policy).status().code(),
+        cat.value()
+            ->select_retention(manifest_.identity.task_id, manifest_.identity.pipeline_id, policy)
+            .status()
+            .code(),
         StatusCode::Unavailable);
 
     auto fresh_cap = std::make_shared<data::VolumeCapacity>(
@@ -1034,6 +1053,58 @@ TEST_F(SegmentCommitterTest, UnprovedPhysicalRemovalRetainsPendingCharge) {
     EXPECT_EQ(cat.value()->snapshot().pending_deletes, 1U);
     EXPECT_EQ(volume_capacity_->snapshot().actual_bytes, retained);
     EXPECT_EQ(volume_capacity_->snapshot().data_slots, 1U);
+}
+
+TEST_F(SegmentCommitterTest, PipelineRetentionCannotSelectOtherScopesOrTouchingBoundary) {
+    auto cat = catalog().value();
+    struct Fixture {
+        std::uint64_t segment;
+        rodaq::PipelineId pipeline;
+        std::uint64_t end_ms;
+    };
+    // A: KeepAll; B: Rolling; C: removed Pipeline. Only B's 79ms
+    // segment is strictly before the 80ms protected left boundary.
+    for (const auto fixture :
+         {Fixture{7, 1, 10}, Fixture{8, 2, 79}, Fixture{9, 2, 80}, Fixture{10, 2, 81},
+          Fixture{11, 2, 100}, Fixture{12, 3, 5}}) {
+        auto directory = staging_;
+        if (fixture.segment != 7) {
+            auto staged = volume_->create_staging(fixture.segment);
+            ASSERT_TRUE(staged.ok());
+            directory = staged.value();
+        }
+        std::ofstream(directory / "data.mcap", std::ios::binary) << "abc";
+        manifest_.identity.segment_id = fixture.segment;
+        manifest_.identity.pipeline_id = fixture.pipeline;
+        manifest_.recording_begin_ns = (fixture.end_ms - 1) * 1000000;
+        manifest_.recording_end_ns = fixture.end_ms * 1000000;
+        auto input = handoff();
+        ASSERT_TRUE(input.ok());
+        ASSERT_TRUE(cat->commit(std::move(input.value())).ok());
+    }
+    const auto task = manifest_.identity.task_id;
+    rodaq::RetentionPolicy rolling;
+    rolling.mode = rodaq::RetentionMode::Rolling;
+    rolling.targets = rodaq::LimitTargets::both(20ms, 1).value();
+    auto selected = cat->select_retention(task, 2, rolling);
+    ASSERT_TRUE(selected.ok());
+    ASSERT_TRUE(selected.value().candidate);
+    EXPECT_EQ(selected.value().candidate->value, 8U);
+    ASSERT_TRUE(cat->delete_data({8}, std::chrono::steady_clock::now() + 2s).ok());
+    selected = cat->select_retention(task, 2, rolling);
+    ASSERT_TRUE(selected.ok());
+    EXPECT_FALSE(selected.value().candidate);
+    EXPECT_FALSE(selected.value().byte_target_satisfied);
+    rodaq::RetentionPolicy keep_all;
+    auto kept = cat->select_retention(task, 1, keep_all);
+    ASSERT_TRUE(kept.ok());
+    EXPECT_FALSE(kept.value().candidate);
+    for (auto id : {7U, 9U, 10U, 11U, 12U}) {
+        EXPECT_TRUE(cat->get({id}).ok());
+    }
+    EXPECT_EQ(cat->recording_end(task, 1).value(), 10000000U);
+    EXPECT_EQ(cat->recording_end(task, 2).value(), 100000000U);
+    EXPECT_EQ(cat->recording_end(task, 3).value(), 5000000U);
 }
 
 }  // namespace

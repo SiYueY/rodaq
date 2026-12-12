@@ -329,7 +329,9 @@ Result<std::shared_ptr<ManagedVolume>> ManagedVolume::open(
             return Status(StatusCode::DataLoss, {});
         }
         state->lease = openat(
-            metadata.get(), ".volume.lock", O_RDWR | O_CREAT | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC,
+            metadata.get(), ".volume.lock",
+            O_RDWR | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC |
+                (mode == VolumeOpenMode::Initialize ? O_CREAT : 0),
             0600);
         struct stat info {};
         if (state->lease < 0 || fstat(state->lease, &info) != 0 || !S_ISREG(info.st_mode) ||
@@ -393,22 +395,26 @@ Result<std::shared_ptr<ManagedVolume>> ManagedVolume::open(
             return Status(StatusCode::Conflict, {});
         }
         state->marker = std::move(marker.value());
-        auto synced = persistence::sync_file(state->metadata, "volume.json", state->faults);
-        if (!synced.ok()) {
-            return synced.status();
+        if (mode == VolumeOpenMode::Initialize) {
+            auto synced = persistence::sync_file(state->metadata, "volume.json", state->faults);
+            if (!synced.ok()) {
+                return synced.status();
+            }
+            synced = persistence::sync_directory(state->metadata, state->faults);
+            if (!synced.ok()) {
+                return synced.status();
+            }
+            synced = persistence::sync_directory(state->root, state->faults);
+            if (!synced.ok()) {
+                return synced.status();
+            }
+            synced = prepare_directory(state->metadata, "data", state->faults);
+            if (!synced.ok()) {
+                return synced.status();
+            }
         }
-        synced = persistence::sync_directory(state->metadata, state->faults);
-        if (!synced.ok()) {
-            return synced.status();
-        }
-        synced = persistence::sync_directory(state->root, state->faults);
-        if (!synced.ok()) {
-            return synced.status();
-        }
-        synced = prepare_directory(state->metadata, "data", state->faults);
-        if (!synced.ok()) {
-            return synced.status();
-        }
+        // Existing roots are read-only until Composition has checked both
+        // configuration and Manifest versions under their namespace leases.
         std::size_t index = 0;
         for (const auto& path : {state->metadata, state->data}) {
             auto captured = directory_identity(path);
@@ -428,6 +434,24 @@ Result<std::shared_ptr<ManagedVolume>> ManagedVolume::open(
     } catch (const std::filesystem::filesystem_error&) {
         return Status(StatusCode::Unavailable, {});
     }
+}
+
+Result<void> ManagedVolume::sync_authority() const {
+    auto verified = verify();
+    if (!verified.ok()) {
+        return verified;
+    }
+    auto synced = persistence::sync_file(state_->metadata, "volume.json", state_->faults);
+    if (!synced.ok()) {
+        return synced;
+    }
+    for (const auto& directory : {state_->data, state_->metadata, state_->root}) {
+        synced = persistence::sync_directory(directory, state_->faults);
+        if (!synced.ok()) {
+            return synced;
+        }
+    }
+    return verify();
 }
 
 VolumeId ManagedVolume::identity() const noexcept { return state_->marker.id; }

@@ -49,6 +49,11 @@ struct TaskSummary {
     std::uint64_t total_streams{0};
 };
 
+struct ActiveTaskConfigDocument {
+    std::string config_version;
+    std::string json;
+};
+
 struct TaskPage {
     std::vector<TaskSummary> items;
     bool has_more{false};
@@ -81,6 +86,7 @@ public:
     RODAQ_API Result<TaskSnapshot> get_task(TaskId task_id) const;
     RODAQ_API Result<TaskRuntimeSnapshot> get_runtime_snapshot(TaskId task_id) const;
     RODAQ_API Result<TaskConfig> get_active_config(TaskId task_id) const;
+    RODAQ_API Result<ActiveTaskConfigDocument> get_active_config_document(TaskId task_id) const;
     RODAQ_API Result<TaskPage> list_tasks(const PageRequest& request) const;
     RODAQ_API Result<OperationSnapshot> get_operation(
         TaskId task_id, OperationId operation_id) const;

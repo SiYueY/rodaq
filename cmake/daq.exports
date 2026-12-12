@@ -45,6 +45,7 @@
     _ZNK5rodaq11TaskService13get_operationENS_6TaskIdENS_11OperationIdE; # rodaq::TaskService::get_operation(rodaq::TaskId, rodaq::OperationId) const
     _ZNK5rodaq11TaskService15list_operationsENS_6TaskIdERKNS_11PageRequestE; # rodaq::TaskService::list_operations(rodaq::TaskId, rodaq::PageRequest const&) const
     _ZNK5rodaq11TaskService17get_active_configENS_6TaskIdE; # rodaq::TaskService::get_active_config(rodaq::TaskId) const
+    _ZNK5rodaq11TaskService26get_active_config_documentENS_6TaskIdE; # rodaq::TaskService::get_active_config_document(rodaq::TaskId) const
     _ZNK5rodaq11TaskService20get_runtime_snapshotENS_6TaskIdE; # rodaq::TaskService::get_runtime_snapshot(rodaq::TaskId) const
     _ZNK5rodaq11TaskService8get_taskENS_6TaskIdE; # rodaq::TaskService::get_task(rodaq::TaskId) const
     _ZNK5rodaq13SystemService12capabilitiesEv; # rodaq::SystemService::capabilities() const

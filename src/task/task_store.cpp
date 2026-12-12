@@ -21,6 +21,7 @@
 #include "../persistence/decimal.hpp"
 #include "../persistence/file_descriptor.hpp"
 #include "../persistence/json.hpp"
+#include "../persistence/safe_tree.hpp"
 #include "../uuid.hpp"
 #include "config.hpp"
 #include "identity.hpp"
@@ -176,7 +177,8 @@ Result<TaskMetadata> decode_metadata(std::string_view encoded, TaskId expected_t
 }
 
 Result<TaskConfig> materialize_ids(
-    const TaskConfig& input, TaskMetadata& meta, const TaskConfigLimits& limits, bool is_create) {
+    const TaskConfig& input, TaskMetadata& meta, const TaskConfigLimits& limits,
+    const TaskConfig* active) {
     auto valid = validate_task_config(input, limits, false);
     if (!valid.ok()) {
         return valid.status();
@@ -185,18 +187,23 @@ Result<TaskConfig> materialize_ids(
     std::set<PipelineId> used_pipelines;
     std::set<StreamId> used_streams;
     for (auto& pipe : out.pipelines) {
+        const PipelineConfig* previous = nullptr;
         if (pipe.pipeline_id == 0) {
             if (meta.next_pipeline_id == std::numeric_limits<std::uint64_t>::max()) {
                 return Status(StatusCode::ResourceExhausted, {});
             }
             pipe.pipeline_id = meta.next_pipeline_id++;
         } else {
-            if (is_create) {
+            if (!active) {
                 return Status(StatusCode::InvalidArgument, "Create must not supply pipeline_id");
             }
-            if (pipe.pipeline_id >= meta.next_pipeline_id) {
-                return Status(StatusCode::InvalidArgument, "Unknown pipeline_id");
+            const auto found = std::find_if(
+                active->pipelines.begin(), active->pipelines.end(),
+                [&](const auto& old) { return old.pipeline_id == pipe.pipeline_id; });
+            if (found == active->pipelines.end() || pipe.pipeline_id >= meta.next_pipeline_id) {
+                return Status(StatusCode::InvalidArgument, "Pipeline ID is not active");
             }
+            previous = &*found;
         }
         if (!used_pipelines.insert(pipe.pipeline_id).second) {
             return Status(StatusCode::InvalidArgument, "Duplicate pipeline_id");
@@ -209,8 +216,14 @@ Result<TaskConfig> materialize_ids(
                 stream.stream_id = meta.next_stream_id++;
                 meta.known_streams[stream.stream_id] = stream.stream_key;
             } else {
-                if (is_create) {
-                    return Status(StatusCode::InvalidArgument, "Create must not supply stream_id");
+                if (!previous ||
+                    std::none_of(
+                        previous->streams.begin(), previous->streams.end(), [&](const auto& old) {
+                            return old.stream_id == stream.stream_id &&
+                                   old.stream_key == stream.stream_key;
+                        })) {
+                    return Status(
+                        StatusCode::InvalidArgument, "Stream ID is not active in this Pipeline");
                 }
                 const auto it = meta.known_streams.find(stream.stream_id);
                 if (it == meta.known_streams.end()) {
@@ -232,6 +245,158 @@ Result<TaskConfig> materialize_ids(
         return verified.status();
     }
     return out;
+}
+
+Result<std::vector<std::string>> directory_names(int fd, std::size_t maximum) {
+    FileDescriptor dup_fd(openat(fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
+    if (dup_fd.get() < 0) {
+        return Status(StatusCode::Unavailable, {});
+    }
+    const auto close_dir = [](DIR* d) noexcept { (void)closedir(d); };
+    std::unique_ptr<DIR, decltype(close_dir)> entries(fdopendir(dup_fd.get()), close_dir);
+    if (!entries) {
+        return Status(StatusCode::Unavailable, {});
+    }
+    (void)dup_fd.release();
+    std::vector<std::string> names;
+    errno = 0;
+    while (const auto* item = readdir(entries.get())) {
+        const std::string_view name(item->d_name);
+        if (name == "." || name == "..") {
+            continue;
+        }
+        if (names.size() >= maximum) {
+            return Status(StatusCode::ResourceExhausted, "Task directory entry limit exceeded");
+        }
+        names.emplace_back(name);
+        errno = 0;
+    }
+    if (errno != 0) {
+        return Status(StatusCode::Unavailable, {});
+    }
+    std::sort(names.begin(), names.end());
+    return names;
+}
+
+// Resolve reads through an already verified directory descriptor. The final
+// component "." lets read_file retain its O_NOFOLLOW directory check.
+std::filesystem::path anchored_path(int fd) {
+    return std::filesystem::path("/proc/self/fd") / std::to_string(fd) / ".";
+}
+
+Result<TaskConfig> read_revision(
+    int configs_fd, const std::string& name, const TaskConfigLimits& limits) {
+    auto bytes = persistence::read_file(anchored_path(configs_fd), name, limits.max_config_bytes);
+    if (!bytes.ok()) {
+        return bytes.status();
+    }
+    auto document = persistence::parse_json(bytes.value(), {limits.max_config_bytes, 64});
+    if (!document.ok() || !document.value().is_object() ||
+        !document.value().contains("format_version") ||
+        !document.value()["format_version"].is_string()) {
+        return Status(StatusCode::DataLoss, "Invalid Task configuration revision");
+    }
+    if (document.value()["format_version"] != "2.0") {
+        return Status(
+            StatusCode::Unavailable,
+            "Incompatible Task configuration; select a new root or back up and re-initialize");
+    }
+    auto config = parse_task_config(bytes.value(), limits);
+    if (!config.ok() || !validate_task_config(config.value(), limits, true).ok()) {
+        return Status(StatusCode::DataLoss, "Invalid ID-complete Task configuration");
+    }
+    return config;
+}
+
+Result<LoadedTask> read_task(
+    int parent_fd, const std::string& name, TaskId id, const TaskStorePolicy& policy,
+    std::size_t* revision_count = nullptr) {
+    auto task_dir = persistence::open_beneath_dir(parent_fd, name, 1);
+    if (!task_dir.ok()) {
+        return task_dir.status();
+    }
+    auto bytes =
+        persistence::read_file(anchored_path(task_dir.value().get()), "meta.json", kMaxMetaBytes);
+    if (!bytes.ok()) {
+        return bytes.status();
+    }
+    auto meta = decode_metadata(bytes.value(), id);
+    if (!meta.ok()) {
+        return meta.status();
+    }
+    auto configs = persistence::open_beneath_dir(task_dir.value().get(), "configs", 1);
+    if (!configs.ok()) {
+        return configs.status();
+    }
+    auto names = directory_names(configs.value().get(), policy.max_config_versions * 2 + 16);
+    if (!names.ok()) {
+        return names.status();
+    }
+    TaskConfig active;
+    bool found_active = false;
+    std::size_t revisions = 0;
+    for (const auto& revision : names.value()) {
+        if (!ends_with(revision, ".json") ||
+            !uuid::parse(std::string_view(revision).substr(0, revision.size() - 5)).ok()) {
+            continue;
+        }
+        if (++revisions > policy.max_config_versions) {
+            return Status(
+                StatusCode::ResourceExhausted, "Stored configuration revision limit exceeded");
+        }
+        auto config = read_revision(configs.value().get(), revision, policy.config);
+        if (!config.ok()) {
+            return config.status();
+        }
+        if (revision == meta.value().active_config_version + ".json") {
+            active = std::move(config.value());
+            found_active = true;
+        }
+    }
+    if (!found_active) {
+        return Status(StatusCode::DataLoss, "Active configuration revision is missing");
+    }
+    for (const auto& [id, key] : meta.value().known_streams) {
+        if (id >= meta.value().next_stream_id || key.empty()) {
+            return Status(StatusCode::DataLoss, "Invalid stored stream identity counter");
+        }
+    }
+    for (const auto& pipe : active.pipelines) {
+        if (pipe.pipeline_id >= meta.value().next_pipeline_id) {
+            return Status(StatusCode::DataLoss, "Invalid stored pipeline identity counter");
+        }
+        for (const auto& stream : pipe.streams) {
+            const auto known = meta.value().known_streams.find(stream.stream_id);
+            if (known == meta.value().known_streams.end() || known->second != stream.stream_key) {
+                return Status(StatusCode::DataLoss, "Invalid stored stream identity");
+            }
+        }
+    }
+    if (revision_count) {
+        *revision_count = revisions;
+    }
+    return LoadedTask{std::move(meta.value()), std::move(active)};
+}
+
+Result<std::vector<LoadedTask>> read_tasks(
+    int parent, const std::vector<std::string>& names, const TaskStorePolicy& policy,
+    std::size_t max_tasks) {
+    std::vector<LoadedTask> loaded;
+    for (const auto& name : names) {
+        auto id = parse_task_id(name);
+        if (!id.ok()) {
+            continue;
+        }
+        if (loaded.size() >= max_tasks) {
+            return Status(StatusCode::ResourceExhausted, "Stored tasks exceed max_tasks");
+        }
+        auto task = read_task(parent, name, id.value(), policy);
+        if (!task.ok()) {
+            return task.status();
+        }
+        loaded.push_back(std::move(task.value()));
+    }
+    return loaded;
 }
 
 }  // namespace
@@ -267,90 +432,76 @@ Result<TaskConfigStore> TaskConfigStore::open(
     return TaskConfigStore(tasks_root, policy, std::move(faults));
 }
 
-Result<std::vector<LoadedTask>> TaskConfigStore::load_all() {
+Result<void> TaskConfigStore::preflight_existing(
+    const std::filesystem::path& tasks_root, const TaskStorePolicy& policy, std::size_t max_tasks) {
+    if (max_tasks == 0 || max_tasks > 64 || policy.max_config_versions == 0 ||
+        policy.max_config_versions > 4096) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+    try {
+        FileDescriptor parent(
+            ::open(tasks_root.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (parent.get() < 0) {
+            return Status(StatusCode::Unavailable, "Task root is not available");
+        }
+        auto names = directory_names(parent.get(), max_tasks * 2 + 16);
+        if (!names.ok()) {
+            return names.status();
+        }
+        auto loaded = read_tasks(parent.get(), names.value(), policy, max_tasks);
+        return loaded.ok() ? Result<void>{} : Result<void>(loaded.status());
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+}
+
+Result<std::vector<LoadedTask>> TaskConfigStore::load_all(std::size_t max_tasks) {
     try {
         FileDescriptor parent(
             ::open(root_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
         if (parent.get() < 0) {
             return Status(StatusCode::Unavailable, {});
         }
-        FileDescriptor dup_fd(openat(parent.get(), ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC));
-        if (dup_fd.get() < 0) {
-            return Status(StatusCode::Unavailable, {});
+        auto names = directory_names(parent.get(), max_tasks * 2 + 16);
+        if (!names.ok()) {
+            return names.status();
         }
-        const auto close_dir = [](DIR* d) noexcept { (void)closedir(d); };
-        std::unique_ptr<DIR, decltype(close_dir)> entries(fdopendir(dup_fd.get()), close_dir);
-        if (!entries) {
-            return Status(StatusCode::Unavailable, {});
+        auto loaded = read_tasks(parent.get(), names.value(), policy_, max_tasks);
+        if (!loaded.ok()) {
+            return loaded.status();
         }
-        (void)dup_fd.release();
-        std::vector<std::string> names;
-        errno = 0;
-        while (const auto* item = readdir(entries.get())) {
-            const std::string_view name(item->d_name);
-            if (name == "." || name == "..") {
-                continue;
+        for (const auto& item : loaded.value()) {
+            const auto directory = root_ / to_string(item.metadata.task_id);
+            auto synced = persistence::sync_file(
+                directory / "configs", item.metadata.active_config_version + ".json", faults_);
+            if (!synced.ok()) {
+                return synced.status();
             }
-            names.emplace_back(name);
-            errno = 0;
+            synced = persistence::sync_directory(directory / "configs", faults_);
+            if (!synced.ok()) {
+                return synced.status();
+            }
+            synced = persistence::sync_file(directory, "meta.json", faults_);
+            if (!synced.ok()) {
+                return synced.status();
+            }
+            synced = persistence::sync_directory(directory, faults_);
+            if (!synced.ok()) {
+                return synced.status();
+            }
         }
-        if (errno != 0) {
-            return Status(StatusCode::Unavailable, {});
-        }
-        entries.reset();
-        std::sort(names.begin(), names.end());
-
-        std::vector<LoadedTask> loaded;
         bool modified = false;
-        for (const auto& name : names) {
-            if (ends_with(name, ".tmp")) {
-                std::uint32_t remaining = kMaxCleanupEntries;
-                auto removed =
-                    remove_tree_bounded(parent.get(), name.c_str(), kMaxCleanupDepth, remaining);
-                if (!removed.ok()) {
-                    logging::write(
-                        logging::Level::Warning, {},
-                        "Startup failed to remove stale task tmp directory: " + name);
-                } else {
-                    modified = true;
-                }
+        for (const auto& name : names.value()) {
+            if (!ends_with(name, ".tmp")) {
                 continue;
             }
-            auto task_id = parse_task_id(name);
-            if (!task_id.ok()) {
-                logging::write(
-                    logging::Level::Warning, {}, "Startup ignored non-task entry: " + name);
-                continue;
+            std::uint32_t remaining = kMaxCleanupEntries;
+            auto removed =
+                remove_tree_bounded(parent.get(), name.c_str(), kMaxCleanupDepth, remaining);
+            if (!removed.ok()) {
+                return removed.status();
             }
-            const auto task_dir = root_ / name;
-            auto meta_bytes = persistence::read_file(task_dir, "meta.json", kMaxMetaBytes);
-            if (!meta_bytes.ok()) {
-                logging::write(
-                    logging::Level::Warning, {}, "Startup skipped unreadable task: " + name);
-                continue;
-            }
-            auto meta = decode_metadata(meta_bytes.value(), task_id.value());
-            if (!meta.ok()) {
-                logging::write(
-                    logging::Level::Warning, {}, "Startup skipped corrupt task meta: " + name);
-                continue;
-            }
-            auto cfg_bytes = persistence::read_file(
-                task_dir / "configs", meta.value().active_config_version + ".json",
-                policy_.config.max_config_bytes);
-            if (!cfg_bytes.ok()) {
-                logging::write(
-                    logging::Level::Warning, {},
-                    "Startup skipped task with missing config: " + name);
-                continue;
-            }
-            auto cfg = parse_task_config(cfg_bytes.value(), policy_.config);
-            if (!cfg.ok() || !validate_task_config(cfg.value(), policy_.config, true).ok()) {
-                logging::write(
-                    logging::Level::Warning, {}, "Startup skipped corrupt task config: " + name);
-                continue;
-            }
-            loaded.push_back(LoadedTask{std::move(meta.value()), std::move(cfg.value())});
+            modified = true;
         }
         if (modified && ::fsync(parent.get()) != 0) {
             return Status(StatusCode::Unavailable, {});
@@ -368,7 +519,7 @@ Result<LoadedTask> TaskConfigStore::prepare_create(TaskId task_id, const TaskCon
     try {
         TaskMetadata meta;
         meta.task_id = task_id;
-        auto materialized = materialize_ids(input, meta, policy_.config, true);
+        auto materialized = materialize_ids(input, meta, policy_.config, nullptr);
         if (!materialized.ok()) {
             return materialized.status();
         }
@@ -481,11 +632,33 @@ Result<LoadedTask> TaskConfigStore::create_task(TaskId task_id, const TaskConfig
     return std::move(prepared).value();
 }
 
-Result<LoadedTask> TaskConfigStore::update_config(
-    const TaskMetadata& current, const TaskConfig& input) {
+Result<LoadedTask> TaskConfigStore::prepare_update(
+    const TaskMetadata& current, const TaskConfig& input) const {
     try {
+        FileDescriptor parent(
+            ::open(root_.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
+        if (parent.get() < 0) {
+            return Status(StatusCode::Unavailable, {});
+        }
+        std::size_t revision_count = 0;
+        auto stored = read_task(
+            parent.get(), to_string(current.task_id), current.task_id, policy_, &revision_count);
+        if (!stored.ok()) {
+            return stored.status();
+        }
+        const auto& actual = stored.value().metadata;
+        if (actual.active_config_version != current.active_config_version ||
+            actual.next_pipeline_id != current.next_pipeline_id ||
+            actual.next_stream_id != current.next_stream_id ||
+            actual.known_streams != current.known_streams) {
+            return Status(StatusCode::Unavailable, "Task configuration authority changed");
+        }
+        if (revision_count >= policy_.max_config_versions) {
+            return Status(StatusCode::ResourceExhausted, "Configuration revision limit reached");
+        }
         TaskMetadata next = current;
-        auto materialized = materialize_ids(input, next, policy_.config, false);
+        auto materialized =
+            materialize_ids(input, next, policy_.config, &stored.value().active_config);
         if (!materialized.ok()) {
             return materialized.status();
         }
@@ -494,7 +667,18 @@ Result<LoadedTask> TaskConfigStore::update_config(
             return version.status();
         }
         next.active_config_version = std::move(version.value());
-        auto encoded_cfg = encode_id_complete_config(materialized.value(), policy_.config);
+        return LoadedTask{std::move(next), std::move(materialized.value())};
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+}
+
+Result<void> TaskConfigStore::publish_update(
+    const LoadedTask& prepared, ConfigPublication& disposition) {
+    disposition = ConfigPublication::NotPublished;
+    try {
+        const auto& next = prepared.metadata;
+        auto encoded_cfg = encode_id_complete_config(prepared.active_config, policy_.config);
         if (!encoded_cfg.ok()) {
             return encoded_cfg.status();
         }
@@ -502,25 +686,57 @@ Result<LoadedTask> TaskConfigStore::update_config(
         if (!encoded_meta.ok()) {
             return encoded_meta.status();
         }
-
-        const auto task_dir = root_ / to_string(current.task_id);
+        const auto task_dir = root_ / to_string(next.task_id);
         const auto configs_dir = task_dir / "configs";
         auto published_cfg = persistence::publish_file(
             configs_dir, next.active_config_version + ".json", encoded_cfg.value(),
             persistence::FilePublishMode::Create, policy_.config.max_config_bytes, faults_);
-        if (!published_cfg.status.ok()) {
-            return published_cfg.status;
+        if (!published_cfg.status.ok() ||
+            published_cfg.disposition != persistence::FileDisposition::Durable) {
+            return published_cfg.status.ok()
+                       ? Status(StatusCode::Unavailable, "Revision not durable")
+                       : published_cfg.status;
         }
+        // A thrown failure during Replace is also uncertain until the actual
+        // publication disposition is known. Never leave a stale active owner.
+        disposition = ConfigPublication::ActiveUnknown;
         auto published_meta = persistence::publish_file(
             task_dir, "meta.json", encoded_meta.value(), persistence::FilePublishMode::Replace,
             kMaxMetaBytes, faults_);
-        if (!published_meta.status.ok()) {
-            return published_meta.status;
+        if (published_meta.disposition == persistence::FileDisposition::NotPublished) {
+            disposition = ConfigPublication::NotPublished;
+        } else if (
+            published_meta.disposition == persistence::FileDisposition::Durable &&
+            published_meta.status.ok()) {
+            disposition = ConfigPublication::Durable;
+            return {};
         }
-        return LoadedTask{std::move(next), std::move(materialized.value())};
+        return published_meta.status.ok()
+                   ? Status(StatusCode::Unavailable, "Active configuration not durable")
+                   : published_meta.status;
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
     }
+}
+
+Result<LoadedTask> TaskConfigStore::update_config(
+    const TaskMetadata& current, const TaskConfig& input, ConfigPublication& disposition) {
+    disposition = ConfigPublication::NotPublished;
+    auto prepared = prepare_update(current, input);
+    if (!prepared.ok()) {
+        return prepared.status();
+    }
+    auto published = publish_update(prepared.value(), disposition);
+    if (!published.ok()) {
+        return published.status();
+    }
+    return std::move(prepared.value());
+}
+
+Result<LoadedTask> TaskConfigStore::update_config(
+    const TaskMetadata& current, const TaskConfig& input) {
+    ConfigPublication disposition;
+    return update_config(current, input, disposition);
 }
 
 Result<void> TaskConfigStore::remove_task(TaskId task_id) {

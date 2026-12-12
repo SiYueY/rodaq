@@ -514,30 +514,20 @@ struct ServerApp::Impl {
                         g.request_id, config.http.max_json_response_bytes, g.api_version));
                     return;
                 }
-                auto cfg = services.tasks->get_active_config(parsed_id.value());
+                auto cfg = services.tasks->get_active_config_document(parsed_id.value());
                 if (!cfg.ok()) {
                     cb(make_error_http(
                         map_core_status(cfg.status(), FailureDomain::TaskControl), g.request_id,
                         config.http.max_json_response_bytes, g.api_version));
                     return;
                 }
-                auto exported = export_task_config(cfg.value());
-                if (!exported.ok()) {
-                    cb(make_error_http(
-                        map_core_status(exported.status(), FailureDomain::TaskControl),
-                        g.request_id, config.http.max_json_response_bytes, g.api_version));
-                    return;
-                }
-                auto snap = services.tasks->get_task(parsed_id.value());
                 auto resp = drogon::HttpResponse::newHttpResponse();
                 resp->setStatusCode(drogon::k200OK);
                 resp->setContentTypeCodeAndCustomString(
                     drogon::CT_CUSTOM, "application/json; charset=utf-8");
-                resp->setBody(std::move(exported.value()));
+                resp->setBody(std::move(cfg.value().json));
                 resp->addHeader("Cache-Control", "no-store");
-                if (snap.ok() && !snap.value().active_config_version.empty()) {
-                    resp->addHeader("ETag", "\"" + snap.value().active_config_version + "\"");
-                }
+                resp->addHeader("ETag", "\"" + cfg.value().config_version + "\"");
                 apply_common_headers(resp, g.request_id, g.api_version);
                 cb(resp);
             },

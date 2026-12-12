@@ -26,20 +26,37 @@ DataImpact combine_impact(DataImpact left, DataImpact right) noexcept {
 }
 
 void commit_sealed_segment(
-    const task::RunExecutionOptions& exec_opts,
+    const task::RunExecutionOptions& exec_opts, const std::shared_ptr<task::TaskEntry>& entry,
     const std::shared_ptr<pipeline::PipelineController>& controller,
     std::optional<data::SealedSegment>& sealed, StatusCode& failure, DataImpact& impact) {
     const auto work_id = sealed->work_id;
     const auto seg_id = sealed->segment_id;
     controller->begin_commit(sealed->files.total_physical_bytes);
-    sealed->on_committed = [controller](const DataSummary& summary) {
-        controller->observe_committed(summary);
-    };
     auto ack = [controller, work_id, seg_id]() noexcept {
         (void)controller->acknowledge_data(work_id, seg_id);
     };
     Result<void> committed = Status(StatusCode::ResourceExhausted, {});
     try {
+        sealed->on_committed = [controller, weak_entry = std::weak_ptr<task::TaskEntry>(entry)](
+                                   const DataSummary& summary) {
+            controller->observe_committed(summary);
+            if (auto owner = weak_entry.lock()) {
+                std::lock_guard<std::mutex> lock(owner->control_mutex);
+                if (!(owner->id == summary.task_id) || owner->retired) {
+                    return;
+                }
+                // Publication is the only event that grows the process watermark;
+                // an absent slot is a removed Pipeline and must not be recreated.
+                for (auto& watermark : owner->retention_watermarks) {
+                    if (watermark.pipeline_id == summary.pipeline_id) {
+                        watermark.recording_end_ns =
+                            std::max(watermark.recording_end_ns, summary.recording_range.end_ns);
+                    }
+                }
+                owner->committed_recording_end_ns =
+                    std::max(owner->committed_recording_end_ns, summary.recording_range.end_ns);
+            }
+        };
         committed = exec_opts.commit_with_ack(sealed, ack);
     } catch (const std::bad_alloc&) {
         // The caller still owns the handoff if the callback could not be allocated.
@@ -64,7 +81,7 @@ void commit_sealed_segment(
 }
 
 void settle_pipeline_close(
-    const task::RunExecutionOptions& exec_opts,
+    const task::RunExecutionOptions& exec_opts, const std::shared_ptr<task::TaskEntry>& entry,
     const std::shared_ptr<pipeline::PipelineController>& controller, ControlGeneration generation,
     plugin::Deadline deadline, StatusCode& failure, DataImpact& impact,
     std::uint64_t& max_recording_boundary) noexcept {
@@ -93,7 +110,7 @@ void settle_pipeline_close(
             }
             // A failed Commit can still settle the handoff by aborting it.
             // If ownership remains outstanding, the next drain rejects it.
-            commit_sealed_segment(exec_opts, controller, drained.value(), failure, impact);
+            commit_sealed_segment(exec_opts, entry, controller, drained.value(), failure, impact);
         }
         auto cleaned = controller->cleanup(deadline);
         if (!cleaned.ok()) {
@@ -641,6 +658,7 @@ void TaskService::State::start_close(
 
                 struct PipeCloseWork final : Work {
                     std::shared_ptr<const task::RunExecutionOptions> exec_opts;
+                    std::shared_ptr<task::TaskEntry> entry;
                     std::shared_ptr<pipeline::PipelineController> controller;
                     ControlGeneration generation{0};
                     plugin::Deadline deadline{plugin::Deadline::infinite()};
@@ -652,7 +670,7 @@ void TaskService::State::start_close(
                         std::uint64_t local_boundary = 0;
                         if (controller) {
                             settle_pipeline_close(
-                                *exec_opts, controller, generation, deadline, local_fail,
+                                *exec_opts, entry, controller, generation, deadline, local_fail,
                                 local_impact, local_boundary);
                         }
                         std::lock_guard<std::mutex> lock(latch->mutex);
@@ -673,6 +691,7 @@ void TaskService::State::start_close(
                 for (const auto& pipe : pipes) {
                     auto sub = std::make_shared<PipeCloseWork>();
                     sub->exec_opts = owner->options->execution;
+                    sub->entry = entry;
                     sub->controller = pipe.controller;
                     sub->generation = generation;
                     sub->deadline = deadline.value();
@@ -685,7 +704,7 @@ void TaskService::State::start_close(
                     if (!queued.ok()) {
                         if (sub->controller) {
                             settle_pipeline_close(
-                                exec_opts, sub->controller, generation, deadline.value(),
+                                exec_opts, entry, sub->controller, generation, deadline.value(),
                                 aggregate_failure, aggregate_impact, max_boundary);
                         }
                         std::lock_guard<std::mutex> lock(latch->mutex);
@@ -720,7 +739,7 @@ void TaskService::State::start_close(
                 for (const auto& pipe : pipes) {
                     if (pipe.controller) {
                         settle_pipeline_close(
-                            exec_opts, pipe.controller, generation, deadline.value(),
+                            exec_opts, entry, pipe.controller, generation, deadline.value(),
                             aggregate_failure, aggregate_impact, max_boundary);
                     }
                 }
@@ -905,6 +924,10 @@ void TaskService::State::start_reset(
                 if (fail == StatusCode::Ok && failed_count == 0) {
                     entry->recording_base_ns = 0;
                     entry->committed_recording_end_ns = 0;
+                    for (auto& watermark : entry->retention_watermarks) {
+                        watermark.recording_end_ns = 0;
+                        watermark.verified = true;
+                    }
                     entry->retention_baseline_verified = true;
                     entry->last_data_impact = DataImpact::None;
                     entry->current_operation->state = OperationState::Succeeded;
@@ -1275,12 +1298,14 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
                     if (!dl.ok()) {
                         continue;
                     }
-                    auto rotated = pipe.controller->rotate(next_id.value(), dl.value());
+                    auto rotated = pipe.controller->rotate(
+                        next_id.value(), dl.value(),
+                        pipeline::PipelineController::RotationTrigger::Scheduled);
                     if (rotated.ok() && rotated.value().has_value()) {
                         StatusCode fail = StatusCode::Ok;
                         DataImpact impact = DataImpact::None;
                         commit_sealed_segment(
-                            exec_opts, pipe.controller, rotated.value(), fail, impact);
+                            exec_opts, entry, pipe.controller, rotated.value(), fail, impact);
                         if (impact != DataImpact::None) {
                             // Preserve failed rotated Data in this Instance's final
                             // Pause/Stop settlement, not only its published Task summary.
@@ -1356,7 +1381,8 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
         bool eligible() {
             std::lock_guard<std::mutex> lock(entry->control_mutex);
             return owner->accepting.load(std::memory_order_acquire) &&
-                   entry->maintenance_generation == generation && !entry->configuring &&
+                   entry->maintenance_generation == generation &&
+                   entry->config_authority == task::ConfigAuthority::Known && !entry->configuring &&
                    !entry->resetting && !entry->retiring && !entry->retired;
         }
 
@@ -1377,14 +1403,14 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
                     std::chrono::steady_clock::now() + owner->options->execution->native_timeout;
                 // A failed object remains charged and has its own bounded retry delay.
                 // Continue selection so that it cannot starve other eligible Data.
-                (void)catalog->retry_pending_delete(
+                auto retried = catalog->retry_pending_delete(
                     entry->id, std::chrono::steady_clock::now(), deadline);
                 constexpr std::size_t kMaxDeletesPerPass = 16;
                 const auto active = config;
                 if (!active) {
                     return;
                 }
-                std::size_t steps = 0;
+                std::size_t steps = (!retried.ok() || retried.value()) ? 1 : 0;
                 for (const auto& pipe : active->pipelines) {
                     if (steps >= kMaxDeletesPerPass) {
                         break;
@@ -1401,9 +1427,9 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
                     {
                         std::lock_guard<std::mutex> lock(entry->control_mutex);
                         for (const auto& watermark : entry->retention_watermarks) {
-                            if (watermark.pipeline_id == pid && watermark.verified) {
+                            if (watermark.pipeline_id == pid) {
                                 floor = watermark.recording_end_ns;
-                                have_floor = true;
+                                have_floor = watermark.verified;
                             }
                         }
                     }
@@ -1411,7 +1437,7 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
                     if (end.ok()) {
                         floor = std::max(floor, end.value());
                         have_floor = true;
-                    } else if (end.status().code() != StatusCode::NotFound) {
+                    } else {
                         have_floor = false;
                     }
                     if (!have_floor) {
@@ -1426,30 +1452,30 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
                             // Selection is memory-only and linearizes before a Configure/Reset
                             // fence.
                             std::lock_guard<std::mutex> lock(entry->control_mutex);
-                            if (entry->maintenance_generation != generation || entry->configuring ||
-                                entry->resetting || entry->retiring || entry->retired ||
+                            if (entry->maintenance_generation != generation ||
+                                entry->config_authority != task::ConfigAuthority::Known ||
+                                entry->configuring || entry->resetting || entry->retiring ||
+                                entry->retired ||
                                 !owner->accepting.load(std::memory_order_acquire)) {
                                 break;
                             }
+                            const auto watermark = std::find_if(
+                                entry->retention_watermarks.begin(),
+                                entry->retention_watermarks.end(),
+                                [&](const auto& value) { return value.pipeline_id == pid; });
+                            if (watermark == entry->retention_watermarks.end()) {
+                                break;
+                            }
+                            floor = std::max(floor, watermark->recording_end_ns);
                             selection = catalog->select_retention(
                                 entry->id, pid, pipe.retention_policy, floor);
                             if (!selection.ok()) {
                                 break;
                             }
                             floor = std::max(floor, selection.value().committed_recording_end_ns);
-                            bool found = false;
-                            for (auto& watermark : entry->retention_watermarks) {
-                                if (watermark.pipeline_id == pid) {
-                                    watermark.recording_end_ns =
-                                        std::max(watermark.recording_end_ns, floor);
-                                    watermark.verified = true;
-                                    found = true;
-                                }
-                            }
-                            if (!found) {
-                                entry->retention_watermarks.push_back(
-                                    task::PipelineRetentionWatermark{pid, floor, true});
-                            }
+                            watermark->recording_end_ns =
+                                std::max(watermark->recording_end_ns, floor);
+                            watermark->verified = true;
                             entry->committed_recording_end_ns =
                                 std::max(entry->committed_recording_end_ns, floor);
                         }
@@ -1478,9 +1504,9 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
             job->catalog = execution->retention_catalog;
             {
                 std::lock_guard<std::mutex> lock(entry->control_mutex);
-                if (!entry->config || entry->configuring || entry->resetting || entry->retiring ||
-                    entry->retired || !entry->retention_baseline_verified ||
-                    entry->maintenance_active) {
+                if (!entry->config || entry->config_authority != task::ConfigAuthority::Known ||
+                    entry->configuring || entry->resetting || entry->retiring || entry->retired ||
+                    !entry->retention_baseline_verified || entry->maintenance_active) {
                     continue;
                 }
                 job->config = entry->config;

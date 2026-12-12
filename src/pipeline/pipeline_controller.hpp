@@ -131,8 +131,10 @@ public:
     Result<std::optional<data::SealedSegment>> drain(
         plugin::Deadline deadline, storage::SealReason reason,
         std::function<Result<std::uint64_t>()> allocate_segment_id);
+    enum class RotationTrigger { Explicit, Scheduled };
     Result<std::optional<data::SealedSegment>> rotate(
-        std::uint64_t successor_segment_id, plugin::Deadline deadline);
+        std::uint64_t successor_segment_id, plugin::Deadline deadline,
+        RotationTrigger trigger = RotationTrigger::Explicit);
     // Bounded idle opportunity: posts at most one output-facts health check to
     // the Writer lane. Never blocks observation and never waits on I/O.
     Result<void> maintenance();

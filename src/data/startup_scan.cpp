@@ -270,7 +270,11 @@ Result<std::shared_ptr<CatalogEntry>> verify_final_data(
     }
 }
 
-Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
+namespace {
+
+enum class ScanMode { Preflight, Recover };
+
+Result<StartupScanReport> scan_volume_impl(const CatalogOptions& options, ScanMode mode) {
     if (!options.volume || !validate_manifest_limits(options.manifest).ok() ||
         options.max_data == 0 || options.max_data > 65536) {
         return Status(StatusCode::InvalidArgument, {});
@@ -329,20 +333,20 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
             }
             auto dir_fd = persistence::open_beneath_dir(parent.get(), name, 1);
             if (!dir_fd.ok()) {
-                continue;
+                return Status(StatusCode::DataLoss, "Cannot verify final Manifest directory");
             }
             struct stat mstat {};
             auto mfd =
                 persistence::open_beneath_regular(dir_fd.value().get(), "manifest.json", 1, &mstat);
             if (!mfd.ok() || mstat.st_size <= 0 ||
                 static_cast<std::uint64_t>(mstat.st_size) > options.manifest.max_bytes) {
-                continue;
+                return Status(StatusCode::DataLoss, "Cannot verify final Manifest version");
             }
             auto bytes = read_regular_fd_bounded(
                 mfd.value().get(), static_cast<std::size_t>(mstat.st_size),
                 options.manifest.max_bytes);
             if (!bytes.ok()) {
-                continue;
+                return bytes.status();
             }
             const std::size_t max_nodes =
                 std::max<std::size_t>(65536, options.manifest.max_bytes / 2);
@@ -351,7 +355,7 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
             if (!parsed.ok() || !parsed.value().is_object() ||
                 !parsed.value().contains("format_version") ||
                 !parsed.value().at("format_version").is_string()) {
-                continue;
+                return Status(StatusCode::DataLoss, "Final Manifest version is unprovable");
             }
             const auto& version = parsed.value().at("format_version").get_ref<const std::string&>();
             if (version != kExpectedManifestVersion) {
@@ -371,6 +375,14 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
                 logging::write(logging::Level::Error, {}, msg);
                 return Status(StatusCode::Unavailable, msg);
             }
+        }
+
+        if (mode == ScanMode::Preflight) {
+            auto current = options.volume->verify();
+            if (!current.ok()) {
+                return current.status();
+            }
+            return report;
         }
 
         for (const auto& name : names) {
@@ -442,6 +454,17 @@ Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
     }
+}
+
+}  // namespace
+
+Result<void> preflight_volume(const CatalogOptions& options) {
+    auto result = scan_volume_impl(options, ScanMode::Preflight);
+    return result.ok() ? Result<void>{} : Result<void>(result.status());
+}
+
+Result<StartupScanReport> scan_volume(const CatalogOptions& options) {
+    return scan_volume_impl(options, ScanMode::Recover);
 }
 
 }  // namespace rodaq::data
