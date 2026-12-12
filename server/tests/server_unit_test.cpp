@@ -29,6 +29,12 @@ using namespace std::chrono_literals;
 namespace fs = std::filesystem;
 using namespace rodaq::server;
 
+TEST(ServerDataImpact, DistinguishesUnconsumedInputFromOutputFailure) {
+    EXPECT_EQ(
+        to_wire_string(rodaq::DataImpact::AcceptedKnownUnconsumed), "accepted_known_unconsumed");
+    EXPECT_EQ(to_wire_string(rodaq::DataImpact::OutputFailure), "output_failure");
+}
+
 void write_file(const fs::path& path, const std::string& content) {
     fs::create_directories(path.parent_path());
     std::ofstream file(path, std::ios::binary);

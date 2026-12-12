@@ -48,8 +48,10 @@ std::string_view to_wire_string(DataImpact value) noexcept {
             return "none";
         case DataImpact::PreAdmissionOnly:
             return "pre_admission_only";
-        case DataImpact::AcceptedKnownFailed:
-            return "accepted_known_failed";
+        case DataImpact::AcceptedKnownUnconsumed:
+            return "accepted_known_unconsumed";
+        case DataImpact::OutputFailure:
+            return "output_failure";
         case DataImpact::PersistenceUnknown:
             return "persistence_unknown";
         case DataImpact::DataUnavailableOrCorrupt:

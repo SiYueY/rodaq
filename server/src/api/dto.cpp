@@ -531,14 +531,14 @@ nlohmann::json serialize_data_detail(const DataInfo& info) {
     std::uint64_t gap_count = 0;
     nlohmann::json gaps = nlohmann::json::array();
     for (const auto& cov : info.coverage) {
-        if (cov.known_failed > 0) {
+        if (cov.known_unconsumed > 0) {
             ++gap_count;
             if (gaps.size() < 32) {
                 gaps.push_back(
                     {{"kind", "storage_failure"},
                      {"recording_begin_ms", nullptr},
                      {"recording_end_ms", nullptr},
-                     {"message", "accepted records failed during storage write"}});
+                     {"message", "accepted records were not consumed by storage"}});
             }
         }
         if (cov.unknown > 0) {

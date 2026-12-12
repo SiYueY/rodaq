@@ -95,7 +95,7 @@ components:
       enum: [request, task_control, pipeline, collector, storage, volume, persistence_state, process]
     DataImpact:
       type: string
-      enum: [none, pre_admission_only, accepted_known_failed, persistence_unknown, data_unavailable_or_corrupt]
+      enum: [none, pre_admission_only, accepted_known_unconsumed, output_failure, persistence_unknown, data_unavailable_or_corrupt]
     ErrorDetail:
       type: object
       additionalProperties: false

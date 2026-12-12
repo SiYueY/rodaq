@@ -43,7 +43,8 @@ CLOSED_ENUMS = {
     "DataImpact": [
         "none",
         "pre_admission_only",
-        "accepted_known_failed",
+        "accepted_known_unconsumed",
+        "output_failure",
         "persistence_unknown",
         "data_unavailable_or_corrupt",
     ],
