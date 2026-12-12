@@ -1033,7 +1033,8 @@ TEST_F(PipelineControllerTest, StorageUnknownFailurePreventsNormalDataCommit) {
 TEST_F(PipelineControllerTest, EffectiveRotationPolicyDistinguishesSoftTargetAndHardEnvelope) {
     // Each run uses a fresh immutable definition with a known finite input.
     // The exact elapsed-time oracle does not depend on scheduler wall time.
-    for (unsigned scenario = 0; scenario < 3; ++scenario) {
+    std::uint64_t reference_bytes = 0;
+    for (unsigned scenario = 0; scenario < 6; ++scenario) {
         SCOPED_TRACE(scenario);
         const auto release = root_ / ("policy-" + std::to_string(scenario) + ".release");
         const unsigned count = scenario == 2 ? 2 : 1;
@@ -1048,6 +1049,14 @@ TEST_F(PipelineControllerTest, EffectiveRotationPolicyDistinguishesSoftTargetAnd
             options.definition.segment_policy.mode = rodaq::SegmentMode::AutoRotation;
             options.definition.segment_policy.targets =
                 rodaq::LimitTargets::duration(100ms).value();
+        } else if (scenario >= 3) {
+            ASSERT_GT(reference_bytes, 1U);
+            options.definition.segment_policy.mode = rodaq::SegmentMode::AutoRotation;
+            const auto target = scenario == 3   ? reference_bytes + 1
+                                : scenario == 4 ? reference_bytes
+                                                : reference_bytes - 1;
+            options.definition.segment_policy.targets =
+                rodaq::LimitTargets::physical_bytes(target).value();
         } else {
             options.definition.segment_policy.mode = rodaq::SegmentMode::BoundaryOnly;
             options.definition.segment_policy.targets = {};
@@ -1077,13 +1086,23 @@ TEST_F(PipelineControllerTest, EffectiveRotationPolicyDistinguishesSoftTargetAnd
         }));
         const auto snap = controller->snapshot().value();
         const auto started = snap.segment_started_monotonic;
+        if (scenario == 0 || scenario >= 3) {
+            const auto bytes = fs::file_size(
+                volume_->data_directory() / (std::to_string(segment) + ".tmp") / "records.fake");
+            if (scenario == 0) {
+                reference_bytes = bytes;
+            } else {
+                ASSERT_EQ(bytes, reference_bytes);
+                EXPECT_EQ(controller->rotation_due(started).value(), scenario != 3);
+            }
+        }
         if (scenario == 0) {
             EXPECT_FALSE(controller->rotation_due(started + 99000000).value());
             EXPECT_TRUE(controller->rotation_due(started + 100000000).value());
             EXPECT_TRUE(controller->rotation_due(started + 101000000).value());
         } else if (scenario == 1) {
             EXPECT_FALSE(controller->rotation_due(started + 100000000000ULL).value());
-        } else {
+        } else if (scenario == 2) {
             EXPECT_TRUE(wait_until([&] { return controller->rotation_due(started).value(); }))
                 << "BoundaryOnly must still cut at a hard input envelope";
         }
