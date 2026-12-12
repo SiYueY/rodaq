@@ -900,6 +900,10 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
         std::lock_guard<std::mutex> slots(state_->segments);
         current = std::atomic_load(&state_->output->segment);
         current_finalized = state_->current_finalized;
+        if (state_->segmentless.known_unconsumed >
+            std::numeric_limits<std::uint64_t>::max() - state_->closed_records.known_unconsumed) {
+            return Status(StatusCode::ResourceExhausted, {});
+        }
         result.records = state_->closed_records;
         result.records.known_unconsumed += state_->segmentless.known_unconsumed;
         result.ended_output = state_->ended_output;
