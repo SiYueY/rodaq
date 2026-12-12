@@ -80,6 +80,13 @@ public:
 
     bool has_pending_tail() const noexcept { return pending_tail_.load(std::memory_order_acquire); }
 
+    // Set when queued input exceeds the remaining Segment input envelope, so a
+    // rotation is required before the next Record can be consumed. Reset on a
+    // successful non-boundary consumption step and at Segment open.
+    bool hard_envelope_reached() const noexcept {
+        return hard_envelope_.load(std::memory_order_acquire);
+    }
+
     // Aborts the active Segment, discards its staging tree and settles the
     // coarse reservation. Must run on the Writer lane after admission closes.
     Result<void> abort_segment(
@@ -100,6 +107,9 @@ public:
     Result<storage::SegmentSealResult> seal(
         std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline,
         storage::SealReason reason = RODAQ_SEAL_REASON_ROTATION);
+    // Completes a Storage-confirmed legal empty close: clears staging and
+    // settles the reservation without publishing Data.
+    Result<void> settle_empty_seal(std::shared_ptr<RecordingSegment> segment);
     Result<void> quiesce(plugin::Deadline deadline);
     WriterProgress progress() const;
     StatusCode failure() const noexcept { return failure_.load(std::memory_order_acquire); }
@@ -137,6 +147,7 @@ private:
     bool seal_attempted_{false};
     bool quiescent_{false};
     std::atomic<bool> pending_tail_{false};
+    std::atomic<bool> hard_envelope_{false};
     mutable std::mutex progress_mutex_;
     WriterProgress progress_;
     std::uint64_t observed_segment_{0};

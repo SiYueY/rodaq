@@ -75,21 +75,12 @@ Result<bool> PipelineController::rotation_due(
     if (!current) {
         return false;
     }
-    if (state_->output->writer && state_->output->writer->has_pending_tail()) {
+    if (state_->output->writer && (state_->output->writer->has_pending_tail() ||
+                                   state_->output->writer->hard_envelope_reached())) {
         return true;
     }
     const auto facts = current->capacity_snapshot();
     const auto& envelope = state_->options.envelope;
-    if (facts.records != 0) {
-        const auto input_room = facts.input_bytes < envelope.max_segment_input_bytes
-                                    ? envelope.max_segment_input_bytes - facts.input_bytes
-                                    : 0ULL;
-        if (facts.records >= envelope.max_segment_records ||
-            facts.input_bytes >= envelope.max_segment_input_bytes ||
-            envelope.max_record_bytes > input_room) {
-            return true;
-        }
-    }
     const auto started = state_->segment_started_at.load();
     if (now_monotonic < started) {
         return false;
@@ -228,6 +219,25 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::seal_witho
         data_settled = true;
         empty_settled = true;
         return sealed.status();
+    }
+    if (seal->final_output.output_units == 0) {
+        // Storage confirmed a legal empty close; no Data is published.
+        const bool valid_empty = seal->files.empty() && seal->total_physical_bytes == 0;
+        auto settled =
+            out->execute(out, [out, old] { return out->writer->settle_empty_seal(old); });
+        if (!settled.ok()) {
+            return settled.status();
+        }
+        (void)retire_segment(old);
+        std::atomic_store(&out->segment, std::shared_ptr<RecordingSegment>{});
+        data_work = 0;
+        data_settled = true;
+        empty_settled = true;
+        if (!valid_empty) {
+            out->fail(StatusCode::DataLoss);
+            return Status(StatusCode::DataLoss, "Seal reported output_units=0 with files");
+        }
+        return std::optional<data::SealedSegment>{};
     }
     auto handoff = build_sealed_segment(
         old, std::move(*seal), options.envelope, options.manifest_limits, work.value());
@@ -658,13 +668,29 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
         if (!sealed.ok()) {
             return sealed.status();
         }
-        auto built = build_sealed_segment(
-            old, std::move(*seal), options.envelope, options.manifest_limits, work);
-        if (!built.ok()) {
-            return built.status();
+        if (seal->final_output.output_units == 0) {
+            // Legal empty predecessor: no Data handoff, promoted successor continues.
+            const bool valid_empty = seal->files.empty() && seal->total_physical_bytes == 0;
+            auto settled = output->execute(
+                output, [owner = output, old] { return owner->writer->settle_empty_seal(old); });
+            if (!settled.ok()) {
+                return settled.status();
+            }
+            (void)retire_segment(old);
+            retired.reset();
+            if (!valid_empty) {
+                output->fail(StatusCode::DataLoss);
+                return Status(StatusCode::DataLoss, "Seal reported output_units=0 with files");
+            }
+        } else {
+            auto built = build_sealed_segment(
+                old, std::move(*seal), options.envelope, options.manifest_limits, work);
+            if (!built.ok()) {
+                return built.status();
+            }
+            (void)retire_segment(old);
+            handoff.emplace(std::move(built.value()));
         }
-        (void)retire_segment(old);
-        handoff.emplace(std::move(built.value()));
     } else {
         if (output->writer && output->writer->is_active(*old)) {
             auto aborted = output->execute(output, [owner = output, old, deadline] {

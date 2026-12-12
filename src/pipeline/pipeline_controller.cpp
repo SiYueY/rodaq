@@ -607,21 +607,6 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
         state_->empty_settled = true;
         return health.status();
     }
-    facts = segment->metadata.snapshot();
-    if (!facts.current_output || facts.current_output->output_units == 0) {
-        // A legal discard-only or idle Segment is closed without publishing an
-        // empty Data object. Consumption stays in the Instance facts.
-        auto aborted = abort_current(segment);
-        if (!aborted.ok()) {
-            return Status(aborted.status().code(), "empty-output abort failed");
-        }
-        (void)state_->retire_segment(segment);
-        std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
-        state_->data_settled = true;
-        state_->empty_settled = true;
-        return std::optional<data::SealedSegment>{};
-    }
-
     auto id = next_work_id();
     if (!id.ok()) {
         return id.status();
@@ -651,6 +636,26 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
         state_->data_settled = true;
         state_->empty_settled = true;
         return sealed.status();
+    }
+    if (seal->final_output.output_units == 0) {
+        // Storage confirmed a legal empty close. Discard staging and settle the
+        // reservation without publishing an empty Data object.
+        const bool valid_empty = seal->files.empty() && seal->total_physical_bytes == 0;
+        auto settled = output->execute(
+            output, [output, segment] { return output->writer->settle_empty_seal(segment); });
+        if (!settled.ok()) {
+            return settled.status();
+        }
+        (void)state_->retire_segment(segment);
+        std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+        state_->data_work = 0;
+        state_->data_settled = true;
+        state_->empty_settled = true;
+        if (!valid_empty) {
+            output->fail(StatusCode::DataLoss);
+            return Status(StatusCode::DataLoss, "Seal reported output_units=0 with files");
+        }
+        return std::optional<data::SealedSegment>{};
     }
     auto handoff = build_sealed_segment(
         segment, std::move(*seal), state_->options.envelope, state_->options.manifest_limits,

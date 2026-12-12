@@ -354,6 +354,7 @@ Result<void> PipelineWriter::open(
                                   : Result<void>{Status(StatusCode::InvalidState, {})};
     }
     segment->mark_effects_possible();
+    hard_envelope_.store(false, std::memory_order_release);
     auto staging = volume_->create_staging(identity);
     if (!staging.ok()) {
         return staging.status();
@@ -479,6 +480,7 @@ Result<WriterStep> PipelineWriter::write_available(
             }
             if (record_budget == 0 || input_budget == 0 ||
                 (head_bytes.value() && *head_bytes.value() > input_budget)) {
+                hard_envelope_.store(true, std::memory_order_release);
                 step.segment_full = true;
                 step.next_kind = queue.peek_kind();
                 step.failure = failure();
@@ -612,6 +614,9 @@ Result<WriterStep> PipelineWriter::write_available(
         batch_.clear();
     }
     set_pending_tail();
+    if (!step.legal_boundary) {
+        hard_envelope_.store(false, std::memory_order_release);
+    }
 
     (void)observe_usage(*segment);
     if (active_) {
@@ -633,13 +638,43 @@ Result<void> PipelineWriter::abort_segment(
     }
     segment->close_admission();
     seal_attempted_ = false;
-    (void)sample_output_once(*segment, true);
+    // Retain the pre-abort observation as current evidence, never as the final
+    // fact. Only the post-abort query can establish the final OutputFacts.
+    (void)sample_output_once(*segment, false);
     auto aborted = storage_.abort_segment(deadline);
     if (!aborted.ok()) {
+        segment->metadata.record_final_output_unknown();
         fail(aborted.status().code());
         return aborted.status();
     }
     active_.reset();
+    // Query the final facts strictly after abort returns; a failed or invalid
+    // query makes the final output unknown rather than replaying stale facts.
+    auto final_facts = storage_.output_facts();
+    if (final_facts.ok() && storage::abi::valid_output_facts(final_facts.value())) {
+        segment->metadata.record_final_output(OutputSummary{
+            std::string(final_facts.value().unit_name), final_facts.value().output_units,
+            final_facts.value().policy_unused, final_facts.value().output_failures});
+    } else {
+        segment->metadata.record_final_output_unknown();
+    }
+    const auto& limits = segment->metadata.limits();
+    const persistence::SafeTreeLimits tree{
+        limits.max_files, limits.max_dirs, limits.max_tree_depth, limits.max_relative_path_bytes,
+        limits.max_total_path_bytes};
+    auto discarded =
+        volume_->discard_staging(segment->metadata.segment_id(), tree, limits.max_bytes);
+    if (!discarded.ok()) {
+        fail(discarded.status().code());
+        return discarded.status();
+    }
+    return segment->settle_aborted_after_cleanup();
+}
+
+Result<void> PipelineWriter::settle_empty_seal(std::shared_ptr<RecordingSegment> segment) {
+    if (!segment || active_ || !batch_.empty() || quiescent_) {
+        return Status(StatusCode::InvalidState, "settle_empty_seal invalid state");
+    }
     const auto& limits = segment->metadata.limits();
     const persistence::SafeTreeLimits tree{
         limits.max_files, limits.max_dirs, limits.max_tree_depth, limits.max_relative_path_bytes,
@@ -700,11 +735,6 @@ Result<storage::SegmentSealResult> PipelineWriter::seal(
     segment->metadata.record_final_output(OutputSummary{
         std::string(final.unit_name), final.output_units, final.policy_unused,
         final.output_failures});
-    if (final.output_units == 0 || final.output_failures != 0 || final.buffered_bytes != 0 ||
-        sealed.value().files.empty()) {
-        fail(StatusCode::DataLoss);
-        return Status(StatusCode::DataLoss, "Seal produced no publishable output");
-    }
     if (sealed.value().total_physical_bytes > physical.reserved_bytes) {
         segment->invalidate_usage();
         fail(StatusCode::DataLoss);
