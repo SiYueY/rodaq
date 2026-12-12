@@ -29,6 +29,9 @@ struct Stream {
     std::string key;
     rodaq_stream_id_t id{0};
     rodaq_descriptor_id_t descriptor_id{0};
+    bool reported_dispose{false};
+    bool reported_no_writers{false};
+    bool reported_delete{false};
 };
 
 // Qualification-only protocol source: one explicit worker, one reused borrowed
@@ -63,8 +66,8 @@ public:
             if (std::find(std::begin(modes), std::end(modes), mode_) == std::end(modes)) {
                 return Status(StatusCode::InvalidArgument, {});
             }
-            profile_ = config.value("profile", std::string("ros2_cdr"));
-            constexpr std::string_view profiles[]{"ros2_cdr", "dds_keyed", "zenoh_kv"};
+            profile_ = config.value("profile", std::string("raw"));
+            constexpr std::string_view profiles[]{"raw", "ros2_cdr", "dds_keyed", "zenoh_kv"};
             if (std::find(std::begin(profiles), std::end(profiles), profile_) ==
                 std::end(profiles)) {
                 return Status(StatusCode::InvalidArgument, {});
@@ -93,13 +96,21 @@ public:
             hlc_unix_epoch_ = flag("hlc_unix_epoch", true);
             hlc_physical_ms_ = integer(
                 "hlc_physical_ms", 1700000000000ULL, std::numeric_limits<std::uint64_t>::max());
-            const auto payload = integer("payload_bytes", 8, 65536);
+            constexpr std::uint64_t kUInt32CdrBytes = 8;
+            constexpr std::uint64_t kKeyedCdrBytes = 20;
+            const auto fixed_size = profile_ == "dds_keyed" ? kKeyedCdrBytes : kUInt32CdrBytes;
+            const auto payload = integer("payload_bytes", fixed_size, 65536);
+            if ((profile_ == "dds_keyed" || profile_ == "ros2_cdr") &&
+                (payload != fixed_size || emit_empty_put_ || hlc_publish_time_)) {
+                return Status(StatusCode::InvalidArgument, {});
+            }
             period_us_ = integer("period_us", 1000, 1000000);
             record_limit_ = integer("record_limit", 0, 1000000);
             schema_change_after_ = integer("schema_change_after", 0, 1000000);
             delay_ms_ = integer("delay_ms", 100, 5000);
             filter_non_data_every_ = integer("filter_non_data_every", 0, 1000);
-            if (period_us_ == 0) {
+            if (period_us_ == 0 ||
+                (filter_non_data_every_ && profile_ != "dds_keyed" && profile_ != "zenoh_kv")) {
                 return Status(StatusCode::InvalidArgument, {});
             }
             payload_.resize(static_cast<std::size_t>(payload));
@@ -109,7 +120,8 @@ public:
                     return Status(StatusCode::InvalidArgument, {});
                 }
                 auto text = key.get<std::string>();
-                if (text.empty() || text.size() > 128 || text.find('\0') != std::string::npos ||
+                if ((profile_ == "zenoh_kv" && text.find('*') != std::string::npos) ||
+                    text.empty() || text.size() > 128 || text.find('\0') != std::string::npos ||
                     !plugin::abi::valid_string(
                         {text.data(), static_cast<std::uint32_t>(text.size())}) ||
                     std::any_of(streams_.begin(), streams_.end(), [&](const auto& stream) {
@@ -121,6 +133,7 @@ public:
                 stream.key = std::move(text);
                 streams_.push_back(std::move(stream));
             }
+            logger_ = setup.logger();
             return setup.provide<acquisition::Interface>(*this);
         } catch (const nlohmann::json::exception&) {
             return Status(StatusCode::InvalidArgument, {});
@@ -232,9 +245,9 @@ private:
     Result<void> bind_descriptor(Stream& stream) {
         constexpr std::string_view kJsonSchema = R"({"version":1})";
         constexpr std::string_view kDdsIdl =
-            "struct KeyedSample { @key uint32 id; uint64 value; };";
-        constexpr std::string_view kRosMeta = R"({"qos":"reliable"})";
-        constexpr std::string_view kDdsMeta = R"({"keyed":true,"type_object":"dds_xtypes"})";
+            "module dds { struct KeyedSample { @key uint32 id; uint64 value; }; };";
+        constexpr std::string_view kRosMsg = "uint32 data\n";
+        constexpr std::string_view kDdsMeta = R"({"keyed":true})";
         constexpr std::string_view kZenohMeta = R"({"key_expr_exact":true})";
         acquisition::Descriptor descriptor{};
         descriptor.header.struct_size = sizeof(descriptor);
@@ -243,7 +256,7 @@ private:
             stream.key.data(), static_cast<std::uint32_t>(stream.key.size())};
         if (profile_ == "dds_keyed") {
             descriptor.message_encoding = {"cdr", 3};
-            descriptor.schema_name = {"dds.KeyedSample", 15};
+            descriptor.schema_name = {"dds::KeyedSample", 16};
             descriptor.schema_encoding = {"omgidl", 6};
             descriptor.schema = {
                 reinterpret_cast<const std::uint8_t*>(kDdsIdl.data()),
@@ -259,6 +272,13 @@ private:
             descriptor.metadata.format = {"zenoh/1.0", 9};
             descriptor.metadata.json = {
                 kZenohMeta.data(), static_cast<std::uint32_t>(kZenohMeta.size())};
+        } else if (profile_ == "ros2_cdr") {
+            descriptor.message_encoding = {"cdr", 3};
+            descriptor.schema_name = {"std_msgs/msg/UInt32", 19};
+            descriptor.schema_encoding = {"ros2msg", 7};
+            descriptor.schema = {
+                reinterpret_cast<const std::uint8_t*>(kRosMsg.data()),
+                static_cast<std::uint32_t>(kRosMsg.size())};
         } else {
             descriptor.message_encoding = {"raw", 3};
             descriptor.schema_name = {"fake.payload", 12};
@@ -266,9 +286,6 @@ private:
             descriptor.schema = {
                 reinterpret_cast<const std::uint8_t*>(kJsonSchema.data()),
                 static_cast<std::uint32_t>(kJsonSchema.size())};
-            descriptor.metadata.format = {"ros2/1.0", 8};
-            descriptor.metadata.json = {
-                kRosMeta.data(), static_cast<std::uint32_t>(kRosMeta.size())};
         }
         auto id = callbacks_.prepare_descriptor(stream.id, descriptor);
         if (!id.ok()) {
@@ -314,16 +331,53 @@ private:
             attempt.stream_id, 1);
     }
 
+    void report_filtered(Stream& stream, std::uint64_t sequence) const {
+        // At most one diagnostic per stream and event kind. Expected exclusions
+        // are neither acquisition drops nor lifecycle records.
+        const auto once = [this](bool& reported, std::string_view message) {
+            if (!reported) {
+                reported = true;
+                logger_.log(plugin::LogLevel::Info, message);
+            }
+        };
+        if (profile_ == "zenoh_kv") {
+            once(stream.reported_delete, "Filtered Zenoh DELETE");
+        } else if ((sequence / filter_non_data_every_) % 2 == 1) {
+            once(stream.reported_dispose, "Filtered DDS DISPOSE");
+        } else {
+            once(stream.reported_no_writers, "Filtered DDS NO_WRITERS");
+        }
+    }
+
+    void fill_payload(std::uint64_t sequence) {
+        if (profile_ == "dds_keyed" || profile_ == "ros2_cdr") {
+            // XCDR1 little endian. The DDS fixture uses one constant key and
+            // aligns the uint64 value to 8 bytes relative to the CDR body.
+            std::fill(payload_.begin(), payload_.end(), 0);
+            payload_[1] = 1;
+            const bool keyed = profile_ == "dds_keyed";
+            if (keyed) {
+                payload_[4] = 1;
+            }
+            const std::size_t offset = keyed ? 12 : 4;
+            for (std::size_t i = offset; i < payload_.size(); ++i) {
+                payload_[i] = static_cast<std::uint8_t>(sequence >> (8 * (i - offset)));
+            }
+            return;
+        }
+        for (std::size_t i = 0; i < payload_.size(); ++i) {
+            payload_[i] = static_cast<std::uint8_t>(sequence + i);
+        }
+    }
+
     void emit(Stream& stream, std::uint64_t sequence) {
         if (filter_non_data_every_ != 0 && sequence % filter_non_data_every_ == 0) {
-            // DDS dispose/unregister or Zenoh DELETE: filtered before submit_record.
+            report_filtered(stream, sequence);
             return;
         }
         const bool empty_put = emit_empty_put_ && (sequence % 2 == 0);
         if (!empty_put) {
-            for (std::size_t i = 0; i < payload_.size(); ++i) {
-                payload_[i] = static_cast<std::uint8_t>(sequence + i);
-            }
+            fill_payload(sequence);
         }
         acquisition::RecordAttempt attempt{};
         attempt.header.struct_size = sizeof(attempt);
@@ -418,7 +472,8 @@ private:
     std::vector<Stream> streams_;
     std::vector<std::uint8_t> payload_;
     std::string mode_{"normal"};
-    std::string profile_{"ros2_cdr"};
+    plugin::ApplicationLogger logger_;
+    std::string profile_{"raw"};
     bool deferred_bind_{false};
     bool emit_empty_put_{false};
     bool hlc_publish_time_{false};

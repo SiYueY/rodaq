@@ -129,8 +129,8 @@ protected:
     rodaq::storage::PrepareConfig envelope() const {
         rodaq::storage::PrepareConfig cfg{};
         cfg.header.struct_size = sizeof(cfg);
-        cfg.max_record_bytes = 8;
-        cfg.max_batch_bytes = 24;
+        cfg.max_record_bytes = 20;
+        cfg.max_batch_bytes = 60;
         cfg.max_segment_file_bytes = 100000;
         cfg.max_segment_input_bytes = 800;
         cfg.max_segment_records = 100;
@@ -155,14 +155,14 @@ protected:
         pipeline::InstanceLimits limits;
         limits.records = 32;
         limits.logical_bytes = 256;
-        limits.payloads = {16384, 256, 8, 32};
+        limits.payloads = {16384, 256, 20, 32};
         limits.queue_capacity = 16;
         limits.control_queue_capacity = 16;
         limits.callback_concurrency = callbacks;
         auto state = pipeline::RecordingInstance::create(
             {identity.task_id, identity.pipeline_id,
              pipeline::parse_instance_id(identity.instance_id).value(), 7},
-            {{1, "/first", 8}, {2, "/second", 8}}, limits, &sample, [this] {
+            {{1, "/first", 20}, {2, "/second", 20}}, limits, &sample, [this] {
                 if (!lane_ || !writer_ || !state_) {
                     return;
                 }
@@ -535,13 +535,13 @@ TEST_F(RecordingInstanceTest, ReadinessPoliciesDistinguishEntryReadyAndSourceRea
     EXPECT_TRUE(state_->ready(source_policies));
 }
 
-TEST_F(RecordingInstanceTest, DdsDeferredBindAndZenohEmptyPutProfilesWorkEndToEnd) {
+TEST_F(RecordingInstanceTest, DdsDeferredBindWritesKeyedSamplesAfterGateOpen) {
     // 1. DDS keyed profile: deferred first-bind after start() + dispose filtering + EntryReady.
     prepare();
     pump_records_.store(true, std::memory_order_release);
     auto acq_inst = acquisition_->create_instance(
         R"({"streams":["/first","/second"],"profile":"dds_keyed","deferred_bind":true,)"
-        R"("filter_non_data_every":2,"period_us":1000,"payload_bytes":4,"record_limit":6})");
+        R"("filter_non_data_every":2,"period_us":1000,"payload_bytes":20,"record_limit":6})");
     ASSERT_TRUE(acq_inst.ok()) << acq_inst.status().message();
     source_instance_.emplace(std::move(acq_inst.value()));
     auto acq_handle = source_instance_->query<acquisition::Interface>();
@@ -612,6 +612,66 @@ TEST_F(RecordingInstanceTest, FakeAcquisitionCallbacksDriveEndToEndIngestion) {
     ASSERT_TRUE(state_->gate.close_and_capture(state_->identity.instance_id).ok());
     segment_->close_admission();
 }
+
+class CdrProfileTest : public RecordingInstanceTest, public testing::WithParamInterface<bool> {};
+
+TEST_P(CdrProfileTest, CopiedSamplesMatchDeclaredSchemaAfterNativeBufferReuse) {
+    prepare();
+    const bool dds = GetParam();
+    const auto config =
+        dds ? R"({"streams":["/first"],"profile":"dds_keyed","filter_non_data_every":2,"record_limit":5})"
+            : R"({"streams":["/first"],"profile":"ros2_cdr","record_limit":3})";
+    auto instance = acquisition_->create_instance(config);
+    ASSERT_TRUE(instance.ok());
+    source_instance_.emplace(std::move(instance.value()));
+    auto handle = source_instance_->query<acquisition::Interface>();
+    ASSERT_TRUE(handle.ok());
+    source_.emplace(std::move(handle.value()));
+    acquisition::PrepareConfig cfg{{sizeof(cfg)}, state_->streams.bindings().data(), 1, 2};
+    ASSERT_TRUE(source_->prepare(cfg, state_->callbacks_table(soon()), soon()).ok());
+    ASSERT_TRUE(state_->freeze_open_timeline(200, 0).ok());
+    ASSERT_EQ(
+        state_->gate.open_admission(state_->identity.instance_id, 7),
+        pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(source_->start(soon()).ok());
+    const auto until = std::chrono::steady_clock::now() + 2s;
+    while (state_->queue.snapshot().queued_records < 3 &&
+           std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_TRUE(source_->quiesce(soon()).ok());
+    ASSERT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    for (unsigned i = 0; i < 3; ++i) {
+        auto record = state_->queue.pop();
+        ASSERT_TRUE(record);
+        const auto& facts = record->descriptor->facts;
+        EXPECT_EQ(facts.message_encoding, "cdr");
+        EXPECT_EQ(facts.schema_encoding, dds ? "omgidl" : "ros2msg");
+        EXPECT_EQ(facts.schema_name, dds ? "dds::KeyedSample" : "std_msgs/msg/UInt32");
+        EXPECT_EQ(
+            std::string(facts.schema.begin(), facts.schema.end()),
+            dds ? "module dds { struct KeyedSample { @key uint32 id; uint64 value; }; };"
+                : "uint32 data\n");
+        // Fast CDR 1.x DDS_CDR reference vectors. Alignment starts after encapsulation.
+        std::array<unsigned, 20> expected{0, 1, 0, 0, 1, 0, 0, 0, 0, 0,
+                                          0, 0, 1, 0, 0, 0, 0, 0, 0, 0};
+        expected[dds ? 12 : 4] = dds ? 2 * i + 1 : i + 1;
+        ASSERT_EQ(record->payload.size(), dds ? 20U : 8U);
+        for (std::size_t j = 0; j < record->payload.size(); ++j) {
+            EXPECT_EQ(std::to_integer<unsigned>(record->payload.data()[j]), expected[j]) << j;
+        }
+    }
+    EXPECT_FALSE(state_->queue.pop());
+    const auto facts = state_->callback_facts();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().streams.front().received_records, 3U);
+    EXPECT_EQ(
+        facts.value().streams.front().acquisition_events[RODAQ_ACQUISITION_EVENT_DROPPED], 0U);
+    ASSERT_TRUE(state_->establish_control_fence().ok());
+    segment_->close_admission();
+}
+
+INSTANTIATE_TEST_SUITE_P(Protocol, CdrProfileTest, testing::Bool());
 
 struct SourceClockCase {
     const char* name;

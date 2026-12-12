@@ -348,6 +348,20 @@ TEST_F(FakeAcquisitionTest, RejectedDescriptorNeverReportsReadyAndCreatedQuiesce
     EXPECT_FALSE(handle_->start(soon()).ok());
 }
 
+TEST_F(FakeAcquisitionTest, RejectsDynamicInterpretationAndMalformedCdrProfiles) {
+    for (const auto* json : {
+             R"({"streams":["sensors/**"],"profile":"zenoh_kv"})",
+             R"({"streams":["sensor"],"profile":"zenoh_kv","dynamic_encoding":true})",
+             R"({"streams":["topic"],"profile":"dds_keyed","payload_bytes":4})",
+             R"({"streams":["topic"],"profile":"dds_keyed","emit_empty_put":true})",
+             R"({"streams":["topic"],"profile":"ros2_cdr","payload_bytes":0})",
+             R"({"streams":["topic"],"profile":"ros2_cdr","hlc_publish_time":true})",
+         }) {
+        auto result = create_after_cleanup(json);
+        EXPECT_EQ(result.status().code(), StatusCode::InvalidArgument) << json;
+    }
+}
+
 TEST_F(FakeAcquisitionTest, ExactBindingBijectionAndEmptyPayloadsWorkCleanly) {
     create();
     ASSERT_TRUE(handle_);
