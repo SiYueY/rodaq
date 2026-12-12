@@ -142,6 +142,16 @@ Result<void> PipelineWriter::prepare_descriptor(
         fail(prepared.status().code());
         return prepared.status();
     }
+    // The native call may have outlived its waiter. Never cache a late success
+    // or depend on the waiting thread being scheduled to enforce expiry.
+    const auto remaining = deadline.remaining();
+    if (!remaining.ok() || remaining.value() == std::chrono::nanoseconds::zero()) {
+        fail(remaining.ok() ? StatusCode::DeadlineExceeded : remaining.status().code());
+        return Status(failure_, {});
+    }
+    if (gate_.admission_fenced()) {
+        return Status(StatusCode::InvalidState, {});
+    }
     catalog_.push_back(std::move(descriptor));
     return {};
 }
@@ -191,6 +201,9 @@ Result<bool> PipelineWriter::process_head_control(RecordQueue& queue) {
         }
         if (desc->reply) {
             desc->reply->complete(std::move(outcome));
+        }
+        if (failure_ != StatusCode::Ok) {
+            return Status(failure_, {});
         }
         return true;
     }

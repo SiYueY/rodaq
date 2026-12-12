@@ -147,7 +147,7 @@ protected:
         return cfg;
     }
 
-    void prepare(std::uint32_t callbacks = 2) {
+    void prepare(std::uint32_t callbacks = 2, std::string_view storage_config = "{}") {
         const auto identity = rodaq::test::manifest_identity();
         auto lane = rodaq::ExecutionLane::create(1, 32);
         ASSERT_TRUE(lane.ok());
@@ -195,7 +195,7 @@ protected:
         ASSERT_TRUE(state.ok());
         state_ = std::move(state.value());
 
-        auto storage = storage_->create_instance("{}");
+        auto storage = storage_->create_instance(storage_config);
         ASSERT_TRUE(storage.ok());
         storage_instance_.emplace(std::move(storage.value()));
         auto handle = storage_instance_->query<rodaq::storage::Interface>();
@@ -292,6 +292,44 @@ TEST_F(RecordingInstanceTest, WriterRejectsObsoleteOrExpiredDescriptorBeforeDisp
     };
     check(6, soon(), StatusCode::InvalidState);
     check(7, plugin::Deadline::from_native({0}).value(), StatusCode::DeadlineExceeded);
+    segment_->close_admission();
+}
+
+TEST_F(RecordingInstanceTest, NativeDescriptorSuccessAfterDeadlineCannotSettleAsSuccess) {
+    prepare(2, R"({"mode":"late_descriptor","delay_ms":200})");
+    auto reply = std::make_shared<pipeline::ControlReply<void>>();
+    auto descriptor = pipeline::Descriptor::create(make_descriptor(), 42);
+    ASSERT_TRUE(descriptor.ok());
+    const auto deadline = plugin::Deadline::after(100ms).value();
+    state_->queue.publish_control(
+        state_->queue.reserve_control().value(),
+        pipeline::DescriptorControlItem{descriptor.value(), deadline, 7, reply});
+    // Observe after native return, without a waiter to initiate the timeout fence.
+    const auto dispatched = writer_->process_head_control(state_->queue);
+    EXPECT_EQ(dispatched.status().code(), StatusCode::DeadlineExceeded);
+    EXPECT_EQ(reply->wait(soon()).status().code(), StatusCode::DeadlineExceeded);
+    EXPECT_TRUE(state_->gate.admission_fenced());
+    segment_->close_admission();
+}
+
+TEST_F(RecordingInstanceTest, TimeoutRetainsBorrowedDescriptorUntilNativeReturn) {
+    prepare(2, R"({"mode":"late_descriptor","delay_ms":350})");
+    {
+        std::string schema(4096, 'a');
+        const auto result = state_->prepare_descriptor(
+            1, make_descriptor(1, schema), plugin::Deadline::after(100ms).value());
+        EXPECT_EQ(result.status().code(), StatusCode::DeadlineExceeded);
+        EXPECT_TRUE(state_->gate.admission_fenced());
+        EXPECT_EQ(lane_->snapshot().running, 1U);
+        EXPECT_EQ(state_->queue.snapshot().queued_controls, 0U);
+    }
+    ASSERT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    const auto facts = state_->callback_facts();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_FALSE(facts.value().streams.front().descriptor_ready);
+    EXPECT_EQ(
+        state_->prepare_descriptor(1, make_descriptor(), soon()).status().code(),
+        StatusCode::InvalidState);
     segment_->close_admission();
 }
 

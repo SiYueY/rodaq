@@ -55,7 +55,7 @@ public:
                 "normal",          "prefix_unwritten", "prefix_unknown", "full_failed",
                 "invalid_output",  "late_write",       "hang_write",     "fail_prepare",
                 "fail_descriptor", "fail_open",        "fail_seal",      "fail_quiesce",
-                "fail_shutdown",   "late_seal"};
+                "fail_shutdown",   "late_seal",        "late_descriptor"};
             if (std::find(std::begin(modes), std::end(modes), mode_) == std::end(modes)) {
                 return Status(StatusCode::InvalidArgument, {});
             }
@@ -111,6 +111,10 @@ public:
     Result<void> prepare_descriptor(const storage::StreamDescriptor& descriptor, Deadline) {
         if (!prepared_ || stopped_ || poisoned_ || mode_ == "fail_descriptor") {
             return Status(StatusCode::InvalidState, {});
+        }
+        if (mode_ == "late_descriptor") {
+            // Read every borrowed view only after the host wait may have timed out.
+            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms_));
         }
         std::uint64_t bytes = 0;
         const std::uint64_t sizes[]{descriptor.channel_name.size, descriptor.message_encoding.size,
