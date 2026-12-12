@@ -30,8 +30,19 @@ struct TaskServiceContractAccess {
     static Result<void> apply_retention(TaskService& service, data::DataCatalog& catalog) {
         return service.apply_retention(catalog);
     }
+
     static std::shared_ptr<data::DataCatalog> retention_catalog(TaskService& service) {
         return service.state_->options->execution->retention_catalog;
+    }
+
+    static std::shared_ptr<ExecutionLane> maintenance_lane(TaskService& service) {
+        return service.state_->options->execution->maintenance_lane;
+    }
+
+    static bool maintenance_active(TaskService& service, TaskId id) {
+        const auto entry = service.state_->find(id);
+        std::lock_guard<std::mutex> lock(entry->control_mutex);
+        return entry->maintenance_active;
     }
 
     static Result<void> wait_maintenance(TaskService& service, TaskId id) {
