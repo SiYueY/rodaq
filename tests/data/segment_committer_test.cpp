@@ -724,7 +724,9 @@ TEST_F(SegmentCommitterTest, NestedTreeCommitReadArchiveRestartAndDelete) {
             if (read.value() == 0) {
                 break;
             }
-            output.write(reinterpret_cast<const char*>(chunk.data()), read.value());
+            output.write(
+                reinterpret_cast<const char*>(chunk.data()),
+                static_cast<std::streamsize>(read.value()));
             ASSERT_TRUE(output);
         }
         EXPECT_EQ(cat.value()->snapshot().read_leases, 1U);
@@ -1066,7 +1068,7 @@ TEST_F(SegmentCommitterTest, PipelineRetentionCannotSelectOtherScopesOrTouchingB
     // segment is strictly before the 80ms protected left boundary.
     for (const auto fixture :
          {Fixture{7, 1, 10}, Fixture{8, 2, 79}, Fixture{9, 2, 80}, Fixture{10, 2, 81},
-          Fixture{11, 2, 100}, Fixture{12, 3, 5}}) {
+          Fixture{11, 2, 100}, Fixture{12, 3, 5}, Fixture{13, 2, 80}}) {
         auto directory = staging_;
         if (fixture.segment != 7) {
             auto staged = volume_->create_staging(fixture.segment);
@@ -1102,6 +1104,16 @@ TEST_F(SegmentCommitterTest, PipelineRetentionCannotSelectOtherScopesOrTouchingB
     for (auto id : {7U, 9U, 10U, 11U, 12U}) {
         EXPECT_TRUE(cat->get({id}).ok());
     }
+    rodaq::RetentionPolicy bytes_only;
+    bytes_only.mode = rodaq::RetentionMode::Rolling;
+    bytes_only.targets = rodaq::LimitTargets::physical_bytes(1).value();
+    const auto byte_selection = cat->select_retention(task, 2, bytes_only);
+    ASSERT_TRUE(byte_selection.ok());
+    ASSERT_TRUE(byte_selection.value().candidate);
+    // Equal 80ms recording ends tie-break by segment identity, independent of
+    // insertion order, while A and removed C stay outside this selection.
+    EXPECT_EQ(byte_selection.value().candidate->value, 9U);
+    EXPECT_TRUE(cat->get({13}).ok());
     EXPECT_EQ(cat->recording_end(task, 1).value(), 10000000U);
     EXPECT_EQ(cat->recording_end(task, 2).value(), 100000000U);
     EXPECT_EQ(cat->recording_end(task, 3).value(), 5000000U);
