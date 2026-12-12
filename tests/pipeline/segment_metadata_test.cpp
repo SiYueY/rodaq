@@ -206,9 +206,12 @@ TEST(SegmentMetadata, OutputObservationLatchesFailuresAndFirstError) {
             .status()
             .code(),
         StatusCode::DataLoss);
-    // A later snapshot that does not carry the failure is accepted and keeps the latch.
-    ASSERT_TRUE(
-        metadata.observe_output(rodaq::OutputSummary{"record", 5, 0, 1}, 0, StatusCode::Ok).ok());
+    // A provider cannot erase its first error while reporting a failure count.
+    EXPECT_EQ(
+        metadata.observe_output(rodaq::OutputSummary{"record", 5, 0, 1}, 0, StatusCode::Ok)
+            .status()
+            .code(),
+        StatusCode::DataLoss);
     EXPECT_EQ(metadata.snapshot().first_failure_status, StatusCode::Unavailable);
 }
 

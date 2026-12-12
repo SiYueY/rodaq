@@ -40,15 +40,15 @@ public:
     // Writer-side hard-limit accounting for an already attributed input.
     Result<void> attribute_input(std::uint64_t logical_bytes);
     Result<void> observe_usage(const storage::SegmentUsage& usage);
-    void mark_effects_possible() noexcept;
-    // True once Storage may have observed native side effects (Open attempted).
-    // A Segment that was never opened settles without producing ended output.
-    bool effects_possible() const noexcept {
-        return effects_possible_.load(std::memory_order_acquire);
+    void protect_reservation() noexcept;
+    // Distinct from filesystem reservation protection: only a native Open
+    // attempt can make this Segment own Storage output facts.
+    void mark_native_open_attempted() noexcept {
+        native_open_attempted_.store(true, std::memory_order_release);
     }
-    // Exactly-once retirement gate for the single settlement authority.
-    bool claim_retirement() noexcept {
-        return !retirement_claimed_.exchange(true, std::memory_order_acq_rel);
+
+    bool effects_possible() const noexcept {
+        return native_open_attempted_.load(std::memory_order_acquire);
     }
     void invalidate_usage();
     void close_admission();
@@ -69,8 +69,7 @@ private:
         data::VolumeId volume, TaskId task, PipelineId pipeline) noexcept;
 
     mutable std::mutex mutex_;
-    std::atomic<bool> effects_possible_{false};
-    std::atomic<bool> retirement_claimed_{false};
+    std::atomic<bool> native_open_attempted_{false};
     const storage::PrepareConfig envelope_;
     const std::uint64_t manifest_reserve_{0};
     std::optional<data::VolumeReservation> reservation_;

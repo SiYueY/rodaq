@@ -301,7 +301,7 @@ TEST_F(PipelineWriterTest, PartialDefinitelyUnwrittenPreservesConfirmedPrefixAnd
 }  // namespace
 
 TEST_F(PipelineWriterTest, LegalPartialKeepsOriginalPendingTailAcrossSegments) {
-    prepare(R"({"mode":"legal_partial","prefix":2})");
+    prepare(R"({"mode":"legal_partial_once","prefix":1})");
     submit(*first_, 4);
     submit(*second_, 4);
     submit(*first_, 4);
@@ -310,15 +310,32 @@ TEST_F(PipelineWriterTest, LegalPartialKeepsOriginalPendingTailAcrossSegments) {
     ASSERT_TRUE(first_step.ok()) << first_step.status().message();
     EXPECT_EQ(first_step.value().failure, StatusCode::Ok);
     EXPECT_TRUE(first_step.value().legal_boundary);
-    EXPECT_EQ(first_step.value().consumed, 2U);
+    EXPECT_EQ(first_step.value().consumed, 1U);
     EXPECT_EQ(first_step.value().known_unconsumed, 0U);
     EXPECT_EQ(first_step.value().unknown, 0U);
     EXPECT_TRUE(writer_->has_pending_tail());
     EXPECT_EQ(queue_->snapshot().queued_records, 0U);
-    EXPECT_EQ(budget_->snapshot().records, 1U);
-    EXPECT_EQ(pool_->snapshot().live_buffers, 1U);
-    EXPECT_EQ(segment_->metadata.snapshot().accepted, 2U);
-    EXPECT_EQ(segment_->metadata.snapshot().consumed, 2U);
+    EXPECT_EQ(budget_->snapshot().records, 2U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 2U);
+    EXPECT_EQ(segment_->metadata.snapshot().accepted, 1U);
+    EXPECT_EQ(segment_->metadata.snapshot().consumed, 1U);
+
+    auto slot = queue_->reserve_terminal_cut();
+    ASSERT_TRUE(slot.ok());
+    auto reply = std::make_shared<pipeline::ControlReply<void>>();
+    queue_->publish_terminal_cut(
+        std::move(slot.value()), pipeline::DrainCutItem{RODAQ_SEAL_REASON_STOP, 7, 3, reply});
+    // Another wake while the predecessor is active must not consume the
+    // original suffix or execute the ordered cut.
+    auto repeated = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(repeated.ok());
+    EXPECT_TRUE(repeated.value().legal_boundary);
+    EXPECT_EQ(repeated.value().consumed, 0U);
+    EXPECT_TRUE(queue_->snapshot().terminal_cut_queued);
+    EXPECT_EQ(budget_->snapshot().records, 2U);
+    EXPECT_EQ(
+        reply->wait(plugin::Deadline::after(1ms).value()).status().code(),
+        StatusCode::DeadlineExceeded);
 
     // The original tail, not a re-queued copy, is consumed first on the next
     // Segment after the legal boundary hands off the old Segment.
@@ -334,13 +351,22 @@ TEST_F(PipelineWriterTest, LegalPartialKeepsOriginalPendingTailAcrossSegments) {
     successor.value()->close_admission();
     auto second_step = writer_->write_available(*queue_, successor.value(), soon());
     ASSERT_TRUE(second_step.ok()) << second_step.status().message();
-    EXPECT_EQ(second_step.value().consumed, 1U);
+    EXPECT_EQ(second_step.value().consumed, 2U);
     EXPECT_FALSE(second_step.value().legal_boundary);
     EXPECT_FALSE(writer_->has_pending_tail());
     EXPECT_EQ(budget_->snapshot().records, 0U);
     EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
-    EXPECT_EQ(successor.value()->metadata.snapshot().accepted, 1U);
-    EXPECT_EQ(successor.value()->metadata.snapshot().consumed, 1U);
+    EXPECT_EQ(successor.value()->metadata.snapshot().accepted, 2U);
+    EXPECT_EQ(successor.value()->metadata.snapshot().consumed, 2U);
+    EXPECT_TRUE(queue_->snapshot().terminal_cut_queued);
+    EXPECT_EQ(
+        reply->wait(plugin::Deadline::after(1ms).value()).status().code(),
+        StatusCode::DeadlineExceeded);
+    auto cut = writer_->write_available(*queue_, successor.value(), soon());
+    ASSERT_TRUE(cut.ok());
+    EXPECT_TRUE(cut.value().control_processed);
+    EXPECT_TRUE(reply->wait(soon()).ok());
+    EXPECT_FALSE(queue_->snapshot().terminal_cut_queued);
 }
 
 TEST_F(PipelineWriterTest, LegalK0BoundaryRequiresExistingOutputAndRetainsTail) {

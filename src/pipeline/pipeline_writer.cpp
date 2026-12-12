@@ -5,6 +5,7 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include <fmt/format.h>
@@ -120,6 +121,10 @@ Result<void> PipelineWriter::observe_usage(RecordingSegment& segment) {
 
 Result<void> PipelineWriter::record_output(
     RecordingSegment& segment, const storage::OutputFacts& facts) {
+    auto unit = validate_instance_unit(facts);
+    if (!unit.ok()) {
+        return unit;
+    }
     OutputSummary summary{
         std::string(facts.unit_name), facts.output_units, facts.policy_unused,
         facts.output_failures};
@@ -136,37 +141,23 @@ Result<void> PipelineWriter::record_output(
     return {};
 }
 
-Result<void> PipelineWriter::sample_output_once(RecordingSegment& segment, bool final) {
-    auto facts = storage_.output_facts();
-    if (!facts.ok() || !storage::abi::valid_output_facts(facts.value())) {
-        // A failed or invalid query is never a fabricated zero. Only an actual
-        // final sample may latch terminal-unknown; a current sample is evidence.
-        if (final) {
-            segment.metadata.record_final_output_unknown();
-        }
-        return Status(StatusCode::Unavailable, {});
-    }
-    OutputSummary summary{
-        std::string(facts.value().unit_name), facts.value().output_units,
-        facts.value().policy_unused, facts.value().output_failures};
-    const auto first_failure = static_cast<StatusCode>(facts.value().first_failure_status);
-    if (final) {
-        auto finalized = segment.metadata.finalize_output(
-            std::move(summary), facts.value().buffered_bytes, first_failure);
-        if (!finalized.ok()) {
-            segment.metadata.record_final_output_unknown();
-            fail(finalized.status().code());
-            return finalized;
-        }
-        return {};
-    }
-    auto observed = segment.metadata.observe_output(
-        std::move(summary), facts.value().buffered_bytes, first_failure);
-    if (!observed.ok()) {
-        fail(observed.status().code());
-        return observed;
+Result<void> PipelineWriter::validate_instance_unit(const storage::OutputFacts& facts) {
+    // Caller has already validated the ABI token and its NUL terminator.
+    if (output_unit_.front() == '\0') {
+        std::copy_n(facts.unit_name, output_unit_.size(), output_unit_.begin());
+    } else if (std::string_view(output_unit_.data()) != facts.unit_name) {
+        fail(StatusCode::DataLoss);
+        return Status(StatusCode::DataLoss, "Storage output unit changed within Instance");
     }
     return {};
+}
+
+Result<void> PipelineWriter::sample_current_output(RecordingSegment& segment) {
+    auto facts = storage_.output_facts();
+    if (!facts.ok()) {
+        return facts.status();
+    }
+    return record_output(segment, facts.value());
 }
 
 Result<void> PipelineWriter::check_output_health(RecordingSegment& segment) {
@@ -376,7 +367,7 @@ Result<void> PipelineWriter::open(
         return active_ == segment ? Result<void>{}
                                   : Result<void>{Status(StatusCode::InvalidState, {})};
     }
-    segment->mark_effects_possible();
+    segment->protect_reservation();
     hard_envelope_.store(false, std::memory_order_release);
     auto staging = volume_->create_staging(identity);
     if (!staging.ok()) {
@@ -391,6 +382,7 @@ Result<void> PipelineWriter::open(
         }
         const storage::SegmentSpec spec{
             {sizeof(spec)}, identity, {path.data(), static_cast<std::uint32_t>(path.size())}};
+        segment->mark_native_open_attempted();
         auto opened = storage_.open_segment(spec, deadline);
         if (!opened.ok()) {
             return opened.status();
@@ -470,6 +462,16 @@ Result<WriterStep> PipelineWriter::write_available(
 
     WriterStep step;
     const bool has_tail = !batch_.empty();
+    if (failure() != StatusCode::Ok) {
+        step.failure = failure();
+        return step;
+    }
+    // The unconsumed suffix belongs to the successor, not the Segment
+    // which returned LegalBoundary. A new wake cannot replay it there.
+    if (has_tail && active_ == segment) {
+        step.legal_boundary = true;
+        return step;
+    }
     if (!has_tail) {
         auto control = process_head_control(queue);
         if (!control.ok()) {
@@ -487,8 +489,8 @@ Result<WriterStep> PipelineWriter::write_available(
             max_records_override != 0
                 ? std::min<std::size_t>(envelope_.max_batch_records, max_records_override)
                 : static_cast<std::size_t>(envelope_.max_batch_records);
-        std::uint64_t byte_limit = std::numeric_limits<std::uint64_t>::max();
-        if (failure() == StatusCode::Ok) {
+        std::uint64_t byte_limit = 0;
+        {
             const auto capacity = segment->capacity_snapshot();
             const auto record_budget = capacity.records < envelope_.max_segment_records
                                            ? envelope_.max_segment_records - capacity.records
@@ -559,11 +561,8 @@ Result<WriterStep> PipelineWriter::write_available(
         (void)check_output_health(*segment);
     }
     if (failure() != StatusCode::Ok) {
-        auto settled = settle(*segment, step, batch_.size(), RecordSettlementKind::KnownUnconsumed);
-        if (!settled.ok()) {
-            return settled.status();
-        }
-        batch_.clear();
+        // None of these Records reached consume_batch. Keep their original
+        // owners until the close path settles them at Instance scope.
         set_pending_tail();
         step.failure = failure();
         return step;
@@ -660,49 +659,73 @@ Result<void> PipelineWriter::abort_segment(
                 active_.get() == segment.get() ? 1 : 0, quiescent_ ? 1 : 0, batch_.size()));
     }
     segment->close_admission();
-    seal_attempted_ = false;
-    // Retain the pre-abort observation as current evidence, never as the final
-    // fact. Only the post-abort query can establish the final OutputFacts.
-    (void)sample_output_once(*segment, false);
-    auto aborted = storage_.abort_segment(deadline);
-    if (!aborted.ok()) {
+    // A successful native Seal ends the Storage Open phase even if Core
+    // rejects its terminal evidence. Do not issue Abort against that closed
+    // native Segment or replace rejected final facts with a fabricated zero.
+    if (seal_phase_ == SealPhase::Completed) {
         segment->metadata.record_final_output_unknown();
-        fail(aborted.status().code());
-        return aborted.status();
+    } else if (segment->effects_possible()) {
+        (void)sample_current_output(*segment);
+        auto aborted = storage_.abort_segment(deadline);
+        if (!aborted.ok()) {
+            segment->metadata.record_final_output_unknown();
+            fail(aborted.status().code());
+            return aborted.status();
+        }
+        // Query only after actual Abort return. A successful abort must have
+        // stopped all pending output; invalid terminal evidence is Unknown.
+        auto facts = storage_.output_facts();
+        if (!facts.ok() || facts.value().buffered_bytes != 0 ||
+            !validate_instance_unit(facts.value()).ok()) {
+            segment->metadata.record_final_output_unknown();
+            fail(facts.ok() ? StatusCode::DataLoss : facts.status().code());
+        } else {
+            const auto& final = facts.value();
+            auto finalized = segment->metadata.finalize_output(
+                OutputSummary{
+                    std::string(final.unit_name), final.output_units, final.policy_unused,
+                    final.output_failures},
+                final.buffered_bytes, static_cast<StatusCode>(final.first_failure_status));
+            if (!finalized.ok()) {
+                segment->metadata.record_final_output_unknown();
+                fail(finalized.status().code());
+            }
+        }
     }
     active_.reset();
-    // Query the final facts strictly after abort returns; a failed or invalid
-    // query makes the final output unknown rather than replaying stale facts.
-    auto final_facts = storage_.output_facts();
-    if (final_facts.ok() && storage::abi::valid_output_facts(final_facts.value())) {
-        OutputSummary summary{
-            std::string(final_facts.value().unit_name), final_facts.value().output_units,
-            final_facts.value().policy_unused, final_facts.value().output_failures};
-        auto finalized = segment->metadata.finalize_output(
-            std::move(summary), final_facts.value().buffered_bytes,
-            static_cast<StatusCode>(final_facts.value().first_failure_status));
-        if (!finalized.ok()) {
-            segment->metadata.record_final_output_unknown();
-        }
-    } else {
-        segment->metadata.record_final_output_unknown();
-    }
-    const auto& limits = segment->metadata.limits();
+    seal_phase_ = SealPhase::NotAttempted;
+    return discard_closed_staging(std::move(segment));
+}
+
+Result<void> PipelineWriter::validate_empty_staging(const RecordingSegment& segment) {
+    const auto& limits = segment.metadata.limits();
     const persistence::SafeTreeLimits tree{
         limits.max_files, limits.max_dirs, limits.max_tree_depth, limits.max_relative_path_bytes,
         limits.max_total_path_bytes};
-    auto discarded =
-        volume_->discard_staging(segment->metadata.segment_id(), tree, limits.max_bytes);
-    if (!discarded.ok()) {
-        fail(discarded.status().code());
-        return discarded.status();
+    auto parent = volume_->open_data_directory();
+    if (!parent.ok()) {
+        return parent.status();
     }
-    return segment->settle_aborted_after_cleanup();
+    auto root = persistence::open_beneath_dir(
+        parent.value().get(), std::to_string(segment.metadata.segment_id()) + ".tmp", 1);
+    if (!root.ok()) {
+        return root.status();
+    }
+    auto scan = persistence::scan_safe_tree(root.value().get(), tree, false);
+    if (!scan.ok()) {
+        return scan.status();
+    }
+    if (!scan.value().files.empty() || !scan.value().dirs_deepest_first.empty() ||
+        scan.value().root_manifest || scan.value().core_temporary) {
+        return Status(StatusCode::DataLoss, "Empty Seal left files in staging");
+    }
+    return volume_->verify();
 }
 
-Result<void> PipelineWriter::settle_empty_seal(std::shared_ptr<RecordingSegment> segment) {
-    if (!segment || active_ || !batch_.empty() || quiescent_) {
-        return Status(StatusCode::InvalidState, "settle_empty_seal invalid state");
+Result<void> PipelineWriter::discard_closed_staging(std::shared_ptr<RecordingSegment> segment) {
+    if (!segment || active_ || quiescent_ || !segment->metadata.snapshot().closed ||
+        !(segment->instance_id == instance_) || !(segment->volume_id == volume_->identity())) {
+        return Status(StatusCode::InvalidState, "discard_closed_staging invalid state");
     }
     const auto& limits = segment->metadata.limits();
     const persistence::SafeTreeLimits tree{
@@ -726,20 +749,21 @@ Result<storage::SegmentSealResult> PipelineWriter::seal(
     const auto metadata = segment->metadata.snapshot();
     const auto physical = segment->capacity_snapshot();
     const bool tail_retained = !batch_.empty() && pending_tail_.load(std::memory_order_acquire);
-    if ((!batch_.empty() && !tail_retained) || quiescent_ || seal_attempted_ ||
-        active_ != segment || !(segment->instance_id == instance_) || !metadata.closed ||
-        physical.writable || metadata.pending_descriptors != 0 ||
-        metadata.consumed != metadata.accepted || metadata.known_unconsumed != 0 ||
-        metadata.unknown != 0 || metadata.accepted == 0) {
+    if ((!batch_.empty() && !tail_retained) || quiescent_ ||
+        seal_phase_ != SealPhase::NotAttempted || active_ != segment ||
+        !(segment->instance_id == instance_) || !metadata.closed || physical.writable ||
+        metadata.pending_descriptors != 0 || metadata.consumed != metadata.accepted ||
+        metadata.known_unconsumed != 0 || metadata.unknown != 0) {
         return Status(
             StatusCode::InvalidState,
             fmt::format(
                 "Seal requires settled closed Segment: batch={} tail={} quiescent={} "
                 "attempted={} active={} closed={} writable={} descriptors={} consumed={} "
                 "known={} unknown={} accepted={}",
-                batch_.size(), tail_retained, quiescent_, seal_attempted_, active_ == segment,
-                metadata.closed, physical.writable, metadata.pending_descriptors, metadata.consumed,
-                metadata.known_unconsumed, metadata.unknown, metadata.accepted));
+                batch_.size(), tail_retained, quiescent_, seal_phase_ != SealPhase::NotAttempted,
+                active_ == segment, metadata.closed, physical.writable,
+                metadata.pending_descriptors, metadata.consumed, metadata.known_unconsumed,
+                metadata.unknown, metadata.accepted));
     }
     if (health_failed_ || failure() != StatusCode::Ok) {
         return Status(StatusCode::Unavailable, "Storage output failure latched");
@@ -748,7 +772,7 @@ Result<storage::SegmentSealResult> PipelineWriter::seal(
     if (!health.ok()) {
         return health.status();
     }
-    seal_attempted_ = true;
+    seal_phase_ = SealPhase::Attempted;
     auto verified = volume_->verify();
     if (!verified.ok()) {
         fail(verified.status().code());
@@ -758,18 +782,42 @@ Result<storage::SegmentSealResult> PipelineWriter::seal(
     if (!sealed.ok()) {
         // Seal failure keeps the immediate query as current/fault evidence only.
         // Abort establishes the terminal facts; do not predeclare them final.
-        (void)sample_output_once(*segment, false);
+        (void)sample_current_output(*segment);
         fail(sealed.status().code());
         return sealed.status();
     }
+    seal_phase_ = SealPhase::Completed;
     const auto& final = sealed.value().final_output;
+    auto retained = storage_.output_facts();
+    if (!retained.ok()) {
+        fail(retained.status().code());
+        return retained.status();
+    }
+    const auto& confirmed = retained.value();
+    if (std::string_view(final.unit_name) != confirmed.unit_name ||
+        final.output_units != confirmed.output_units ||
+        final.policy_unused != confirmed.policy_unused ||
+        final.output_failures != confirmed.output_failures ||
+        final.buffered_bytes != confirmed.buffered_bytes ||
+        final.first_failure_status != confirmed.first_failure_status ||
+        !validate_instance_unit(final).ok()) {
+        fail(StatusCode::DataLoss);
+        return Status(StatusCode::DataLoss, "SealResult differs from retained Storage facts");
+    }
+    if (final.output_units == 0) {
+        auto empty = validate_empty_staging(*segment);
+        if (!empty.ok()) {
+            fail(empty.status().code());
+            return empty.status();
+        }
+    }
     auto finalized = segment->metadata.finalize_output(
         OutputSummary{
             std::string(final.unit_name), final.output_units, final.policy_unused,
             final.output_failures},
         final.buffered_bytes, static_cast<StatusCode>(final.first_failure_status));
     if (!finalized.ok()) {
-        (void)sample_output_once(*segment, false);
+        (void)sample_current_output(*segment);
         fail(StatusCode::DataLoss);
         return Status(StatusCode::DataLoss, "SealResult inconsistent with trusted output facts");
     }
@@ -780,7 +828,7 @@ Result<storage::SegmentSealResult> PipelineWriter::seal(
     }
     observe_physical_progress(segment->metadata.segment_id(), sealed.value().total_physical_bytes);
     active_.reset();
-    seal_attempted_ = false;
+    seal_phase_ = SealPhase::NotAttempted;
     return sealed;
 }
 

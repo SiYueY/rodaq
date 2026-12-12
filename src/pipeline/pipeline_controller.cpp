@@ -436,10 +436,12 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
     if (!idle.ok()) {
         return idle.status();
     }
-    auto segment = std::atomic_load(&output->segment);
-    const bool finalized_settled = state_->data_settled.load() && state_->current_finalized;
-    if (finalized_settled) {
-        segment.reset();
+    std::shared_ptr<RecordingSegment> segment;
+    {
+        std::lock_guard<std::mutex> slots(state_->segments);
+        if (!state_->data_settled.load() || !state_->current_finalized) {
+            segment = std::atomic_load(&output->segment);
+        }
     }
     if (!segment) {
         const auto queue = output->instance->queue.snapshot();
@@ -515,6 +517,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
         if (!executed.ok()) {
             return executed.status();
         }
+        if (step->failure != StatusCode::Ok) {
+            output->fail(step->failure);
+            break;
+        }
         if (step->segment_full || step->legal_boundary) {
             if (!allocate_segment_id) {
                 return Status(StatusCode::ResourceExhausted, "Segment envelope reached");
@@ -570,6 +576,27 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
                 aborted.status().code(),
                 std::string("polluted abort failed: ") + std::string(aborted.status().message()));
         }
+        // Nothing else in the closed FIFO was provided to Storage. It is
+        // Instance-level KnownUnconsumed, not input charged to the failed
+        // Segment's hard envelope.
+        UnsegmentedDiscard discarded;
+        if (output->writer) {
+            auto settled = output->execute(output, [output, writer_failure, &discarded] {
+                auto result = output->writer->discard_unsegmented(
+                    output->instance->queue,
+                    writer_failure == StatusCode::Ok ? StatusCode::DataLoss : writer_failure,
+                    output->instance->queue.snapshot().capacity);
+                if (!result.ok()) {
+                    return Result<void>(result.status());
+                }
+                discarded = result.value();
+                return Result<void>{};
+            });
+            if (!settled.ok()) {
+                return settled.status();
+            }
+            state_->add_segmentless(discarded.records, discarded.bytes);
+        }
         auto retire_status = state_->retire_segment(segment);
         if (!retire_status.ok()) {
             output->fail(retire_status.status().code());
@@ -585,7 +612,7 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
                 : (writer_failure != StatusCode::Ok ? writer_failure : StatusCode::DataLoss);
         return Status(failure_code, "failed Segment was not published");
     }
-    if (facts.accepted == 0) {
+    if (facts.accepted == 0 && !segment->effects_possible()) {
         auto aborted = abort_current(segment);
         if (!aborted.ok()) {
             return Status(aborted.status().code(), "empty abort failed");
@@ -658,7 +685,7 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
         // reservation without publishing an empty Data object.
         const bool valid_empty = seal->files.empty() && seal->total_physical_bytes == 0;
         auto settled = output->execute(
-            output, [output, segment] { return output->writer->settle_empty_seal(segment); });
+            output, [output, segment] { return output->writer->discard_closed_staging(segment); });
         if (!settled.ok()) {
             return settled.status();
         }
@@ -677,18 +704,22 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
         }
         return std::optional<data::SealedSegment>{};
     }
+    // Validate and retire the final facts before transferring the move-only
+    // reservation. A failed aggregate must not lose the staging owner.
+    auto retire_status = state_->retire_segment(segment);
+    if (!retire_status.ok()) {
+        output->fail(retire_status.status().code());
+        auto discarded = state_->reject_closed_segment(segment);
+        return discarded.ok() ? retire_status.status() : discarded.status();
+    }
     auto handoff = build_sealed_segment(
         segment, std::move(*seal), state_->options.envelope, state_->options.manifest_limits,
         id.value());
     if (!handoff.ok()) {
-        return handoff.status();
+        output->fail(handoff.status().code());
+        auto discarded = state_->reject_closed_segment(segment);
+        return discarded.ok() ? handoff.status() : discarded.status();
     }
-    auto retire_status = state_->retire_segment(segment);
-    if (!retire_status.ok()) {
-        output->fail(retire_status.status().code());
-        return retire_status.status();
-    }
-    state_->current_finalized = true;
     state_->data_handed_off = true;
     return std::optional<data::SealedSegment>(std::move(handoff.value()));
 }
@@ -935,8 +966,10 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
         }
         result.records = state_->closed_records;
         result.records.known_unconsumed += state_->segmentless.known_unconsumed;
-        result.ended_output = state_->ended_output;
         result.ended_output_unknown = state_->ended_output_unknown;
+        if (!result.ended_output_unknown) {
+            result.ended_output = state_->ended_output;
+        }
         result.committed_data_count = state_->committed_data_count;
         result.data_work_id = state_->data_work.load();
         result.committed_bytes = state_->committed_bytes;

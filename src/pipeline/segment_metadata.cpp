@@ -24,18 +24,21 @@ struct DescriptorEntry {
 // is latched. output_units/buffered_bytes may legitimately move in either
 // direction (for example a legal domain discard).
 StatusCode validate_output_observation(
-    const SegmentMetadataSnapshot& trusted, const OutputSummary& next,
-    StatusCode first_failure) noexcept {
+    const SegmentMetadataSnapshot& trusted, const OutputSummary& next, StatusCode first_failure,
+    StatusCode first_storage_failure) noexcept {
+    if ((next.output_failures == 0) != (first_failure == StatusCode::Ok)) {
+        return StatusCode::DataLoss;
+    }
     if (trusted.current_output.has_value()) {
         if (trusted.current_output->unit_name != next.unit_name) {
             return StatusCode::DataLoss;
         }
-        if (next.output_failures < trusted.current_output->output_failures) {
+        if (next.output_failures < trusted.current_output->output_failures ||
+            next.policy_unused < trusted.current_output->policy_unused) {
             return StatusCode::DataLoss;
         }
     }
-    if (trusted.first_failure_status != StatusCode::Ok && first_failure != StatusCode::Ok &&
-        first_failure != trusted.first_failure_status) {
+    if (first_storage_failure != StatusCode::Ok && first_failure != first_storage_failure) {
         return StatusCode::DataLoss;
     }
     return StatusCode::Ok;
@@ -62,6 +65,7 @@ struct SegmentMetadataState {
     std::vector<DescriptorEntry> descriptors;
     mutable std::mutex mutex;
     SegmentMetadataSnapshot facts;
+    StatusCode first_storage_failure{StatusCode::Ok};
     std::uint64_t first_receive{std::numeric_limits<std::uint64_t>::max()};
     std::uint64_t last_receive{0};
     std::int64_t min_realtime{std::numeric_limits<std::int64_t>::max()};
@@ -252,12 +256,16 @@ void SegmentMetadata::observe_usage(const storage::SegmentUsage& usage) noexcept
 Result<void> SegmentMetadata::observe_output(
     OutputSummary summary, std::uint64_t buffered_bytes, StatusCode first_failure) noexcept {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    const auto status = validate_output_observation(state_->facts, summary, first_failure);
+    const auto status = validate_output_observation(
+        state_->facts, summary, first_failure, state_->first_storage_failure);
     if (status != StatusCode::Ok) {
         return Status(status, {});
     }
-    if (first_failure != StatusCode::Ok && state_->facts.first_failure_status == StatusCode::Ok) {
-        state_->facts.first_failure_status = first_failure;
+    if (first_failure != StatusCode::Ok) {
+        state_->first_storage_failure = first_failure;
+        if (state_->facts.first_failure_status == StatusCode::Ok) {
+            state_->facts.first_failure_status = first_failure;
+        }
     }
     state_->facts.current_output = std::move(summary);
     state_->facts.buffered_bytes = buffered_bytes;
@@ -267,12 +275,16 @@ Result<void> SegmentMetadata::observe_output(
 Result<void> SegmentMetadata::finalize_output(
     OutputSummary summary, std::uint64_t buffered_bytes, StatusCode first_failure) noexcept {
     std::lock_guard<std::mutex> lock(state_->mutex);
-    const auto status = validate_output_observation(state_->facts, summary, first_failure);
+    const auto status = validate_output_observation(
+        state_->facts, summary, first_failure, state_->first_storage_failure);
     if (status != StatusCode::Ok) {
         return Status(status, {});
     }
-    if (first_failure != StatusCode::Ok && state_->facts.first_failure_status == StatusCode::Ok) {
-        state_->facts.first_failure_status = first_failure;
+    if (first_failure != StatusCode::Ok) {
+        state_->first_storage_failure = first_failure;
+        if (state_->facts.first_failure_status == StatusCode::Ok) {
+            state_->facts.first_failure_status = first_failure;
+        }
     }
     state_->facts.final_output = std::move(summary);
     state_->facts.final_output_unknown = false;

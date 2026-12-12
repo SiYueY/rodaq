@@ -99,8 +99,7 @@ Result<void> RecordingSegment::observe_usage(const storage::SegmentUsage& usage)
     return {};
 }
 
-void RecordingSegment::mark_effects_possible() noexcept {
-    effects_possible_.store(true, std::memory_order_release);
+void RecordingSegment::protect_reservation() noexcept {
     std::lock_guard<std::mutex> lock(mutex_);
     if (reservation_) {
         reservation_->mark_effects_possible();

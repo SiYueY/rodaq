@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <memory>
@@ -107,9 +108,9 @@ public:
     Result<storage::SegmentSealResult> seal(
         std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline,
         storage::SealReason reason = RODAQ_SEAL_REASON_ROTATION);
-    // Completes a Storage-confirmed legal empty close: clears staging and
-    // settles the reservation without publishing Data.
-    Result<void> settle_empty_seal(std::shared_ptr<RecordingSegment> segment);
+    // Clears staging and settles a closed Segment which will not be published.
+    // Native Seal or Abort must already have returned successfully.
+    Result<void> discard_closed_staging(std::shared_ptr<RecordingSegment> segment);
     Result<void> quiesce(plugin::Deadline deadline);
     WriterProgress progress() const;
     StatusCode failure() const noexcept { return failure_.load(std::memory_order_acquire); }
@@ -129,7 +130,9 @@ private:
     Result<void> prepare_descriptor_impl(
         DescriptorRef descriptor, plugin::Deadline deadline, bool allow_after_fence);
     Result<void> record_output(RecordingSegment& segment, const storage::OutputFacts& facts);
-    Result<void> sample_output_once(RecordingSegment& segment, bool final);
+    Result<void> sample_current_output(RecordingSegment& segment);
+    Result<void> validate_instance_unit(const storage::OutputFacts& facts);
+    Result<void> validate_empty_staging(const RecordingSegment& segment);
     void set_pending_tail() noexcept;
 
     storage::Handle storage_;
@@ -143,8 +146,11 @@ private:
     std::vector<DescriptorRef> catalog_;
     std::uint32_t catalog_capacity_{0};
     std::atomic<StatusCode> failure_{StatusCode::Ok};
+    // ABI unit token is nonempty and fixed for the entire Writer Instance.
+    std::array<char, 32> output_unit_{};
     bool health_failed_{false};
-    bool seal_attempted_{false};
+    enum class SealPhase { NotAttempted, Attempted, Completed };
+    SealPhase seal_phase_{SealPhase::NotAttempted};
     bool quiescent_{false};
     std::atomic<bool> pending_tail_{false};
     std::atomic<bool> hard_envelope_{false};

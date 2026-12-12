@@ -115,7 +115,9 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                 facts.unknown_records = source.records.unknown;
                 facts.pending_records = source.quiescence.unsettled_records;
                 facts.committed_data_count = source.committed_data_count;
-                facts.ended_output = source.ended_output;
+                if (!source.ended_output_unknown) {
+                    facts.ended_output = source.ended_output;
+                }
                 if (source.current_output) {
                     facts.current_output = SegmentOutputSnapshot{
                         source.segment_id,

@@ -360,7 +360,7 @@ TEST_F(AdmissionTest, AcceptedCopyAndActualFileTransferAllOwnershipIntoAtomicCom
     ASSERT_TRUE(record);
     auto staging = managed_volume_->create_staging(7);
     ASSERT_TRUE(staging.ok());
-    segment_->mark_effects_possible();
+    segment_->protect_reservation();
     const auto view = record->view();
     std::ofstream file(staging.value() / "data.mcap", std::ios::binary);
     file.write(reinterpret_cast<const char*>(view.payload.data), view.payload.size);

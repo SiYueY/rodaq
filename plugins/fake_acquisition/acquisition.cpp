@@ -9,6 +9,8 @@
 #include <condition_variable>
 #include <cstdint>
 #include <iterator>
+#include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -54,7 +56,7 @@ public:
                     item.key() != "hlc_physical_ms" && item.key() != "hlc_unix_epoch" &&
                     item.key() != "payload_bytes" && item.key() != "period_us" &&
                     item.key() != "record_limit" && item.key() != "schema_change_after" &&
-                    item.key() != "delay_ms") {
+                    item.key() != "delay_ms" && item.key() != "script_release_path") {
                     return Status(StatusCode::InvalidArgument, {});
                 }
             }
@@ -62,7 +64,8 @@ public:
             constexpr std::string_view modes[]{
                 "normal",       "fail_prepare",     "fail_start",     "late_start",
                 "fail_quiesce", "fail_shutdown",    "terminal_event", "invalid_attempt",
-                "stale_token",  "oversize_attempt", "late_shutdown",  "silent"};
+                "stale_token",  "oversize_attempt", "late_shutdown",  "silent",
+                "scripted"};
             if (std::find(std::begin(modes), std::end(modes), mode_) == std::end(modes)) {
                 return Status(StatusCode::InvalidArgument, {});
             }
@@ -111,6 +114,11 @@ public:
             filter_non_data_every_ = integer("filter_non_data_every", 0, 1000);
             if (period_us_ == 0 ||
                 (filter_non_data_every_ && profile_ != "dds_keyed" && profile_ != "zenoh_kv")) {
+                return Status(StatusCode::InvalidArgument, {});
+            }
+            script_release_path_ = config.value("script_release_path", std::string{});
+            if (mode_ == "scripted" && (script_release_path_.empty() || record_limit_ == 0 ||
+                                        deferred_bind_ || profile_ != "raw" || payload != 4)) {
                 return Status(StatusCode::InvalidArgument, {});
             }
             payload_.resize(static_cast<std::size_t>(payload));
@@ -399,7 +407,43 @@ private:
         std::fill(payload_.begin(), payload_.end(), 0xee);
     }
 
+    Result<void> produce_script() {
+        // Only the qualification fixture releases this finite, ordered source
+        // after the host has opened admission. No pre-open attempts are lost.
+        const auto limit = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!stopping_.load(std::memory_order_acquire) &&
+               !std::filesystem::exists(script_release_path_)) {
+            if (std::chrono::steady_clock::now() >= limit) {
+                return Status(StatusCode::DeadlineExceeded, {});
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        for (std::uint64_t event = 1;
+             event <= record_limit_ && !stopping_.load(std::memory_order_acquire); ++event) {
+            const auto& stream = streams_[(event - 1) % streams_.size()];
+            fill_payload(event);
+            acquisition::RecordAttempt attempt{};
+            attempt.header.struct_size = sizeof(attempt);
+            attempt.stream_id = stream.id;
+            attempt.descriptor_id = stream.descriptor_id;
+            attempt.payload = {payload_.data(), static_cast<std::uint32_t>(payload_.size())};
+            const auto disposition = callbacks_.submit_record(attempt);
+            std::fill(payload_.begin(), payload_.end(), 0xee);
+            if (disposition != RODAQ_SUBMIT_ACCEPTED) {
+                return Status(StatusCode::DataLoss, "Scripted source record rejected");
+            }
+            std::unique_lock<std::mutex> lock(mutex_);
+            changed_.wait_for(lock, std::chrono::microseconds(period_us_), [&] {
+                return stopping_.load(std::memory_order_acquire);
+            });
+        }
+        return {};
+    }
+
     Result<void> produce() {
+        if (mode_ == "scripted") {
+            return produce_script();
+        }
         if (mode_ == "terminal_event") {
             return Status(StatusCode::Unavailable, {});
         }
@@ -472,6 +516,7 @@ private:
     std::vector<Stream> streams_;
     std::vector<std::uint8_t> payload_;
     std::string mode_{"normal"};
+    std::string script_release_path_;
     plugin::ApplicationLogger logger_;
     std::string profile_{"raw"};
     bool deferred_bind_{false};

@@ -90,7 +90,11 @@ public:
                 "fail_abort",
                 "fail_abort_once",
                 "abort_facts_unknown",
-                "seal_drift"};
+                "seal_drift",
+                "unit_drift_segment",
+                "seal_count_drift",
+                "empty_residue",
+                "output_overflow"};
             if (std::find(std::begin(modes), std::end(modes), mode_) == std::end(modes)) {
                 return Status(StatusCode::InvalidArgument, {});
             }
@@ -152,6 +156,7 @@ public:
             return Status(StatusCode::ResourceExhausted, {});
         }
         limits_ = config;
+        boundary_tail_.reserve(config.max_batch_records);
         catalog_.resize(catalog_slots_);
         for (auto& entry : catalog_) {
             entry.encoded.reserve(static_cast<std::size_t>(descriptor_bytes_));
@@ -219,6 +224,7 @@ public:
         if (segment.staging_directory.size > 4095) {
             return Status(StatusCode::ResourceExhausted, {});
         }
+        ++open_count_;
         const std::string path(segment.staging_directory.data, segment.staging_directory.size);
         const int directory = open(path.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (directory < 0) {
@@ -251,7 +257,11 @@ public:
         consumed_total_ = 0;
         output_failures_ = force_failures_ ? 1 : 0;
         first_failure_ = force_failures_ ? RODAQ_STATUS_UNAVAILABLE : RODAQ_STATUS_OK;
-        boundary_once_ = false;
+        // The "once" partial fixture emits one boundary in the Instance;
+        // legal_k0_once retains its existing per-Segment semantics.
+        if (mode_ != "legal_partial_once") {
+            boundary_once_ = false;
+        }
         async_failure_armed_ = false;
         buffered_records_.clear();
         buffered_bytes_ = 0;
@@ -346,6 +356,17 @@ public:
                  RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY,
                  0}};
         }
+        if (!boundary_tail_.empty()) {
+            if (open_count_ == boundary_segment_ || batch.count < boundary_tail_.size()) {
+                return Status(StatusCode::DataLoss, "Retained tail reached the wrong Segment");
+            }
+            for (std::size_t i = 0; i < boundary_tail_.size(); ++i) {
+                if (batch.records[i].payload.data != boundary_tail_[i]) {
+                    return Status(StatusCode::DataLoss, "Retained payload backing was replaced");
+                }
+            }
+            boundary_tail_.clear();
+        }
         const bool non_ok_partial = mode_ == "prefix_unwritten" || mode_ == "prefix_unknown";
         const bool legal_partial =
             mode_ == "legal_partial" || (mode_ == "legal_partial_once" && !boundary_once_);
@@ -366,6 +387,12 @@ public:
         }
         if (legal_partial && consumed < batch.count) {
             boundary_once_ = true;
+            if (mode_ == "legal_partial_once") {
+                boundary_segment_ = open_count_;
+                for (auto i = consumed; i < batch.count; ++i) {
+                    boundary_tail_.push_back(batch.records[i].payload.data);
+                }
+            }
             return {
                 Status{},
                 {{sizeof(storage::BatchResult)},
@@ -449,12 +476,17 @@ public:
         storage::OutputFacts facts{};
         facts.header.struct_size = sizeof(facts);
         ++facts_calls_;
-        const char* unit =
-            (unit_drift_call_ != 0 && facts_calls_ > unit_drift_call_) ? "other" : "record";
+        const char* unit = ((unit_drift_call_ != 0 && facts_calls_ > unit_drift_call_) ||
+                            (mode_ == "unit_drift_segment" && open_count_ > 1))
+                               ? "other"
+                               : "record";
         std::memcpy(facts.unit_name, unit, std::strlen(unit) + 1);
         const auto unused = (mode_ == "buffered_empty" || mode_ == "discard_all") ? consumed_total_
                                                                                   : policy_unused_;
         facts.output_units = records_ > unused ? records_ - unused : 0;
+        if (mode_ == "output_overflow" && open_count_ == 1 && facts.output_units != 0) {
+            facts.output_units = std::numeric_limits<std::uint64_t>::max();
+        }
         facts.policy_unused = unused;
         facts.output_failures = output_failures_;
         facts.first_failure_status = first_failure_;
@@ -519,6 +551,16 @@ public:
         auto facts = output_facts();
         if (facts.ok()) {
             result.final_output = facts.value();
+        }
+        if (mode_ == "seal_count_drift") {
+            ++result.final_output.output_units;
+        }
+        if (mode_ == "empty_residue") {
+            // Claim legal Empty while a real file remains in staging.
+            records_ = 0;
+            result.final_output.output_units = 0;
+            result.files.clear();
+            result.total_physical_bytes = 0;
         }
         if (mode_ == "seal_drift") {
             // Deliberately inconsistent with the trusted current facts to prove
@@ -683,6 +725,7 @@ private:
     std::string write_release_path_;
     std::uint64_t unit_drift_call_{0};
     mutable std::uint64_t facts_calls_{0};
+    std::uint64_t open_count_{0};
     std::uint32_t prefix_{1};
     std::uint32_t delay_ms_{100};
     std::uint64_t descriptor_bytes_{65536};
@@ -697,6 +740,8 @@ private:
     mutable std::uint64_t output_failures_{0};
     mutable rodaq_status_code_t first_failure_{RODAQ_STATUS_OK};
     bool boundary_once_{false};
+    std::uint64_t boundary_segment_{0};
+    std::vector<const std::uint8_t*> boundary_tail_;
     bool abort_failed_once_{false};
     bool force_failures_{false};
     bool fail_on_non_ok_{false};

@@ -181,7 +181,13 @@ struct PipelineController::WriterDomain {
                     continue_draining = false;
                 } else if (owner->writer) {
                     const auto head = owner->instance->queue.peek_kind();
-                    if (head && *head == QueueItemKind::Record && !segment) {
+                    const bool tail = owner->writer->has_pending_tail();
+                    if (owner->failure.load() != StatusCode::Ok) {
+                        // Controller settles the faulted FIFO after native return.
+                        continue_draining = false;
+                    }
+                    if (continue_draining && (tail || (head && *head == QueueItemKind::Record)) &&
+                        !segment) {
                         if (!owner->acquire_segment) {
                             owner->fail(StatusCode::InvalidState);
                             continue_draining = false;
@@ -196,7 +202,7 @@ struct PipelineController::WriterDomain {
                             }
                         }
                     }
-                    if (continue_draining && head && *head != QueueItemKind::Record) {
+                    if (continue_draining && !tail && head && *head != QueueItemKind::Record) {
                         auto ctrl = owner->writer->process_head_control(owner->instance->queue);
                         if (!ctrl.ok()) {
                             owner->fail(ctrl.status().code());
@@ -204,7 +210,7 @@ struct PipelineController::WriterDomain {
                         } else {
                             progressed = ctrl.value();
                         }
-                    } else if (continue_draining && head && segment) {
+                    } else if (continue_draining && (tail || head) && segment) {
                         auto result = owner->writer->write_available(
                             owner->instance->queue, segment, deadline.value());
                         if (!result.ok()) {
@@ -356,6 +362,8 @@ struct PipelineController::State {
     // legal predecessor and leave remaining input for Instance settlement.
     Result<std::optional<data::SealedSegment>> seal_without_successor(
         plugin::Deadline deadline, storage::SealReason reason);
+    // Reject a native-closed Segment before moving its reservation to Commit.
+    Result<void> reject_closed_segment(const std::shared_ptr<RecordingSegment>& segment);
     // Adds one final Segment fact set to the Instance aggregate exactly once.
     Result<void> retire_segment(const std::shared_ptr<RecordingSegment>& segment);
     // Records admitted inputs that terminated before any Segment existed.
