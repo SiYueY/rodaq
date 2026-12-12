@@ -671,7 +671,6 @@ void PipelineController::observe_committed(const DataSummary& summary) {
 Result<PipelineSnapshot> PipelineController::snapshot() const {
     PipelineSnapshot result;
     result.identity = state_->options.identity;
-    result.gate = state_->output->instance->gate.snapshot();
     result.queue = state_->output->instance->queue.snapshot();
     const auto sample = [&]() -> Result<time::ClockSample> {
         try {
@@ -729,6 +728,16 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
         }
         result.quiescence.admission_candidates += segment->capacity_snapshot().candidates;
     }
+
+    // Admission owns the instance total, including records still queued or held
+    // by the Writer. Sample it after segment settlement so a concurrent commit
+    // cannot contribute a settled record without its matching acceptance.
+    result.gate = state_->output->instance->gate.snapshot();
+    if (result.records.accepted > result.gate.accepted_records) {
+        return Status(StatusCode::DataLoss, "Segment attribution exceeds accepted records");
+    }
+    result.records.accepted = result.gate.accepted_records;
+
     if (current) {
         result.segment_id = current->metadata.segment_id();
         result.capacity = current->capacity_snapshot();

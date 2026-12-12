@@ -55,6 +55,16 @@ bool wait_until(const std::function<bool()>& predicate) {
 
 std::atomic<bool> clock_failed{false};
 
+struct Blocker final : rodaq::Work {
+    std::promise<void> entered;
+    std::shared_future<void> release;
+
+    void run() noexcept override {
+        entered.set_value();
+        release.wait();
+    }
+};
+
 class PipelineControllerTest : public testing::Test {
 protected:
     void SetUp() override {
@@ -367,6 +377,16 @@ TEST_F(PipelineControllerTest, FailedSamplingRetainsPreviousRuntimeAndMarksStale
     auth.control_generation = 7;
     auth.prepared_monotonic = prepared.value().prepared_monotonic;
     auth.opened_monotonic = prepared.value().prepared_monotonic;
+
+    // Freeze consumption so the initial publication must account for queued
+    // records even though no physical segment has attributed them yet.
+    std::promise<void> release;
+    auto blocker = std::make_shared<Blocker>();
+    blocker->release = release.get_future().share();
+    auto entered = blocker->entered.get_future();
+    ASSERT_TRUE(lane_->submit(blocker).ok());
+    EXPECT_EQ(entered.wait_for(1s), std::future_status::ready);
+
     EXPECT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
     EXPECT_TRUE(
         wait_until([&] { return controller->snapshot().value().gate.accepted_records >= 2; }));
@@ -381,9 +401,17 @@ TEST_F(PipelineControllerTest, FailedSamplingRetainsPreviousRuntimeAndMarksStale
     auto config = std::make_shared<rodaq::TaskConfig>();
     config->pipelines.push_back(definition);
     auto first = rodaq::task::make_task_publication(entry, config, 1);
+    const auto cut = controller->snapshot();
+    release.set_value();
+
+    ASSERT_TRUE(cut.ok());
+    EXPECT_EQ(cut.value().records.accepted, cut.value().gate.accepted_records);
+    EXPECT_EQ(cut.value().quiescence.unsettled_records, cut.value().gate.accepted_records);
     ASSERT_TRUE(first.ok());
     ASSERT_TRUE(first.value()->runtime.pipelines[0].facts);
     const auto accepted = first.value()->runtime.pipelines[0].facts->accepted_records;
+    EXPECT_EQ(accepted, cut.value().gate.accepted_records);
+    EXPECT_EQ(first.value()->runtime.pipelines[0].facts->unsettled_records, accepted);
     EXPECT_GE(accepted, 2U);
     clock_failed.store(true);
     auto stale = rodaq::task::make_task_publication(entry, config, 2, first.value().get());
@@ -742,14 +770,6 @@ TEST_F(PipelineControllerTest, TaskStopSettlesBothSegmentsAfterInterruptedRotati
     // Block the actual Writer lane after successor descriptor preparation, before
     // the Segment cut. A producer schedules the pump behind the blocker. The
     // real wait_idle deadline then leaves a valid post-cut successor in place.
-    struct Blocker final : rodaq::Work {
-        std::promise<void> entered;
-        std::shared_future<void> release;
-        void run() noexcept override {
-            entered.set_value();
-            release.wait();
-        }
-    };
     std::promise<void> release;
     auto blocker = std::make_shared<Blocker>();
     blocker->release = release.get_future().share();
@@ -937,14 +957,6 @@ TEST_F(PipelineControllerTest, TaskCloseTimeoutRetainsQueuedPipelineOwnership) {
     for (const auto child_capacity : {1U, 8U}) {
         auto cleanup = rodaq::ExecutionLane::create(2, 8).value();
         auto children = rodaq::ExecutionLane::create(1, child_capacity).value();
-        struct Blocker final : rodaq::Work {
-            std::promise<void> entered;
-            std::shared_future<void> release;
-            void run() noexcept override {
-                entered.set_value();
-                release.wait();
-            }
-        };
         std::promise<void> release;
         auto blocker = std::make_shared<Blocker>();
         blocker->release = release.get_future().share();
