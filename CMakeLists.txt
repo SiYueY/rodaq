@@ -124,7 +124,7 @@ target_sources(rodaq_daq_obj PRIVATE
     src/pipeline/recording_instance.cpp)
 add_library(rodaq_daq SHARED $<TARGET_OBJECTS:rodaq_daq_obj>)
 add_library(rodaq::daq ALIAS rodaq_daq)
-set_target_properties(rodaq_daq PROPERTIES EXPORT_NAME daq)
+set_target_properties(rodaq_daq PROPERTIES EXPORT_NAME daq INSTALL_RPATH "$ORIGIN")
 target_compile_definitions(rodaq_daq_obj PRIVATE RODAQ_APPLICATION_VERSION="${PROJECT_VERSION}")
 target_link_libraries(rodaq_daq PUBLIC rodaq::plugin
     PRIVATE nlohmann_json::nlohmann_json OpenSSL::Crypto)

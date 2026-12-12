@@ -51,3 +51,16 @@ if(RODAQ_EXPECT_ROS2)
         target_link_options(ros2_consumer PRIVATE -fsanitize=thread)
     endif()
 endif()
+
+add_executable(config_document_consumer config_document.cpp)
+target_link_libraries(config_document_consumer PRIVATE rodaq::daq rodaq::plugin)
+set_target_properties(config_document_consumer PROPERTIES
+    CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON CXX_EXTENSIONS OFF)
+
+if(RODAQ_SANITIZER STREQUAL "address-undefined")
+    target_compile_options(config_document_consumer PRIVATE -fsanitize=address,undefined)
+    target_link_options(config_document_consumer PRIVATE -fsanitize=address,undefined)
+elseif(RODAQ_SANITIZER STREQUAL "thread")
+    target_compile_options(config_document_consumer PRIVATE -fsanitize=thread)
+    target_link_options(config_document_consumer PRIVATE -fsanitize=thread)
+endif()
