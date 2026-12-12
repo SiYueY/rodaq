@@ -154,6 +154,48 @@ TEST(DeploymentConfigU1, PreservesInputGreaterThanPhysicalWithoutSilentClamping)
     EXPECT_EQ(load_deployment_config(path).status().code(), StatusCode::InvalidArgument);
 }
 
+TEST(DeploymentConfigU1, RejectsUnrepresentableProfilesBeforeOpeningRoots) {
+    TempDir dir("profile-bounds");
+    const auto path = dir.path / "deployment.json";
+    auto doc = base_deployment_v2();
+    auto& profiles = doc["daq"]["profiles"];
+    profiles = nlohmann::json::array({{{"name", "sample"}}});
+
+    const auto reject = [&](const char* key, std::uint64_t value) {
+        SCOPED_TRACE(key);
+        profiles[0][key] = value;
+        std::ofstream(path) << doc.dump();
+        EXPECT_EQ(load_deployment_config(path).status().code(), StatusCode::InvalidArgument);
+        profiles[0].erase(key);
+    };
+    reject("max_descriptor_metadata_bytes", 128 * 1024 + 1);
+    reject("max_records", 1ULL << 32);
+    reject("max_prepared_descriptors", 0);
+    reject("queue_capacity", 65537);
+    reject("callback_concurrency", 1025);
+    reject("payload_min_chunk_bytes", 0);
+    reject("segment_reservation_bytes", std::numeric_limits<std::uint64_t>::max());
+
+    profiles[0]["max_descriptor_metadata_bytes"] = 128 * 1024;
+    std::ofstream(path) << doc.dump();
+    EXPECT_TRUE(load_deployment_config(path).ok());
+
+    rodaq::DaqOpenOptions opts;
+    opts.state_root = dir.path / "state";
+    opts.volume_root = dir.path / "volume";
+    opts.mode = rodaq::DaqOpenMode::Initialize;
+    opts.qualified_runtime_profile_id = "profile-bounds";
+    opts.allowed_backends.push_back(
+        {"rodaq.fake.storage", "1.0.0", rodaq::BackendRole::Storage, "fake",
+         rodaq::SupportStatus::Required, rodaq::QualificationStatus::Qualified});
+    auto& profile = opts.profiles.emplace_back();
+    profile.name = "sample";
+    profile.max_descriptor_metadata_bytes = 128 * 1024 + 1;
+    EXPECT_EQ(rodaq::DaqRuntime::open(opts).status().code(), StatusCode::InvalidArgument);
+    EXPECT_FALSE(fs::exists(opts.state_root));
+    EXPECT_FALSE(fs::exists(opts.volume_root));
+}
+
 TEST(DeploymentConfigU1, EnforcesTaskCapsAndReservationOverflow) {
     TempDir dir("caps-overflow");
     const auto path = dir.path / "deployment.json";

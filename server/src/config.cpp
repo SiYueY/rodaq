@@ -1,6 +1,7 @@
 #include "config.hpp"
 
 #include "api/json_codec.hpp"
+#include "resource_profile.hpp"
 
 #include <algorithm>
 #include <arpa/inet.h>
@@ -421,32 +422,6 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
                 !read_opt_int(p, "max_prepared_descriptors", profile.max_prepared_descriptors)) {
                 return Status(StatusCode::InvalidArgument, "invalid daq profile setting");
             }
-            if (profile.max_segment_physical_bytes == 0 || profile.max_segment_records == 0 ||
-                profile.max_segment_input_bytes == 0 || profile.max_batch_records == 0 ||
-                profile.max_batch_input_bytes == 0 || profile.max_payload_bytes == 0 ||
-                profile.max_logical_bytes == 0 || profile.payload_pool_bytes == 0 ||
-                profile.max_manifest_bytes == 0 || profile.control_queue_capacity == 0 ||
-                profile.control_queue_capacity > 65536 || profile.max_segment_file_count == 0 ||
-                profile.max_segment_file_count > 4096 || profile.max_segment_dir_count > 4096 ||
-                profile.max_tree_depth == 0 || profile.max_tree_depth > 64 ||
-                profile.max_relative_path_bytes == 0 || profile.max_relative_path_bytes > 4096 ||
-                profile.max_total_path_bytes < profile.max_relative_path_bytes ||
-                profile.max_total_path_bytes > 16u * 1024u * 1024u ||
-                profile.max_descriptor_metadata_bytes == 0 ||
-                profile.max_descriptor_metadata_bytes > 64u * 1024u * 1024u) {
-                return Status(
-                    StatusCode::InvalidArgument, "daq profile value violates checked U1 bounds");
-            }
-            // Input workload limit is independent of physical output limit and must never be
-            // silently clamped; inconsistent batch/payload/memory bounds are explicitly rejected.
-            if (profile.max_batch_input_bytes > profile.max_segment_input_bytes ||
-                profile.max_payload_bytes > profile.max_batch_input_bytes ||
-                profile.max_logical_bytes > profile.payload_pool_bytes ||
-                profile.max_payload_bytes > profile.max_logical_bytes) {
-                return Status(
-                    StatusCode::InvalidArgument,
-                    "daq profile batch, payload, or memory limits are inconsistent");
-            }
             if (!has_explicit_res) {
                 if (profile.max_manifest_bytes > std::numeric_limits<std::uint64_t>::max() -
                                                      profile.max_segment_physical_bytes) {
@@ -454,13 +429,6 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
                 }
                 profile.segment_reservation_bytes =
                     profile.max_segment_physical_bytes + profile.max_manifest_bytes;
-            } else if (
-                profile.segment_reservation_bytes < profile.max_segment_physical_bytes ||
-                profile.max_manifest_bytes >
-                    profile.segment_reservation_bytes - profile.max_segment_physical_bytes) {
-                return Status(
-                    StatusCode::InvalidArgument,
-                    "segment_reservation_bytes must cover physical + manifest budgets");
             }
             opts.profiles.push_back(std::move(profile));
         }
@@ -468,6 +436,12 @@ Result<DaqOpenOptions> parse_daq_object(const nlohmann::json& d) {
         DaqResourceProfile default_profile;
         default_profile.name = "default";
         opts.profiles.push_back(std::move(default_profile));
+    }
+
+    for (const auto& profile : opts.profiles) {
+        if (!internal::valid_resource_profile(profile, opts.volume)) {
+            return Status(StatusCode::InvalidArgument, "Invalid deployment resource profile");
+        }
     }
 
     for (const auto& b : d["allowed_backends"]) {

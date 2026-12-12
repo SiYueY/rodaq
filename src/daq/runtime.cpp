@@ -1,12 +1,11 @@
 #include <rodaq/daq/runtime.hpp>
 
-#include <algorithm>
 #include <chrono>
-#include <limits>
 #include <memory>
 #include <new>
 #include <utility>
 
+#include "../../internal/resource_profile.hpp"
 #include "composition.hpp"
 #include "startup.hpp"
 
@@ -31,45 +30,14 @@ Result<std::unique_ptr<DaqRuntime>> DaqRuntime::open(DaqOpenOptions options) {
         return Status(StatusCode::InvalidArgument, {});
     }
     try {
-        // A deployment must be able to hold one active Segment and its successor.
-        // Runtime admission still governs current free space and concurrent Tasks.
-        const auto segment_budget =
-            std::min(options.volume.max_commit_bytes, options.volume.max_managed_bytes) / 2;
         if (options.volume.max_segments < 2 || options.volume.max_commit_slots < 2 ||
             options.volume.max_data_per_volume < 2) {
             return Status(
                 StatusCode::InvalidArgument, "Volume requires two Segment/Commit/Data slots");
         }
         for (const auto& profile : options.profiles) {
-            if (profile.max_segment_physical_bytes == 0 ||
-                profile.max_segment_physical_bytes > segment_budget ||
-                profile.max_manifest_bytes == 0 ||
-                profile.max_manifest_bytes > segment_budget - profile.max_segment_physical_bytes ||
-                profile.segment_reservation_bytes < profile.max_segment_physical_bytes ||
-                profile.max_manifest_bytes >
-                    profile.segment_reservation_bytes - profile.max_segment_physical_bytes) {
-                return Status(
-                    StatusCode::InvalidArgument,
-                    "Profile reservation or Volume budget cannot support Segment rotation");
-            }
-            if (profile.max_segment_records == 0 || profile.max_segment_input_bytes == 0 ||
-                profile.max_batch_records == 0 || profile.max_batch_input_bytes == 0 ||
-                profile.max_batch_input_bytes > profile.max_segment_input_bytes ||
-                profile.max_payload_bytes == 0 ||
-                profile.max_payload_bytes > profile.max_batch_input_bytes ||
-                profile.max_logical_bytes == 0 ||
-                profile.max_logical_bytes > profile.payload_pool_bytes ||
-                profile.max_payload_bytes > profile.max_logical_bytes ||
-                profile.control_queue_capacity == 0 || profile.control_queue_capacity > 65536 ||
-                profile.max_segment_file_count == 0 || profile.max_segment_file_count > 4096 ||
-                profile.max_segment_dir_count > 4096 || profile.max_tree_depth == 0 ||
-                profile.max_tree_depth > 64 || profile.max_relative_path_bytes == 0 ||
-                profile.max_relative_path_bytes > 4096 ||
-                profile.max_total_path_bytes < profile.max_relative_path_bytes ||
-                profile.max_total_path_bytes > 16u * 1024u * 1024u) {
-                return Status(
-                    StatusCode::InvalidArgument,
-                    "Profile resource limits violate checked U1 bounds");
+            if (!internal::valid_resource_profile(profile, options.volume)) {
+                return Status(StatusCode::InvalidArgument, "Invalid deployment resource profile");
             }
         }
 
@@ -110,10 +78,6 @@ Result<std::unique_ptr<DaqRuntime>> DaqRuntime::open(DaqOpenOptions options) {
 
         settings.profiles.reserve(options.profiles.size());
         for (const auto& profile : options.profiles) {
-            if (profile.max_records == 0 ||
-                profile.max_records > std::numeric_limits<std::uint32_t>::max()) {
-                return Status(StatusCode::InvalidArgument, {});
-            }
             daq::ResourceProfile target;
             target.name = profile.name;
             target.instance.records = static_cast<std::uint32_t>(profile.max_records);
