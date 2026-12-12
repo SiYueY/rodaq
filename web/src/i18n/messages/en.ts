@@ -210,7 +210,7 @@ export default {
     ros2PollInterval: 'Polling duration requires a canonical positive decimal string in ns/us/ms/s, at most 60 seconds.',
     ros2Depth: 'QoS depth requires a canonical decimal string from 1 to 1000000.',
 
-    formatVersion: 'format_version must be 1.0', taskName: 'Task name must be <= 128 UTF-8 bytes',
+    formatVersion: 'format_version must be 2.0', taskName: 'Task name must be <= 128 UTF-8 bytes',
     segmentBound: 'At least one positive segment bound (max_duration_ms or max_physical_bytes) is required',
     retentionMode: 'retention_policy.mode must be keep_all or rolling',
     rollingBound: 'Rolling retention requires at least one positive bound (max_duration_ms or max_physical_bytes)',

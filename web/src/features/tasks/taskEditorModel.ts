@@ -148,7 +148,7 @@ export function validateTaskDraft(
   caps: CapabilitiesData | null,
 ): FieldIssue[] {
   const issues: FieldIssue[] = [];
-  if (draft.format_version !== '2.0') {
+  if (draft.format_version !== '2.0' || 'segment_policy' in draft || 'retention_policy' in draft) {
     issues.push({ path: '/format_version', messageKey: 'validation.formatVersion' });
   }
   if (draft.name && new TextEncoder().encode(draft.name).length > 128) {
@@ -399,10 +399,27 @@ export function importPortableConfig(raw: string): PortableTaskConfig {
       'segment_policy' in value || 'retention_policy' in value) {
     throw new Error('Expected TaskConfig 2.0 with per-Pipeline policies');
   }
+  const checkFields = (object: object, allowed: string[]) => {
+    if (Object.keys(object).some(key => !allowed.includes(key))) {
+      throw new Error('Unknown configuration field');
+    }
+  };
+  checkFields(value, ['format_version', 'name', 'pipelines']);
   for (const pipe of value.pipelines) {
     if (!pipe || !pipe.acquisition || !pipe.storage || !Array.isArray(pipe.streams) ||
         !pipe.segment_policy || !pipe.retention_policy) {
       throw new Error('Incomplete Pipeline configuration');
+    }
+    checkFields(pipe, ['pipeline_id', 'required', 'resource_profile', 'output_root',
+      'acquisition', 'storage', 'streams', 'segment_policy', 'retention_policy']);
+    for (const policy of [pipe.segment_policy, pipe.retention_policy]) {
+      checkFields(policy, ['mode', 'max_duration_ms', 'max_physical_bytes']);
+    }
+    for (const plugin of [pipe.acquisition, pipe.storage]) {
+      checkFields(plugin, ['plugin_id', 'plugin_version', 'config']);
+    }
+    for (const stream of pipe.streams) {
+      checkFields(stream, ['stream_id', 'stream_key', 'name', 'readiness_policy']);
     }
   }
   if (validateTaskDraft(value, null).length) {

@@ -193,7 +193,7 @@ export default {
     ros2PollInterval: '轮询时长须使用规范的正十进制字符串和 ns/us/ms/s 单位，最大 60 秒。',
     ros2Depth: 'QoS depth 须使用 1 至 1000000 的规范十进制字符串。',
 
-    formatVersion: 'format_version 必须为 1.0', taskName: '任务名称必须不超过 128 UTF-8 字节',
+    formatVersion: 'format_version 必须为 2.0', taskName: '任务名称必须不超过 128 UTF-8 字节',
     segmentBound: 'max_duration_ms 或 max_physical_bytes 至少需要一个正数限制',
     retentionMode: 'retention_policy.mode 必须是 keep_all 或 rolling',
     rollingBound: 'rolling 保留策略至少需要一个正数限制（max_duration_ms 或 max_physical_bytes）',
