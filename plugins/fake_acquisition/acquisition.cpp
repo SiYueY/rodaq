@@ -41,13 +41,14 @@ public:
             const auto config = nlohmann::json::parse(setup.config());
             if (!config.is_object() || !config.contains("streams") ||
                 !config["streams"].is_array() || config["streams"].empty() ||
-                config["streams"].size() > 16 || config.size() > 12) {
+                config["streams"].size() > 16 || config.size() > 14) {
                 return Status(StatusCode::InvalidArgument, {});
             }
             for (const auto& item : config.items()) {
                 if (item.key() != "streams" && item.key() != "mode" && item.key() != "profile" &&
                     item.key() != "deferred_bind" && item.key() != "emit_empty_put" &&
                     item.key() != "filter_non_data_every" && item.key() != "hlc_publish_time" &&
+                    item.key() != "hlc_physical_ms" && item.key() != "hlc_unix_epoch" &&
                     item.key() != "payload_bytes" && item.key() != "period_us" &&
                     item.key() != "record_limit" && item.key() != "schema_change_after" &&
                     item.key() != "delay_ms") {
@@ -89,6 +90,9 @@ public:
                 }
                 return config[name].get<std::uint64_t>();
             };
+            hlc_unix_epoch_ = flag("hlc_unix_epoch", true);
+            hlc_physical_ms_ = integer(
+                "hlc_physical_ms", 1700000000000ULL, std::numeric_limits<std::uint64_t>::max());
             const auto payload = integer("payload_bytes", 8, 65536);
             period_us_ = integer("period_us", 1000, 1000000);
             record_limit_ = integer("record_limit", 0, 1000000);
@@ -274,15 +278,40 @@ private:
         return {};
     }
 
-    void report(rodaq_acquisition_event_kind_t kind, StatusCode code, rodaq_stream_id_t stream = 0)
-        const noexcept {
+    void report(
+        rodaq_acquisition_event_kind_t kind, StatusCode code, rodaq_stream_id_t stream = 0,
+        std::uint64_t count = 0) const noexcept {
         acquisition::AcquisitionEvent event{};
         event.header.struct_size = sizeof(event);
         event.kind = kind;
+        event.count = count;
         event.status = static_cast<rodaq_status_code_t>(code);
         event.stream_id = stream;
         event.has_stream_id = stream != 0 ? 1 : 0;
         callbacks_.report_event(event);
+    }
+
+    // This test clock advances in physical milliseconds. Multiple logical ticks
+    // can share one timestamp; the logical counter is never an epoch fraction.
+    void project_source_time(acquisition::RecordAttempt& attempt, std::uint64_t sequence) const {
+        constexpr std::uint64_t kMicrosPerMillis = 1000;
+        constexpr std::uint64_t kNanosPerMillis = 1000000;
+        constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
+        constexpr auto kMaxMillis = kMax / kNanosPerMillis;
+
+        if (hlc_unix_epoch_ && hlc_physical_ms_ <= kMaxMillis &&
+            sequence - 1 <= kMax / period_us_) {
+            const auto elapsed_ms = (sequence - 1) * period_us_ / kMicrosPerMillis;
+            if (elapsed_ms <= kMaxMillis - hlc_physical_ms_) {
+                attempt.source_publish_time = (hlc_physical_ms_ + elapsed_ms) * kNanosPerMillis;
+                attempt.has_source_publish_time = 1;
+                return;
+            }
+        }
+
+        report(
+            RODAQ_ACQUISITION_EVENT_SOURCE_TIMESTAMP_DISCONTINUITY, StatusCode::Ok,
+            attempt.stream_id, 1);
     }
 
     void emit(Stream& stream, std::uint64_t sequence) {
@@ -304,8 +333,7 @@ private:
             empty_put ? rodaq_bytes_t{nullptr, 0}
                       : rodaq_bytes_t{payload_.data(), static_cast<std::uint32_t>(payload_.size())};
         if (hlc_publish_time_) {
-            attempt.has_source_publish_time = 1;
-            attempt.source_publish_time = (1700000000ULL << 32) | (sequence & 0xFFFFFFFFULL);
+            project_source_time(attempt, sequence);
         }
         if (mode_ == "invalid_attempt") {
             attempt.reserved[0] = 1;
@@ -388,6 +416,8 @@ private:
     bool deferred_bind_{false};
     bool emit_empty_put_{false};
     bool hlc_publish_time_{false};
+    bool hlc_unix_epoch_{false};
+    std::uint64_t hlc_physical_ms_{0};
     std::uint64_t period_us_{1000};
     std::uint64_t record_limit_{0};
     std::uint64_t schema_change_after_{0};

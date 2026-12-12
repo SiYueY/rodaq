@@ -14,9 +14,12 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <filesystem>
 #include <optional>
+#include <ostream>
 #include <string>
 #include <thread>
 
@@ -465,12 +468,28 @@ TEST_F(RecordingInstanceTest, FakeAcquisitionCallbacksDriveEndToEndIngestion) {
     segment_->close_admission();
 }
 
-TEST_F(RecordingInstanceTest, ZenohKvProfileSupportsEmptySchemaEmptyPutDeleteFilterAndHlc) {
+struct SourceClockCase {
+    const char* name;
+    const char* options;
+    std::optional<std::uint64_t> first_ms_ns;
+    std::optional<std::uint64_t> second_ms_ns;
+};
+
+std::ostream& operator<<(std::ostream& output, const SourceClockCase& clock) {
+    return output << clock.name;
+}
+
+class ZenohClockTest : public RecordingInstanceTest,
+                       public testing::WithParamInterface<SourceClockCase> {};
+
+TEST_P(ZenohClockTest, ProjectsPhysicalTimeAndCopiesOnlyValidPuts) {
     prepare();
-    auto acq_inst = acquisition_->create_instance(
-        R"({"streams":["/first"],"profile":"zenoh_kv","emit_empty_put":true,)"
-        R"("filter_non_data_every":3,"hlc_publish_time":true,"period_us":1000,)"
-        R"("payload_bytes":4,"record_limit":6})");
+    const auto& clock = GetParam();
+    const std::string config =
+        std::string(R"({"streams":["/first"],"profile":"zenoh_kv","emit_empty_put":true,)") +
+        R"("filter_non_data_every":3,"hlc_publish_time":true,"period_us":400,)" +
+        R"("payload_bytes":4,"record_limit":6)" + clock.options + "}";
+    auto acq_inst = acquisition_->create_instance(config);
     ASSERT_TRUE(acq_inst.ok()) << acq_inst.status().message();
     source_instance_.emplace(std::move(acq_inst.value()));
     auto acq_handle = source_instance_->query<acquisition::Interface>();
@@ -494,28 +513,53 @@ TEST_F(RecordingInstanceTest, ZenohKvProfileSupportsEmptySchemaEmptyPutDeleteFil
     }
     ASSERT_TRUE(source_->quiesce(soon()).ok());
     ASSERT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
-    bool saw_empty_put = false;
-    bool saw_non_empty = false;
-    bool saw_hlc = false;
-    while (auto rec = state_->queue.pop()) {
+
+    // PUTs at 0/400 and 1200/1600 microseconds share physical timestamps in pairs. Logical ordering
+    // must not leak into epoch nanoseconds. DELETEs 3 and 6 do not become empty PUTs.
+    for (const auto sequence : {1U, 2U, 4U, 5U}) {
+        auto rec = state_->queue.pop();
+        ASSERT_TRUE(rec);
         EXPECT_TRUE(rec->descriptor->facts.schema.empty());
         EXPECT_TRUE(rec->descriptor->facts.schema_name.empty());
         EXPECT_TRUE(rec->descriptor->facts.schema_encoding.empty());
         EXPECT_EQ(rec->descriptor->facts.metadata_format, "zenoh/1.0");
-        if (rec->payload.size() == 0) {
-            saw_empty_put = true;
+        const auto expected = sequence < 3 ? clock.first_ms_ns : clock.second_ms_ns;
+        EXPECT_EQ(rec->has_publish_time, expected.has_value());
+        EXPECT_EQ(rec->publish_time_ns, expected.value_or(0));
+        if (sequence % 2 == 0) {
+            EXPECT_EQ(rec->payload.size(), 0U);
         } else {
-            saw_non_empty = true;
-        }
-        if (rec->has_publish_time == 1 && (rec->publish_time_ns >> 32) == 1700000000ULL) {
-            saw_hlc = true;
+            ASSERT_EQ(rec->payload.size(), 4U);
+            for (std::size_t i = 0; i < rec->payload.size(); ++i) {
+                EXPECT_EQ(std::to_integer<unsigned>(rec->payload.data()[i]), sequence + i);
+            }
         }
     }
-    EXPECT_TRUE(saw_empty_put);
-    EXPECT_TRUE(saw_non_empty);
-    EXPECT_TRUE(saw_hlc);
+    EXPECT_FALSE(state_->queue.pop());
+
+    const auto facts = state_->callback_facts();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().invalid_events, 0U);
+    ASSERT_FALSE(facts.value().streams.empty());
+    const auto& stream = facts.value().streams.front();
+    EXPECT_EQ(stream.received_records, 4U);
+    EXPECT_EQ(
+        stream.reported_counts[RODAQ_ACQUISITION_EVENT_SOURCE_TIMESTAMP_DISCONTINUITY],
+        (clock.first_ms_ns ? 0U : 2U) + (clock.second_ms_ns ? 0U : 2U));
     ASSERT_TRUE(state_->gate.close_and_capture(state_->identity.instance_id).ok());
     segment_->close_admission();
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    PhysicalProjection, ZenohClockTest,
+    testing::Values(
+        SourceClockCase{"Default", "", 1700000000000000000ULL, 1700000000001000000ULL},
+        SourceClockCase{"EpochZero", R"(,"hlc_physical_ms":0)", 0, 1000000},
+        SourceClockCase{"UnknownClock", R"(,"hlc_unix_epoch":false)", std::nullopt, std::nullopt},
+        SourceClockCase{
+            "LastMillis", R"(,"hlc_physical_ms":18446744073709)", 18446744073709000000ULL,
+            std::nullopt},
+        SourceClockCase{
+            "Overflow", R"(,"hlc_physical_ms":18446744073710)", std::nullopt, std::nullopt}));
 
 }  // namespace
