@@ -1,30 +1,27 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:rodaq:task-config:1.0",
-  "$comment": "Executable projection of frozen Notion Task 2.1 Portable TaskConfig. Task owner additionally validates UTF-8 byte/deployment bounds, Task-scoped identities, installed exact Plugin versions/roles and private semantics.",
+  "$id": "urn:rodaq:task-config:2.0",
+  "$comment": "Executable projection of frozen Notion Task 2.1 Portable TaskConfig (format 2.0). Per-Pipeline segment/retention policies. Task owner additionally validates UTF-8 byte/deployment bounds, Task-scoped identities, installed exact Plugin versions/roles and private semantics. The Core strict parser is the final lexical authority.",
   "type": "object",
   "additionalProperties": false,
   "required": [
     "format_version",
-    "segment_policy",
-    "retention_policy",
     "pipelines"
   ],
   "properties": {
     "format_version": {
-      "const": "1.0"
+      "const": "2.0"
     },
     "name": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 128,
-      "x-rodaq-max-utf8-bytes": 128
-    },
-    "segment_policy": {
-      "$ref": "#/$defs/segment"
-    },
-    "retention_policy": {
-      "$ref": "#/$defs/retention"
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "x-rodaq-max-utf8-bytes": 128
+        }
+      ]
     },
     "pipelines": {
       "type": "array",
@@ -41,6 +38,11 @@
       "minimum": 1,
       "maximum": 9007199254740991
     },
+    "duration_ms": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9223372036854
+    },
     "positive_uint64_string": {
       "type": "string",
       "pattern": "^[1-9][0-9]{0,19}(?![\\s\\S])",
@@ -50,14 +52,18 @@
       "type": "object",
       "additionalProperties": false,
       "required": [
+        "mode",
         "max_duration_ms",
         "max_physical_bytes"
       ],
       "properties": {
+        "mode": {
+          "enum": ["auto_rotation", "boundary_only"]
+        },
         "max_duration_ms": {
           "oneOf": [
             { "type": "null" },
-            { "$ref": "#/$defs/positive_safe_integer" }
+            { "$ref": "#/$defs/duration_ms" }
           ]
         },
         "max_physical_bytes": {
@@ -67,9 +73,22 @@
           ]
         }
       },
-      "anyOf": [
-        { "properties": { "max_duration_ms": { "not": { "type": "null" } } } },
-        { "properties": { "max_physical_bytes": { "not": { "type": "null" } } } }
+      "allOf": [
+        {
+          "if": { "properties": { "mode": { "const": "boundary_only" } } },
+          "then": {
+            "properties": {
+              "max_duration_ms": { "type": "null" },
+              "max_physical_bytes": { "type": "null" }
+            }
+          },
+          "else": {
+            "anyOf": [
+              { "properties": { "max_duration_ms": { "not": { "type": "null" } } } },
+              { "properties": { "max_physical_bytes": { "not": { "type": "null" } } } }
+            ]
+          }
+        }
       ]
     },
     "retention": {
@@ -87,7 +106,7 @@
         "max_duration_ms": {
           "oneOf": [
             { "type": "null" },
-            { "$ref": "#/$defs/positive_safe_integer" }
+            { "$ref": "#/$defs/duration_ms" }
           ]
         },
         "max_physical_bytes": {
@@ -173,7 +192,9 @@
         "output_root",
         "acquisition",
         "storage",
-        "streams"
+        "streams",
+        "segment_policy",
+        "retention_policy"
       ],
       "properties": {
         "pipeline_id": {
@@ -203,6 +224,12 @@
             "$ref": "#/$defs/stream"
           },
           "x-rodaq-cardinality-limit": "max_streams_per_pipeline"
+        },
+        "segment_policy": {
+          "$ref": "#/$defs/segment"
+        },
+        "retention_policy": {
+          "$ref": "#/$defs/retention"
         }
       }
     }

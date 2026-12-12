@@ -52,12 +52,7 @@ Result<void> abort_unopened(
 
 }  // namespace
 
-Result<bool> PipelineController::rotation_due(
-    const SegmentPolicy& policy, std::uint64_t now_monotonic) const {
-    if ((policy.max_duration && policy.max_duration->count() <= 0) ||
-        (policy.max_physical_bytes && *policy.max_physical_bytes == 0)) {
-        return Status(StatusCode::InvalidArgument, {});
-    }
+Result<bool> PipelineController::rotation_due(std::uint64_t now_monotonic) const {
     if (!state_->prepared || !state_->output->instance->gate.snapshot().open) {
         return false;
     }
@@ -75,30 +70,37 @@ Result<bool> PipelineController::rotation_due(
     if (!current) {
         return false;
     }
+    // Hard input envelope, terminal cut and a retained pending tail always drive
+    // a rotation regardless of the configured soft targets.
     if (state_->output->writer && (state_->output->writer->has_pending_tail() ||
                                    state_->output->writer->hard_envelope_reached())) {
         return true;
     }
-    const auto facts = current->capacity_snapshot();
-    const auto& envelope = state_->options.envelope;
+    const auto& policy = state_->options.definition.segment_policy;
+    if (policy.mode == SegmentMode::BoundaryOnly) {
+        // No soft target: rotation is driven only by the hard/terminal/pending cut.
+        return false;
+    }
     const auto started = state_->segment_started_at.load();
     if (now_monotonic < started) {
         return false;
     }
-    if (policy.max_duration) {
+    if (policy.targets.duration_enabled()) {
         const auto limit_ns = static_cast<std::uint64_t>(
-            std::chrono::duration_cast<std::chrono::nanoseconds>(*policy.max_duration).count());
+            std::chrono::duration_cast<std::chrono::nanoseconds>(policy.targets.duration_value())
+                .count());
         if (now_monotonic - started >= limit_ns) {
             return true;
         }
     }
+    const auto facts = current->capacity_snapshot();
     if (facts.records == 0) {
         return false;
     }
-    const auto soft_limit = envelope.max_segment_file_bytes - envelope.max_segment_file_bytes / 4;
-    const auto rotation_target =
-        policy.max_physical_bytes ? std::min(*policy.max_physical_bytes, soft_limit) : soft_limit;
-    return facts.actual_bytes >= rotation_target;
+    if (policy.targets.physical_bytes_enabled()) {
+        return facts.actual_bytes >= policy.targets.physical_bytes_value();
+    }
+    return false;
 }
 
 Result<void> add_segment_records(

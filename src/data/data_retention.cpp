@@ -49,18 +49,15 @@ Result<std::uint64_t> recording_end_impl(
 Result<RetentionSelection> select_retention_impl(
     const std::shared_ptr<CatalogState>& state, TaskId task, std::optional<PipelineId> pipeline,
     const RetentionPolicy& policy, std::uint64_t committed_recording_floor_ns) {
-    if (!uuid::nonzero(task.value) || (pipeline && *pipeline == 0) ||
-        (policy.max_duration && policy.max_duration->count() <= 0) ||
-        (policy.max_physical_bytes && *policy.max_physical_bytes == 0)) {
+    if (!uuid::nonzero(task.value) || (pipeline && *pipeline == 0)) {
         return Status(StatusCode::InvalidArgument, {});
     }
     if (policy.mode == RetentionMode::KeepAll) {
-        return !policy.max_duration && !policy.max_physical_bytes
+        return policy.targets.kind() == LimitKind::None
                    ? Result<RetentionSelection>(RetentionSelection{})
                    : Result<RetentionSelection>(Status(StatusCode::InvalidArgument, {}));
     }
-    if (policy.mode != RetentionMode::Rolling ||
-        (!policy.max_duration && !policy.max_physical_bytes)) {
+    if (policy.mode != RetentionMode::Rolling || policy.targets.kind() == LimitKind::None) {
         return Status(StatusCode::InvalidArgument, {});
     }
     try {
@@ -106,13 +103,15 @@ Result<RetentionSelection> select_retention_impl(
                 }
             }
         }
-        result.byte_target_satisfied = !policy.max_physical_bytes ||
-                                       result.retained_physical_bytes <= *policy.max_physical_bytes;
+        result.byte_target_satisfied =
+            !policy.targets.physical_bytes_enabled() ||
+            result.retained_physical_bytes <= policy.targets.physical_bytes_value();
+        const bool has_duration = policy.targets.duration_enabled();
         const auto duration_ns =
-            policy.max_duration
-                ? static_cast<std::uint64_t>(
-                      std::chrono::duration_cast<std::chrono::nanoseconds>(*policy.max_duration)
-                          .count())
+            has_duration
+                ? static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                 policy.targets.duration_value())
+                                                 .count())
                 : 0;
         const auto left = result.committed_recording_end_ns > duration_ns
                               ? result.committed_recording_end_ns - duration_ns
@@ -122,8 +121,8 @@ Result<RetentionSelection> select_retention_impl(
             const auto& summary = entry->info.summary;
             // Duration protects every data touching/crossing the left edge.
             // An unmet byte target never authorizes deleting inside that window.
-            if ((policy.max_duration && summary.recording_range.end_ns >= left) ||
-                (!policy.max_duration && result.byte_target_satisfied)) {
+            if ((has_duration && summary.recording_range.end_ns >= left) ||
+                (!has_duration && result.byte_target_satisfied)) {
                 continue;
             }
             if (!oldest ||

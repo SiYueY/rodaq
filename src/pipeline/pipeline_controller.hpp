@@ -136,7 +136,7 @@ public:
     // Bounded idle opportunity: posts at most one output-facts health check to
     // the Writer lane. Never blocks observation and never waits on I/O.
     Result<void> maintenance();
-    Result<bool> rotation_due(const SegmentPolicy& policy, std::uint64_t now_monotonic) const;
+    Result<bool> rotation_due(std::uint64_t now_monotonic) const;
     Result<void> acknowledge_data(std::uint64_t work_id, std::uint64_t segment_id);
     Result<void> quiesce(plugin::Deadline deadline);
     Result<void> cleanup(plugin::Deadline deadline);

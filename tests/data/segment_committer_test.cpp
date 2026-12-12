@@ -456,13 +456,13 @@ TEST_F(SegmentCommitterTest, RetentionUsesTaskTimelineInsteadOfCommitWallClock) 
     }
     rodaq::RetentionPolicy policy;
     policy.mode = rodaq::RetentionMode::Rolling;
-    policy.max_physical_bytes = 1;
+    policy.targets = rodaq::LimitTargets::physical_bytes(1).value();
     auto selected = cat->select_retention(manifest_.identity.task_id, policy);
     ASSERT_TRUE(selected.ok());
     ASSERT_TRUE(selected.value().candidate);
     EXPECT_EQ(selected.value().candidate->value, 7u);
     EXPECT_EQ(cat->recording_end(manifest_.identity.task_id).value(), 400000000u);
-    policy.max_duration = 500ms;
+    policy.targets = rodaq::LimitTargets::both(500ms, 1).value();
     selected = cat->select_retention(manifest_.identity.task_id, policy);
     ASSERT_TRUE(selected.ok());
     EXPECT_FALSE(selected.value().candidate);
@@ -562,7 +562,7 @@ TEST_F(SegmentCommitterTest, RuntimeCorruptDataBlocksItsTaskResetAndRetire) {
     EXPECT_EQ(cat.value()->recording_end(task).status().code(), StatusCode::Unavailable);
     rodaq::RetentionPolicy rolling;
     rolling.mode = rodaq::RetentionMode::Rolling;
-    rolling.max_physical_bytes = 1;
+    rolling.targets = rodaq::LimitTargets::physical_bytes(1).value();
     EXPECT_EQ(
         cat.value()->select_retention(task, rolling).status().code(), StatusCode::Unavailable);
     EXPECT_EQ(fs::file_size(final_dir() / "data.mcap"), 10U);
@@ -896,7 +896,7 @@ TEST_F(SegmentCommitterTest, PublishedButParentSyncFailedRetainsActualChargeAndR
         StatusCode::Unavailable);
     rodaq::RetentionPolicy policy;
     policy.mode = rodaq::RetentionMode::Rolling;
-    policy.max_physical_bytes = 1;
+    policy.targets = rodaq::LimitTargets::physical_bytes(1).value();
     EXPECT_EQ(
         cat.value()->select_retention(manifest_.identity.task_id, policy).status().code(),
         StatusCode::Unavailable);

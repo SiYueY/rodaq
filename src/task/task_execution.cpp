@@ -1171,14 +1171,12 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
     }
     for (const auto& entry : snapshot) {
         std::shared_ptr<task::RunExecution> exec;
-        std::shared_ptr<const TaskConfig> cfg;
         {
             std::lock_guard<std::mutex> lock(entry->control_mutex);
             if (entry->desired_state != DesiredState::Running || !entry->execution) {
                 continue;
             }
             exec = entry->execution;
-            cfg = entry->config;
         }
         bool due = false;
         {
@@ -1191,7 +1189,7 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
                     continue;
                 }
                 (void)pipe.controller->maintenance();
-                auto check = pipe.controller->rotation_due(cfg->segment_policy, now_monotonic);
+                auto check = pipe.controller->rotation_due(now_monotonic);
                 if (check.ok() && check.value()) {
                     due = true;
                     break;
@@ -1209,7 +1207,6 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
             std::shared_ptr<State> owner;
             std::shared_ptr<task::TaskEntry> entry;
             std::shared_ptr<task::RunExecution> execution;
-            std::shared_ptr<const TaskConfig> cfg;
             std::uint64_t now_monotonic{0};
 
             void run() noexcept override {
@@ -1258,7 +1255,7 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
                     if (!pipe.active || !pipe.controller) {
                         continue;
                     }
-                    auto check = pipe.controller->rotation_due(cfg->segment_policy, now_monotonic);
+                    auto check = pipe.controller->rotation_due(now_monotonic);
                     if (!check.ok() || !check.value()) {
                         continue;
                     }
@@ -1311,7 +1308,6 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
             job->owner = state_;
             job->entry = entry;
             job->execution = exec;
-            job->cfg = cfg;
             job->now_monotonic = now_monotonic;
             auto submitted = state_->options->execution->preparation_lane->submit(std::move(job));
             if (!submitted.ok()) {
@@ -1355,8 +1351,7 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
         std::shared_ptr<task::TaskEntry> entry;
         std::shared_ptr<data::DataCatalog> catalog;
         std::uint64_t generation{0};
-        RetentionPolicy policy;
-        std::uint64_t committed_floor{0};
+        std::shared_ptr<const TaskConfig> config;
 
         bool eligible() {
             std::lock_guard<std::mutex> lock(entry->control_mutex);
@@ -1385,33 +1380,84 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
                 (void)catalog->retry_pending_delete(
                     entry->id, std::chrono::steady_clock::now(), deadline);
                 constexpr std::size_t kMaxDeletesPerPass = 16;
-                for (std::size_t step = 0;
-                     policy.mode == RetentionMode::Rolling && step < kMaxDeletesPerPass &&
-                     eligible() && std::chrono::steady_clock::now() < deadline;
-                     ++step) {
-                    Result<data::RetentionSelection> selection(
-                        Status(StatusCode::InvalidState, {}));
-                    {
-                        // Selection is memory-only and linearizes before a Configure/Reset fence.
-                        std::lock_guard<std::mutex> lock(entry->control_mutex);
-                        if (entry->maintenance_generation != generation || entry->configuring ||
-                            entry->resetting || entry->retiring || entry->retired ||
-                            !owner->accepting.load(std::memory_order_acquire)) {
-                            break;
-                        }
-                        selection = catalog->select_retention(entry->id, policy, committed_floor);
-                        if (!selection.ok()) {
-                            break;
-                        }
-                        committed_floor =
-                            std::max(committed_floor, selection.value().committed_recording_end_ns);
-                        entry->committed_recording_end_ns =
-                            std::max(entry->committed_recording_end_ns, committed_floor);
-                    }
-                    if (!selection.value().candidate || !eligible()) {
+                const auto active = config;
+                if (!active) {
+                    return;
+                }
+                std::size_t steps = 0;
+                for (const auto& pipe : active->pipelines) {
+                    if (steps >= kMaxDeletesPerPass) {
                         break;
                     }
-                    (void)catalog->delete_data(*selection.value().candidate, deadline);
+                    const auto pid = pipe.pipeline_id;
+                    if (pid == 0 || pipe.retention_policy.mode != RetentionMode::Rolling) {
+                        continue;
+                    }
+                    // Per-Pipeline high-watermark: max(process watermark, actual catalog end).
+                    // Only real publication facts feed this; an unknown baseline disables
+                    // automatic deletion for this scope rather than substituting zero.
+                    std::uint64_t floor = 0;
+                    bool have_floor = false;
+                    {
+                        std::lock_guard<std::mutex> lock(entry->control_mutex);
+                        for (const auto& watermark : entry->retention_watermarks) {
+                            if (watermark.pipeline_id == pid && watermark.verified) {
+                                floor = watermark.recording_end_ns;
+                                have_floor = true;
+                            }
+                        }
+                    }
+                    auto end = catalog->recording_end(entry->id, pid);
+                    if (end.ok()) {
+                        floor = std::max(floor, end.value());
+                        have_floor = true;
+                    } else if (end.status().code() != StatusCode::NotFound) {
+                        have_floor = false;
+                    }
+                    if (!have_floor) {
+                        continue;
+                    }
+                    for (; steps < kMaxDeletesPerPass && eligible() &&
+                           std::chrono::steady_clock::now() < deadline;
+                         ++steps) {
+                        Result<data::RetentionSelection> selection(
+                            Status(StatusCode::InvalidState, {}));
+                        {
+                            // Selection is memory-only and linearizes before a Configure/Reset
+                            // fence.
+                            std::lock_guard<std::mutex> lock(entry->control_mutex);
+                            if (entry->maintenance_generation != generation || entry->configuring ||
+                                entry->resetting || entry->retiring || entry->retired ||
+                                !owner->accepting.load(std::memory_order_acquire)) {
+                                break;
+                            }
+                            selection = catalog->select_retention(
+                                entry->id, pid, pipe.retention_policy, floor);
+                            if (!selection.ok()) {
+                                break;
+                            }
+                            floor = std::max(floor, selection.value().committed_recording_end_ns);
+                            bool found = false;
+                            for (auto& watermark : entry->retention_watermarks) {
+                                if (watermark.pipeline_id == pid) {
+                                    watermark.recording_end_ns =
+                                        std::max(watermark.recording_end_ns, floor);
+                                    watermark.verified = true;
+                                    found = true;
+                                }
+                            }
+                            if (!found) {
+                                entry->retention_watermarks.push_back(
+                                    task::PipelineRetentionWatermark{pid, floor, true});
+                            }
+                            entry->committed_recording_end_ns =
+                                std::max(entry->committed_recording_end_ns, floor);
+                        }
+                        if (!selection.value().candidate || !eligible()) {
+                            break;
+                        }
+                        (void)catalog->delete_data(*selection.value().candidate, deadline);
+                    }
                 }
             } catch (...) {
                 // Catalog keeps failed physical work and its charge; never release on observer
@@ -1437,8 +1483,7 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
                     entry->maintenance_active) {
                     continue;
                 }
-                job->policy = entry->config->retention_policy;
-                job->committed_floor = entry->committed_recording_end_ns;
+                job->config = entry->config;
                 job->generation = entry->maintenance_generation;
                 entry->maintenance_active = true;
             }

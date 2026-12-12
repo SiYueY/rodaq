@@ -154,9 +154,8 @@ TEST_F(Ros2Runtime, RepresentativeCameraAndLateJointsSurviveRotationPauseResumeA
     }
     TaskConfig task;
     task.name = "640x480 RGB 15Hz and 12 joint 100Hz";
-    task.segment_policy.max_duration = 250ms;
-    task.segment_policy.max_physical_bytes = 4 * 1024 * 1024;
     PipelineConfig pipeline;
+    pipeline.segment_policy.targets = rodaq::LimitTargets::both(250ms, 4 * 1024 * 1024).value();
     pipeline.resource_profile = "basic";
     pipeline.output_root = "local";
     pipeline.acquisition = {"com.rodaq.acquisition.ros2", "1.0.0", source.dump()};

@@ -50,8 +50,8 @@ TEST_F(Ros2Runtime, SeparatelyInstalledCustomMessageRecordsWithoutCompiledMessag
     source["streams"][0]["type"] = type;
     TaskConfig task;
     task.name = "Unknown compiled message with recursive Header schema";
-    task.segment_policy.max_duration = 60s;
     PipelineConfig pipeline;
+    pipeline.segment_policy.targets = rodaq::LimitTargets::duration(60s).value();
     pipeline.resource_profile = "basic";
     pipeline.output_root = "local";
     pipeline.acquisition = {"com.rodaq.acquisition.ros2", "1.0.0", source.dump()};
@@ -155,8 +155,8 @@ TEST_F(Ros2Runtime, DefaultResourceProfileRecordsAndRotates) {
 
     TaskConfig task;
     task.name = "Default profile rotation";
-    task.segment_policy.max_duration = 200ms;
     PipelineConfig pipeline;
+    pipeline.segment_policy.targets = rodaq::LimitTargets::duration(200ms).value();
     pipeline.resource_profile = "default";
     pipeline.output_root = "local";
     pipeline.acquisition = {"com.rodaq.acquisition.ros2", "1.0.0", config().dump()};
@@ -236,8 +236,8 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead)
     ASSERT_TRUE(core);
     rodaq::TaskConfig task;
     task.name = "ROS2 MCAP actual Core integration";
-    task.segment_policy.max_duration = 60s;
     rodaq::PipelineConfig pipeline;
+    pipeline.segment_policy.targets = rodaq::LimitTargets::duration(60s).value();
     pipeline.resource_profile = "basic";
     pipeline.output_root = "local";
     pipeline.acquisition = {"com.rodaq.acquisition.ros2", "1.0.0", config().dump()};
@@ -397,12 +397,12 @@ TEST_P(Ros2SegmentRuntime, LateStreamPauseResumeAndRotationPreserveAcceptedRecor
     ASSERT_TRUE(core);
     TaskConfig task;
     task.name = GetParam() ? "duration rotation" : "physical rotation";
-    if (GetParam()) {
-        task.segment_policy.max_duration = 80ms;
-    } else {
-        task.segment_policy.max_physical_bytes = 1024;
-    }
     PipelineConfig pipeline;
+    if (GetParam()) {
+        pipeline.segment_policy.targets = rodaq::LimitTargets::duration(80ms).value();
+    } else {
+        pipeline.segment_policy.targets = rodaq::LimitTargets::physical_bytes(1024).value();
+    }
     pipeline.resource_profile = "basic";
     pipeline.output_root = "local";
     pipeline.acquisition = {"com.rodaq.acquisition.ros2", "1.0.0", config(2).dump()};

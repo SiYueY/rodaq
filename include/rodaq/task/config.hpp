@@ -5,7 +5,6 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -20,16 +19,45 @@ using ControlGeneration = std::uint64_t;
 
 enum class ReadinessPolicy { EntryReady, SourceReady };
 enum class RetentionMode { KeepAll, Rolling };
+enum class SegmentMode { AutoRotation, BoundaryOnly };
+enum class LimitKind { None, Duration, PhysicalBytes, Both };
+
+// Immutable, self-validating set of segment/retention limits. A default value is
+// LimitKind::None. Inactive values are stored as zero and carry no meaning;
+// callers must consult kind()/enabled() before reading a value.
+class LimitTargets {
+public:
+    LimitTargets() noexcept = default;
+
+    RODAQ_API static Result<LimitTargets> duration(std::chrono::milliseconds value);
+    RODAQ_API static Result<LimitTargets> physical_bytes(std::uint64_t value);
+    RODAQ_API static Result<LimitTargets> both(
+        std::chrono::milliseconds duration, std::uint64_t bytes);
+
+    LimitKind kind() const noexcept { return kind_; }
+    bool duration_enabled() const noexcept {
+        return kind_ == LimitKind::Duration || kind_ == LimitKind::Both;
+    }
+    bool physical_bytes_enabled() const noexcept {
+        return kind_ == LimitKind::PhysicalBytes || kind_ == LimitKind::Both;
+    }
+    std::chrono::milliseconds duration_value() const noexcept { return duration_; }
+    std::uint64_t physical_bytes_value() const noexcept { return physical_bytes_; }
+
+private:
+    LimitKind kind_{LimitKind::None};
+    std::chrono::milliseconds duration_{0};
+    std::uint64_t physical_bytes_{0};
+};
 
 struct SegmentPolicy {
-    std::optional<std::chrono::milliseconds> max_duration;
-    std::optional<std::uint64_t> max_physical_bytes;
+    SegmentMode mode{SegmentMode::AutoRotation};
+    LimitTargets targets;
 };
 
 struct RetentionPolicy {
     RetentionMode mode{RetentionMode::KeepAll};
-    std::optional<std::chrono::milliseconds> max_duration;
-    std::optional<std::uint64_t> max_physical_bytes;
+    LimitTargets targets;
 };
 
 struct PluginConfig {
@@ -53,12 +81,12 @@ struct PipelineConfig {
     PluginConfig acquisition;
     PluginConfig storage;
     std::vector<StreamConfig> streams;
+    SegmentPolicy segment_policy;
+    RetentionPolicy retention_policy;
 };
 
 struct TaskConfig {
     std::string name;
-    SegmentPolicy segment_policy;
-    RetentionPolicy retention_policy;
     std::vector<PipelineConfig> pipelines;
 };
 

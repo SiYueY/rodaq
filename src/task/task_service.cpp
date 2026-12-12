@@ -107,8 +107,10 @@ Result<void> TaskService::State::validate_deployment(const TaskConfig& config) c
         if (profile == options->resource_profiles.end()) {
             return Status(StatusCode::PermissionDenied, "Unknown resource_profile");
         }
-        if (config.segment_policy.max_physical_bytes && profile->max_segment_physical_bytes != 0 &&
-            *config.segment_policy.max_physical_bytes > profile->max_segment_physical_bytes) {
+        if (pipe.segment_policy.targets.physical_bytes_enabled() &&
+            profile->max_segment_physical_bytes != 0 &&
+            pipe.segment_policy.targets.physical_bytes_value() >
+                profile->max_segment_physical_bytes) {
             return Status(
                 StatusCode::InvalidArgument,
                 "segment_policy.max_physical_bytes exceeds resource profile limit");

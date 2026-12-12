@@ -103,6 +103,12 @@ struct RunExecution {
     ExecutionCondition condition(DesiredState desired);
 };
 
+struct PipelineRetentionWatermark {
+    PipelineId pipeline_id{0};
+    std::uint64_t recording_end_ns{0};
+    bool verified{false};
+};
+
 struct TaskEntry {
     TaskId id;
     std::mutex control_mutex;
@@ -114,6 +120,8 @@ struct TaskEntry {
     std::uint64_t recording_base_ns{0};
     std::uint64_t committed_recording_end_ns{0};
     bool retention_baseline_verified{true};
+    // Per-Pipeline retention high-watermarks (Process max; not regressed by deletes).
+    std::vector<PipelineRetentionWatermark> retention_watermarks;
     std::condition_variable maintenance_settled;
     std::uint64_t maintenance_generation{0};
     bool maintenance_active{false};

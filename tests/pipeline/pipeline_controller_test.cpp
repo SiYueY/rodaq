@@ -241,6 +241,9 @@ protected:
         opts.definition.streams = {
             {1, "first", {}, rodaq::ReadinessPolicy::EntryReady},
             {2, "second", {}, rodaq::ReadinessPolicy::EntryReady}};
+        opts.definition.segment_policy.mode = rodaq::SegmentMode::AutoRotation;
+        opts.definition.segment_policy.targets = rodaq::LimitTargets::duration(60s).value();
+        opts.definition.retention_policy.mode = rodaq::RetentionMode::KeepAll;
         opts.streams = {{1, "first", 16}, {2, "second", 16}};
         opts.limits.records = 64;
         opts.limits.logical_bytes = 1024;
@@ -389,7 +392,6 @@ TEST_F(PipelineControllerTest, UnverifiedClosingTimelineBlocksStartUntilComplete
     auto service = std::move(opened.value());
     rodaq::TaskConfig config;
     config.name = "unsafe-closing-time";
-    config.segment_policy.max_duration = 1s;
     config.pipelines = {make_options(7, 1).definition};
     config.pipelines[0].pipeline_id = 0;
     for (auto& stream : config.pipelines[0].streams) {
@@ -572,9 +574,9 @@ TEST_F(PipelineControllerTest, ConfigureWaitsForOldDeletionAndTimeoutCannotPubli
         }
     } shutdown_guard{*composition, released};
     rodaq::TaskConfig config;
-    config.segment_policy.max_duration = 100ms;
     config.name = "maintenance";
     auto definition = make_options(7, 1).definition;
+    definition.segment_policy.targets = rodaq::LimitTargets::duration(100ms).value();
     definition.pipeline_id = 0;
     for (auto& stream : definition.streams) {
         stream.stream_id = 0;
@@ -604,8 +606,10 @@ TEST_F(PipelineControllerTest, ConfigureWaitsForOldDeletionAndTimeoutCannotPubli
                rodaq::ExecutionCondition::Idle;
     }));
     auto rolling = composition->tasks().get_active_config(id).value();
-    rolling.retention_policy.mode = rodaq::RetentionMode::Rolling;
-    rolling.retention_policy.max_physical_bytes = 1;
+    for (auto& definition : rolling.pipelines) {
+        definition.retention_policy.mode = rodaq::RetentionMode::Rolling;
+        definition.retention_policy.targets = rodaq::LimitTargets::physical_bytes(1).value();
+    }
     auto changed = composition->tasks().configure(id, rolling, {"rolling"}, {true, 3});
     EXPECT_TRUE(changed.ok()) << changed.status().message();
     EXPECT_TRUE(composition->observe().ok());
@@ -747,7 +751,6 @@ TEST_F(PipelineControllerTest, TaskStopReportsImpactWhenWrittenSegmentCannotSeal
 
     rodaq::TaskConfig config;
     config.name = "failed-seal";
-    config.segment_policy.max_duration = 60s;
     config.pipelines = {make_options(7, 1, R"({"mode":"fail_seal"})").definition};
     config.pipelines.front().pipeline_id = 0;
     for (auto& stream : config.pipelines.front().streams) {
@@ -813,7 +816,6 @@ TEST_F(PipelineControllerTest, TaskStopSettlesBothSegmentsAfterInterruptedRotati
 
     rodaq::TaskConfig config;
     config.name = "interrupted-rotation";
-    config.segment_policy.max_duration = 60s;
     config.pipelines = {make_options(7, 1).definition};
     config.pipelines.front().pipeline_id = 0;
     for (auto& stream : config.pipelines.front().streams) {
@@ -1109,7 +1111,6 @@ TEST_F(PipelineControllerTest, TaskCloseTimeoutRetainsQueuedPipelineOwnership) {
         auto service = std::move(opened.value());
         rodaq::TaskConfig config;
         config.name = "close-ownership";
-        config.segment_policy.max_duration = 60s;
         config.pipelines = {make_options(1, 1).definition, make_options(2, 2).definition};
         for (auto& definition : config.pipelines) {
             definition.pipeline_id = 0;

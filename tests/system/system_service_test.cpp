@@ -100,10 +100,11 @@ rodaq::DaqOpenOptions make_options(
 rodaq::TaskConfig make_task_config(const std::string& name) {
     rodaq::TaskConfig config;
     config.name = name;
-    config.segment_policy.max_duration = 60s;
-    config.retention_policy.mode = rodaq::RetentionMode::KeepAll;
 
     rodaq::PipelineConfig pipeline;
+    pipeline.segment_policy.mode = rodaq::SegmentMode::AutoRotation;
+    pipeline.segment_policy.targets = rodaq::LimitTargets::duration(60s).value();
+    pipeline.retention_policy.mode = rodaq::RetentionMode::KeepAll;
     pipeline.required = true;
     pipeline.resource_profile = "default";
     pipeline.output_root = "local";

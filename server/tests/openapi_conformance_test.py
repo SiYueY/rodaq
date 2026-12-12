@@ -149,15 +149,20 @@ def main() -> int:
     )
     for obsolete in ("recording_mode", "start_policy", "recovery_policy"):
         assert obsolete not in portable["properties"], f"obsolete field {obsolete} in PortableTaskConfig"
-    assert portable["properties"]["segment_policy"]["required"] == [
-        "max_duration_ms",
-        "max_physical_bytes",
-    ]
-    assert portable["properties"]["retention_policy"]["required"] == [
+    assert "segment_policy" not in portable["properties"]
+    assert "retention_policy" not in portable["properties"]
+    assert schemas["SegmentPolicy"]["required"] == [
         "mode",
         "max_duration_ms",
         "max_physical_bytes",
     ]
+    assert schemas["RetentionPolicy"]["required"] == [
+        "mode",
+        "max_duration_ms",
+        "max_physical_bytes",
+    ]
+    pipeline_items = portable["properties"]["pipelines"]["items"]
+    assert set(pipeline_items["required"]) >= {"segment_policy", "retention_policy"}
 
     base_resp = {
         "required": ["task_id", "desired_state"],

@@ -388,7 +388,7 @@ Result<void> TaskConfigStore::publish_create(const TaskMetadata& meta, const Tas
         return Status(StatusCode::Unavailable, "Uncertain Task publication; restart required");
     }
     try {
-        auto encoded_cfg = export_task_config(config, policy_.config);
+        auto encoded_cfg = encode_id_complete_config(config, policy_.config);
         if (!encoded_cfg.ok()) {
             return encoded_cfg.status();
         }
@@ -494,7 +494,7 @@ Result<LoadedTask> TaskConfigStore::update_config(
             return version.status();
         }
         next.active_config_version = std::move(version.value());
-        auto encoded_cfg = export_task_config(materialized.value(), policy_.config);
+        auto encoded_cfg = encode_id_complete_config(materialized.value(), policy_.config);
         if (!encoded_cfg.ok()) {
             return encoded_cfg.status();
         }

@@ -808,51 +808,58 @@ components:
               minItems: 1
               items:
                 $ref: '#/components/schemas/DataFileInfo'
+    SegmentPolicy:
+      type: object
+      additionalProperties: false
+      required: [mode, max_duration_ms, max_physical_bytes]
+      properties:
+        mode:
+          type: string
+          enum: [auto_rotation, boundary_only]
+        max_duration_ms:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 9223372036854
+        max_physical_bytes:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 9007199254740991
+    RetentionPolicy:
+      type: object
+      additionalProperties: false
+      required: [mode, max_duration_ms, max_physical_bytes]
+      properties:
+        mode:
+          type: string
+          enum: [keep_all, rolling]
+        max_duration_ms:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 9223372036854
+        max_physical_bytes:
+          type: [integer, 'null']
+          minimum: 1
+          maximum: 9007199254740991
     PortableTaskConfig:
       type: object
       additionalProperties: false
-      description: Authoritative Portable Task Configuration V1 (mirrors schemas/task_config.schema.json)
-      required: [format_version, segment_policy, retention_policy, pipelines]
+      description: Authoritative Portable Task Configuration 2.0 (mirrors schemas/task_config.schema.json)
+      required: [format_version, pipelines]
       properties:
         format_version:
           type: string
-          const: '1.0'
+          const: '2.0'
         name:
-          type: string
+          type: [string, 'null']
           minLength: 1
           maxLength: 128
-        segment_policy:
-          type: object
-          additionalProperties: false
-          required: [max_duration_ms, max_physical_bytes]
-          properties:
-            max_duration_ms:
-              type: [integer, 'null']
-              minimum: 1
-            max_physical_bytes:
-              type: [integer, 'null']
-              minimum: 1
-        retention_policy:
-          type: object
-          additionalProperties: false
-          required: [mode, max_duration_ms, max_physical_bytes]
-          properties:
-            mode:
-              type: string
-              enum: [keep_all, rolling]
-            max_duration_ms:
-              type: [integer, 'null']
-              minimum: 1
-            max_physical_bytes:
-              type: [integer, 'null']
-              minimum: 1
         pipelines:
           type: array
           minItems: 1
           items:
             type: object
             additionalProperties: false
-            required: [required, resource_profile, output_root, acquisition, storage, streams]
+            required: [required, resource_profile, output_root, acquisition, storage, streams, segment_policy, retention_policy]
             properties:
               pipeline_id:
                 $ref: '#/components/schemas/DecimalString'
@@ -901,6 +908,11 @@ components:
                     readiness_policy:
                       type: string
                       enum: [entry_ready, source_ready]
+              segment_policy:
+                $ref: '#/components/schemas/SegmentPolicy'
+              retention_policy:
+                $ref: '#/components/schemas/RetentionPolicy'
+
 paths:
   /api/system:
     get:

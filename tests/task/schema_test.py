@@ -1,4 +1,4 @@
-"""Validate the executable Task projection and compare it with the actual C++ codec."""
+"""Validate the executable Task 2.0 projection and compare it with the C++ codec."""
 
 import argparse
 import copy
@@ -17,52 +17,72 @@ def main(args):
     rolling = json.loads((args.fixtures / "rolling.json").read_text())
     cases = [("continuous", continuous, True), ("rolling", rolling, True)]
 
-    for field in ("format_version", "segment_policy", "retention_policy", "pipelines"):
+    def pipe(value):
+        return value["pipelines"][0]
+
+    for field in ("format_version", "pipelines"):
         missing = copy.deepcopy(continuous)
         del missing[field]
         cases.append(("missing " + field, missing, False))
+
+    for field in ("segment_policy", "retention_policy"):
+        missing = copy.deepcopy(continuous)
+        del pipe(missing)[field]
+        cases.append(("missing pipeline " + field, missing, False))
+    for field in ("mode", "max_duration_ms", "max_physical_bytes"):
+        missing = copy.deepcopy(continuous)
+        del pipe(missing)["segment_policy"][field]
+        cases.append(("missing segment " + field, missing, False))
 
     for obsolete in ("recording_mode", "start_policy", "recovery_policy"):
         legacy = copy.deepcopy(continuous)
         legacy[obsolete] = "legacy"
         cases.append(("obsolete field " + obsolete, legacy, False))
-
-    legacy_ret = copy.deepcopy(rolling)
-    legacy_ret["retention_policy"]["include_previous_continuous"] = True
-    cases.append(("obsolete include_previous_continuous", legacy_ret, False))
+    legacy_root = copy.deepcopy(continuous)
+    legacy_root["segment_policy"] = {"max_duration_ms": 1000, "max_physical_bytes": None}
+    cases.append(("obsolete root segment_policy", legacy_root, False))
 
     for decimal in ("0", "00", "+1", "-1", "1\n", "123456789012345678901"):
         invalid = copy.deepcopy(continuous)
-        invalid["pipelines"][0]["streams"][0]["stream_id"] = decimal
+        pipe(invalid)["streams"][0]["stream_id"] = decimal
         cases.append(("invalid ID " + decimal, invalid, False))
 
     for version in ("01.0.0", "1.2", "1.0.0-01", "1.0.0+", "1.0.0+a+b", "1.0.0\n"):
         invalid = copy.deepcopy(continuous)
-        invalid["pipelines"][0]["acquisition"]["plugin_version"] = version
+        pipe(invalid)["acquisition"]["plugin_version"] = version
         cases.append(("invalid SemVer " + version, invalid, False))
 
-    for offset in (0, 1):
-        value = copy.deepcopy(continuous)
-        value["segment_policy"]["max_duration_ms"] = 9007199254740991 + offset
-        cases.append((f"safe int boundary +{offset}", value, offset == 0))
+    valid_duration = copy.deepcopy(continuous)
+    pipe(valid_duration)["segment_policy"]["max_duration_ms"] = 9223372036854
+    cases.append(("max duration", valid_duration, True))
+    invalid_duration = copy.deepcopy(continuous)
+    pipe(invalid_duration)["segment_policy"]["max_duration_ms"] = 9223372036855
+    cases.append(("duration over max", invalid_duration, False))
+
+    valid_bytes = copy.deepcopy(continuous)
+    pipe(valid_bytes)["segment_policy"]["max_physical_bytes"] = 9007199254740991
+    cases.append(("max safe bytes", valid_bytes, True))
+    invalid_bytes = copy.deepcopy(continuous)
+    pipe(invalid_bytes)["segment_policy"]["max_physical_bytes"] = 9007199254740992
+    cases.append(("bytes over safe integer", invalid_bytes, False))
 
     invalid = copy.deepcopy(continuous)
-    invalid["segment_policy"]["max_duration_ms"] = 0
+    pipe(invalid)["segment_policy"]["max_duration_ms"] = 0
     cases.append(("zero duration", invalid, False))
 
     invalid = copy.deepcopy(continuous)
-    invalid["segment_policy"]["max_duration_ms"] = None
-    invalid["segment_policy"]["max_physical_bytes"] = None
-    cases.append(("segment policy requires at least one bound", invalid, False))
+    pipe(invalid)["segment_policy"]["max_duration_ms"] = None
+    pipe(invalid)["segment_policy"]["max_physical_bytes"] = None
+    cases.append(("auto_rotation needs a target", invalid, False))
 
     invalid = copy.deepcopy(continuous)
-    invalid["retention_policy"]["max_physical_bytes"] = 1
+    pipe(invalid)["retention_policy"]["max_physical_bytes"] = 1
     cases.append(("keep_all cannot set rolling byte bound", invalid, False))
 
     invalid = copy.deepcopy(rolling)
-    invalid["retention_policy"]["max_duration_ms"] = None
-    invalid["retention_policy"]["max_physical_bytes"] = None
-    cases.append(("rolling requires bound", invalid, False))
+    pipe(invalid)["retention_policy"]["max_duration_ms"] = None
+    pipe(invalid)["retention_policy"]["max_physical_bytes"] = None
+    cases.append(("rolling requires a target", invalid, False))
 
     invalid = copy.deepcopy(continuous)
     invalid["extra"] = True
@@ -70,11 +90,11 @@ def main(args):
 
     for field in ("resource_profile", "output_root"):
         invalid = copy.deepcopy(continuous)
-        invalid["pipelines"][0][field] += "\n"
+        pipe(invalid)[field] += "\n"
         cases.append(("invalid visible reference " + field, invalid, False))
 
     maximum = copy.deepcopy(continuous)
-    maximum["pipelines"][0]["streams"][0]["stream_id"] = "18446744073709551615"
+    pipe(maximum)["streams"][0]["stream_id"] = "18446744073709551615"
     cases.append(("maximum ID", maximum, True))
 
     for name, value, expected in cases:
@@ -89,10 +109,9 @@ def main(args):
         if expected:
             validator.validate(json.loads(result.stdout))
 
-    # Owner-only constraints cannot be expressed by standard JSON Schema keywords.
     owner_cases = [
         ("UTF-8 byte limit", lambda v: v.__setitem__("name", "😀" * 33)),
-        ("uint64 overflow ID", lambda v: v["pipelines"][0]["streams"][0].__setitem__("stream_id", "18446744073709551616")),
+        ("uint64 overflow ID", lambda v: pipe(v)["streams"][0].__setitem__("stream_id", "18446744073709551616")),
     ]
     for name, mutate in owner_cases:
         value = copy.deepcopy(continuous)
@@ -105,7 +124,7 @@ def main(args):
             raise RuntimeError("Missing Task-owned constraint: " + name)
 
     dup_stream = copy.deepcopy(continuous)
-    second = copy.deepcopy(dup_stream["pipelines"][0])
+    second = copy.deepcopy(pipe(dup_stream))
     second["pipeline_id"] = "11"
     dup_stream["pipelines"].append(second)
     if not validator.is_valid(dup_stream):

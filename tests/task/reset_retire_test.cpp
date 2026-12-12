@@ -105,9 +105,10 @@ protected:
     TaskConfig make_task_config(std::string name = "reset-retire-task") {
         TaskConfig config;
         config.name = std::move(name);
-        config.segment_policy.max_duration = 60s;
-        config.retention_policy.mode = rodaq::RetentionMode::KeepAll;
         rodaq::PipelineConfig pipe;
+        pipe.segment_policy.mode = rodaq::SegmentMode::AutoRotation;
+        pipe.segment_policy.targets = rodaq::LimitTargets::duration(60s).value();
+        pipe.retention_policy.mode = rodaq::RetentionMode::KeepAll;
         pipe.required = true;
         pipe.resource_profile = "basic";
         pipe.output_root = "local";
@@ -183,9 +184,11 @@ TEST_F(ResetRetireTest, RollingTimelineSurvivesStopStartAndDaemonRestart) {
     ASSERT_TRUE(opened.ok()) << opened.status().message();
     runtime_ = std::move(opened.value());
     auto config = make_task_config();
-    config.segment_policy.max_duration = 20ms;
-    config.retention_policy.mode = rodaq::RetentionMode::Rolling;
-    config.retention_policy.max_duration = 80ms;
+    for (auto& definition : config.pipelines) {
+        definition.segment_policy.targets = rodaq::LimitTargets::duration(20ms).value();
+        definition.retention_policy.mode = rodaq::RetentionMode::Rolling;
+        definition.retention_policy.targets = rodaq::LimitTargets::duration(80ms).value();
+    }
     auto created = runtime_->tasks().create_task(config, {"timeline-create"});
     ASSERT_TRUE(created.ok());
     const auto task = created.value();
@@ -451,7 +454,9 @@ TEST_F(ResetRetireTest, RotationCommitFailureRemainsVisibleInFinalStop) {
     ASSERT_TRUE(opened.ok());
     runtime_ = std::move(opened.value());
     auto cfg = make_task_config();
-    cfg.segment_policy.max_duration = 300ms;
+    for (auto& definition : cfg.pipelines) {
+        definition.segment_policy.targets = rodaq::LimitTargets::duration(300ms).value();
+    }
     auto task = runtime_->tasks().create_task(cfg, {"create"});
     ASSERT_TRUE(task.ok());
     const auto id = task.value();

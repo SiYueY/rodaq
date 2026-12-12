@@ -1,6 +1,7 @@
 #include "config.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <initializer_list>
 #include <limits>
@@ -20,6 +21,9 @@ namespace {
 using persistence::Json;
 
 constexpr std::uint64_t kMaxJsSafeInteger = 9007199254740991ULL;
+// floor(INT64_MAX / 1'000'000): the largest whole millisecond count whose
+// conversion to nanoseconds still fits in int64.
+constexpr std::uint64_t kMaxDurationMs = 9223372036854ULL;
 
 struct InvalidConfig {
     Status status;
@@ -72,30 +76,35 @@ bool valid_visible_ascii(std::string_view value, std::size_t max_bytes) {
            });
 }
 
-std::optional<std::uint64_t> nullable_safe_uint(const Json& object, const char* key) {
-    if (!object.contains(key) || object.at(key).is_null()) {
-        return std::nullopt;
-    }
+struct RequiredLimit {
+    bool enabled{false};
+    std::uint64_t value{0};
+};
+
+// Reads a required limit key. JSON null is an explicit disable; any other value
+// must be a lexically integer, strictly positive number within [1, max].
+RequiredLimit required_limit(const Json& object, const char* key, std::uint64_t max) {
+    require(object.contains(key), "Missing required limit field");
     const auto& value = object.at(key);
-    require(
-        value.is_number_integer() || value.is_number_unsigned(),
-        "Expected positive integer or null");
-    if (value.is_number_integer()) {
-        const auto signed_val = value.get<std::int64_t>();
-        require(
-            signed_val > 0 && static_cast<std::uint64_t>(signed_val) <= kMaxJsSafeInteger,
-            "Integer out of safe positive range");
-        return static_cast<std::uint64_t>(signed_val);
+    if (value.is_null()) {
+        return {};
     }
-    const auto unsigned_val = value.get<std::uint64_t>();
-    require(
-        unsigned_val > 0 && unsigned_val <= kMaxJsSafeInteger,
-        "Integer out of safe positive range");
-    return unsigned_val;
+    // Rejects float (including 1.0 / 1e3 tokens), string, bool and array/object.
+    require(value.is_number_integer(), "Expected positive integer or null");
+    std::uint64_t parsed = 0;
+    if (value.is_number_unsigned()) {
+        parsed = value.get<std::uint64_t>();
+    } else {
+        const auto signed_value = value.get<std::int64_t>();
+        require(signed_value > 0, "Limit must be positive");
+        parsed = static_cast<std::uint64_t>(signed_value);
+    }
+    require(parsed > 0 && parsed <= max, "Limit out of range");
+    return {true, parsed};
 }
 
-std::uint64_t optional_id_field(const Json& object, const char* key) {
-    if (!object.contains(key) || object.at(key).is_null()) {
+StreamId optional_id_field(const Json& object, const char* key) {
+    if (!object.contains(key)) {
         return 0;
     }
     const auto& value = object.at(key);
@@ -103,6 +112,53 @@ std::uint64_t optional_id_field(const Json& object, const char* key) {
     const auto parsed = take(persistence::unsigned_decimal(value.get_ref<const std::string&>()));
     require(parsed != 0, "Identity must be non-zero");
     return parsed;
+}
+
+LimitTargets parse_limit_targets(const Json& object) {
+    const auto duration = required_limit(object, "max_duration_ms", kMaxDurationMs);
+    const auto bytes = required_limit(object, "max_physical_bytes", kMaxJsSafeInteger);
+    if (duration.enabled && bytes.enabled) {
+        return take(LimitTargets::both(
+            std::chrono::milliseconds{static_cast<std::int64_t>(duration.value)}, bytes.value));
+    }
+    if (duration.enabled) {
+        return take(LimitTargets::duration(
+            std::chrono::milliseconds{static_cast<std::int64_t>(duration.value)}));
+    }
+    if (bytes.enabled) {
+        return take(LimitTargets::physical_bytes(bytes.value));
+    }
+    return LimitTargets{};
+}
+
+SegmentPolicy parse_segment_policy(const Json& object) {
+    fields(object, {"mode", "max_duration_ms", "max_physical_bytes"});
+    const auto& mode = req_string(object, "mode");
+    SegmentPolicy policy;
+    if (mode == "auto_rotation") {
+        policy.mode = SegmentMode::AutoRotation;
+    } else if (mode == "boundary_only") {
+        policy.mode = SegmentMode::BoundaryOnly;
+    } else {
+        require(false, "Unknown segment_policy.mode");
+    }
+    policy.targets = parse_limit_targets(object);
+    return policy;
+}
+
+RetentionPolicy parse_retention_policy(const Json& object) {
+    fields(object, {"mode", "max_duration_ms", "max_physical_bytes"});
+    const auto& mode = req_string(object, "mode");
+    RetentionPolicy policy;
+    if (mode == "keep_all") {
+        policy.mode = RetentionMode::KeepAll;
+    } else if (mode == "rolling") {
+        policy.mode = RetentionMode::Rolling;
+    } else {
+        require(false, "Unknown retention_policy.mode");
+    }
+    policy.targets = parse_limit_targets(object);
+    return policy;
 }
 
 void validate_limits(const TaskConfigLimits& limits) {
@@ -126,49 +182,48 @@ void validate_plugin_config(const PluginConfig& plugin, const TaskConfigLimits& 
     require(parsed.is_object(), "Plugin config must be a JSON object");
 }
 
+bool valid_limit_kind(LimitKind kind) noexcept {
+    return kind == LimitKind::None || kind == LimitKind::Duration ||
+           kind == LimitKind::PhysicalBytes || kind == LimitKind::Both;
+}
+
+void validate_policies(const PipelineConfig& pipeline) {
+    // Segment policy: AutoRotation needs at least one target; BoundaryOnly has none.
+    require(
+        pipeline.segment_policy.mode == SegmentMode::AutoRotation ||
+        pipeline.segment_policy.mode == SegmentMode::BoundaryOnly);
+    require(valid_limit_kind(pipeline.segment_policy.targets.kind()));
+    if (pipeline.segment_policy.mode == SegmentMode::BoundaryOnly) {
+        require(
+            pipeline.segment_policy.targets.kind() == LimitKind::None,
+            "boundary_only segment policy forbids duration/physical targets");
+    } else {
+        require(
+            pipeline.segment_policy.targets.kind() != LimitKind::None,
+            "auto_rotation segment policy requires a target");
+    }
+    // Retention policy: KeepAll has no targets; Rolling needs at least one.
+    require(
+        pipeline.retention_policy.mode == RetentionMode::KeepAll ||
+        pipeline.retention_policy.mode == RetentionMode::Rolling);
+    require(valid_limit_kind(pipeline.retention_policy.targets.kind()));
+    if (pipeline.retention_policy.mode == RetentionMode::KeepAll) {
+        require(
+            pipeline.retention_policy.targets.kind() == LimitKind::None,
+            "keep_all retention forbids duration/physical targets");
+    } else {
+        require(
+            pipeline.retention_policy.targets.kind() != LimitKind::None,
+            "rolling retention requires a target");
+    }
+}
+
 void validate_config_impl(
     const TaskConfig& config, const TaskConfigLimits& limits, bool require_ids) {
     validate_limits(limits);
     if (!config.name.empty()) {
         require(valid_utf8(config.name, 1, 128), "Invalid task name");
     }
-    // Segment policy: at least one bound enabled.
-    require(
-        config.segment_policy.max_duration.has_value() ||
-            config.segment_policy.max_physical_bytes.has_value(),
-        "segment_policy requires max_duration_ms or max_physical_bytes");
-    if (config.segment_policy.max_duration) {
-        const auto ms = config.segment_policy.max_duration->count();
-        require(ms > 0 && static_cast<std::uint64_t>(ms) <= kMaxJsSafeInteger);
-    }
-    if (config.segment_policy.max_physical_bytes) {
-        require(
-            *config.segment_policy.max_physical_bytes > 0 &&
-            *config.segment_policy.max_physical_bytes <= kMaxJsSafeInteger);
-    }
-    // Retention policy.
-    if (config.retention_policy.mode == RetentionMode::KeepAll) {
-        require(
-            !config.retention_policy.max_duration.has_value() &&
-                !config.retention_policy.max_physical_bytes.has_value(),
-            "keep_all retention forbids duration/byte bounds");
-    } else {
-        require(config.retention_policy.mode == RetentionMode::Rolling);
-        require(
-            config.retention_policy.max_duration.has_value() ||
-                config.retention_policy.max_physical_bytes.has_value(),
-            "rolling retention requires max_duration_ms or max_physical_bytes");
-        if (config.retention_policy.max_duration) {
-            const auto ms = config.retention_policy.max_duration->count();
-            require(ms > 0 && static_cast<std::uint64_t>(ms) <= kMaxJsSafeInteger);
-        }
-        if (config.retention_policy.max_physical_bytes) {
-            require(
-                *config.retention_policy.max_physical_bytes > 0 &&
-                *config.retention_policy.max_physical_bytes <= kMaxJsSafeInteger);
-        }
-    }
-    // Pipelines.
     require(
         !config.pipelines.empty() && config.pipelines.size() <= limits.max_pipelines,
         "Invalid pipeline count");
@@ -189,6 +244,7 @@ void validate_config_impl(
         require(valid_visible_ascii(pipeline.output_root, 128), "Invalid output_root");
         validate_plugin_config(pipeline.acquisition, limits);
         validate_plugin_config(pipeline.storage, limits);
+        validate_policies(pipeline);
         require(
             !pipeline.streams.empty() && pipeline.streams.size() <= limits.max_streams_per_pipeline,
             "Invalid stream count");
@@ -221,22 +277,27 @@ void validate_config_impl(
     }
 }
 
-Json to_json(const TaskConfig& config, const TaskConfigLimits& limits) {
-    Json segment_policy{
-        {"max_duration_ms", config.segment_policy.max_duration
-                                ? Json(config.segment_policy.max_duration->count())
-                                : Json(nullptr)},
-        {"max_physical_bytes", config.segment_policy.max_physical_bytes
-                                   ? Json(*config.segment_policy.max_physical_bytes)
-                                   : Json(nullptr)}};
-    Json retention_policy{
-        {"mode", config.retention_policy.mode == RetentionMode::KeepAll ? "keep_all" : "rolling"},
-        {"max_duration_ms", config.retention_policy.max_duration
-                                ? Json(config.retention_policy.max_duration->count())
-                                : Json(nullptr)},
-        {"max_physical_bytes", config.retention_policy.max_physical_bytes
-                                   ? Json(*config.retention_policy.max_physical_bytes)
-                                   : Json(nullptr)}};
+Json encode_limit_targets(const LimitTargets& targets) {
+    return Json{
+        {"max_duration_ms",
+         targets.duration_enabled() ? Json(targets.duration_value().count()) : Json(nullptr)},
+        {"max_physical_bytes",
+         targets.physical_bytes_enabled() ? Json(targets.physical_bytes_value()) : Json(nullptr)}};
+}
+
+Json encode_policies(const SegmentPolicy& policy) {
+    auto out = encode_limit_targets(policy.targets);
+    out["mode"] = policy.mode == SegmentMode::AutoRotation ? "auto_rotation" : "boundary_only";
+    return out;
+}
+
+Json encode_policies(const RetentionPolicy& policy) {
+    auto out = encode_limit_targets(policy.targets);
+    out["mode"] = policy.mode == RetentionMode::KeepAll ? "keep_all" : "rolling";
+    return out;
+}
+
+Json to_json(const TaskConfig& config, const TaskConfigLimits& limits, bool require_ids) {
     Json pipelines = Json::array();
     for (const auto& pipeline : config.pipelines) {
         Json streams = Json::array();
@@ -246,7 +307,7 @@ Json to_json(const TaskConfig& config, const TaskConfigLimits& limits) {
                 {"readiness_policy", stream.readiness_policy == ReadinessPolicy::EntryReady
                                          ? "entry_ready"
                                          : "source_ready"}};
-            if (stream.stream_id != 0) {
+            if (require_ids) {
                 row["stream_id"] = std::to_string(stream.stream_id);
             }
             if (!stream.name.empty()) {
@@ -270,17 +331,15 @@ Json to_json(const TaskConfig& config, const TaskConfigLimits& limits) {
              {{"plugin_id", pipeline.storage.plugin_id},
               {"plugin_version", pipeline.storage.plugin_version},
               {"config", std::move(stg_cfg)}}},
-            {"streams", std::move(streams)}};
-        if (pipeline.pipeline_id != 0) {
+            {"streams", std::move(streams)},
+            {"segment_policy", encode_policies(pipeline.segment_policy)},
+            {"retention_policy", encode_policies(pipeline.retention_policy)}};
+        if (require_ids) {
             row["pipeline_id"] = std::to_string(pipeline.pipeline_id);
         }
         pipelines.push_back(std::move(row));
     }
-    Json root{
-        {"format_version", "1.0"},
-        {"segment_policy", std::move(segment_policy)},
-        {"retention_policy", std::move(retention_policy)},
-        {"pipelines", std::move(pipelines)}};
+    Json root{{"format_version", "2.0"}, {"pipelines", std::move(pipelines)}};
     if (!config.name.empty()) {
         root["name"] = config.name;
     }
@@ -298,7 +357,53 @@ PluginConfig parse_plugin_obj(const Json& obj, const TaskConfigLimits& limits) {
     return out;
 }
 
+bool equal_targets(const LimitTargets& left, const LimitTargets& right) noexcept {
+    if (left.kind() != right.kind()) {
+        return false;
+    }
+    if (left.duration_enabled() && left.duration_value() != right.duration_value()) {
+        return false;
+    }
+    if (left.physical_bytes_enabled() &&
+        left.physical_bytes_value() != right.physical_bytes_value()) {
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
+
+Result<LimitTargets> LimitTargets::duration(std::chrono::milliseconds value) {
+    if (value.count() <= 0 || static_cast<std::uint64_t>(value.count()) > kMaxDurationMs) {
+        return Status(StatusCode::InvalidArgument, "Invalid duration limit");
+    }
+    LimitTargets targets;
+    targets.kind_ = LimitKind::Duration;
+    targets.duration_ = value;
+    return targets;
+}
+
+Result<LimitTargets> LimitTargets::physical_bytes(std::uint64_t value) {
+    if (value == 0 || value > kMaxJsSafeInteger) {
+        return Status(StatusCode::InvalidArgument, "Invalid physical bytes limit");
+    }
+    LimitTargets targets;
+    targets.kind_ = LimitKind::PhysicalBytes;
+    targets.physical_bytes_ = value;
+    return targets;
+}
+
+Result<LimitTargets> LimitTargets::both(std::chrono::milliseconds duration, std::uint64_t bytes) {
+    if (duration.count() <= 0 || static_cast<std::uint64_t>(duration.count()) > kMaxDurationMs ||
+        bytes == 0 || bytes > kMaxJsSafeInteger) {
+        return Status(StatusCode::InvalidArgument, "Invalid duration/physical limit");
+    }
+    LimitTargets targets;
+    targets.kind_ = LimitKind::Both;
+    targets.duration_ = duration;
+    targets.physical_bytes_ = bytes;
+    return targets;
+}
 
 Result<TaskConfig> parse_task_config(
     std::string_view portable_json, const TaskConfigLimits& limits) {
@@ -306,9 +411,8 @@ Result<TaskConfig> parse_task_config(
         validate_limits(limits);
         const auto root = take(persistence::parse_json(
             portable_json, {limits.max_config_bytes, limits.max_json_depth}));
-        fields(
-            root, {"format_version", "segment_policy", "retention_policy", "pipelines"}, {"name"});
-        if (req_string(root, "format_version") != "1.0") {
+        fields(root, {"format_version", "pipelines"}, {"name"});
+        if (req_string(root, "format_version") != "2.0") {
             return Status(StatusCode::InvalidArgument, "Unsupported TaskConfig format_version");
         }
         TaskConfig config;
@@ -316,38 +420,14 @@ Result<TaskConfig> parse_task_config(
             config.name = req_string(root, "name");
             require(!config.name.empty(), "Task name must not be empty");
         }
-        const auto& seg = root.at("segment_policy");
-        fields(seg, {}, {"max_duration_ms", "max_physical_bytes"});
-        if (const auto ms = nullable_safe_uint(seg, "max_duration_ms")) {
-            config.segment_policy.max_duration =
-                std::chrono::milliseconds{static_cast<std::int64_t>(*ms)};
-        }
-        config.segment_policy.max_physical_bytes = nullable_safe_uint(seg, "max_physical_bytes");
-
-        const auto& ret = root.at("retention_policy");
-        fields(ret, {"mode"}, {"max_duration_ms", "max_physical_bytes"});
-        const auto& mode_str = req_string(ret, "mode");
-        if (mode_str == "keep_all") {
-            config.retention_policy.mode = RetentionMode::KeepAll;
-        } else if (mode_str == "rolling") {
-            config.retention_policy.mode = RetentionMode::Rolling;
-        } else {
-            return Status(StatusCode::InvalidArgument, "Unknown retention_policy.mode");
-        }
-        if (const auto ms = nullable_safe_uint(ret, "max_duration_ms")) {
-            config.retention_policy.max_duration =
-                std::chrono::milliseconds{static_cast<std::int64_t>(*ms)};
-        }
-        config.retention_policy.max_physical_bytes = nullable_safe_uint(ret, "max_physical_bytes");
-
         const auto& pipes = root.at("pipelines");
         require(pipes.is_array() && !pipes.empty() && pipes.size() <= limits.max_pipelines);
         config.pipelines.reserve(pipes.size());
         for (const auto& p : pipes) {
             fields(
                 p,
-                {"required", "resource_profile", "output_root", "acquisition", "storage",
-                 "streams"},
+                {"required", "resource_profile", "output_root", "acquisition", "storage", "streams",
+                 "segment_policy", "retention_policy"},
                 {"pipeline_id"});
             require(p.at("required").is_boolean(), "pipeline.required must be boolean");
             PipelineConfig pipe;
@@ -357,6 +437,8 @@ Result<TaskConfig> parse_task_config(
             pipe.output_root = req_string(p, "output_root");
             pipe.acquisition = parse_plugin_obj(p.at("acquisition"), limits);
             pipe.storage = parse_plugin_obj(p.at("storage"), limits);
+            pipe.segment_policy = parse_segment_policy(p.at("segment_policy"));
+            pipe.retention_policy = parse_retention_policy(p.at("retention_policy"));
 
             const auto& streams = p.at("streams");
             require(
@@ -395,10 +477,12 @@ Result<TaskConfig> parse_task_config(
     }
 }
 
-Result<std::string> export_task_config(const TaskConfig& config, const TaskConfigLimits& limits) {
+namespace {
+Result<std::string> encode_config(
+    const TaskConfig& config, const TaskConfigLimits& limits, bool require_ids) {
     try {
-        validate_config_impl(config, limits, false);
-        auto dumped = to_json(config, limits).dump();
+        validate_config_impl(config, limits, require_ids);
+        auto dumped = to_json(config, limits, require_ids).dump();
         if (dumped.size() > limits.max_config_bytes) {
             return Status(StatusCode::ResourceExhausted, {});
         }
@@ -410,6 +494,12 @@ Result<std::string> export_task_config(const TaskConfig& config, const TaskConfi
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
     }
+}
+}  // namespace
+
+Result<std::string> export_task_config(const TaskConfig& config, const TaskConfigLimits& limits) {
+    // Portable export: strips every Core-assigned pipeline/stream ID.
+    return encode_config(config, limits, false);
 }
 
 namespace task {
@@ -428,28 +518,14 @@ Result<void> validate_task_config(
     }
 }
 
-Result<persistence::Json> config_document(
+Result<std::string> encode_id_complete_config(
     const TaskConfig& config, const TaskConfigLimits& limits) {
-    try {
-        validate_config_impl(config, limits, false);
-        return to_json(config, limits);
-    } catch (InvalidConfig& failure) {
-        return std::move(failure.status);
-    } catch (const Json::exception&) {
-        return Status(StatusCode::InvalidArgument, {});
-    } catch (const std::bad_alloc&) {
-        return Status(StatusCode::ResourceExhausted, {});
-    }
+    // ID-complete persistence/active-document encoding; never a second schema.
+    return encode_config(config, limits, true);
 }
 
 bool equal_task_config(const TaskConfig& left, const TaskConfig& right) noexcept {
-    if (left.name != right.name ||
-        left.segment_policy.max_duration != right.segment_policy.max_duration ||
-        left.segment_policy.max_physical_bytes != right.segment_policy.max_physical_bytes ||
-        left.retention_policy.mode != right.retention_policy.mode ||
-        left.retention_policy.max_duration != right.retention_policy.max_duration ||
-        left.retention_policy.max_physical_bytes != right.retention_policy.max_physical_bytes ||
-        left.pipelines.size() != right.pipelines.size()) {
+    if (left.name != right.name || left.pipelines.size() != right.pipelines.size()) {
         return false;
     }
     for (std::size_t i = 0; i < left.pipelines.size(); ++i) {
@@ -462,7 +538,11 @@ bool equal_task_config(const TaskConfig& left, const TaskConfig& right) noexcept
             a.acquisition.json != b.acquisition.json ||
             a.storage.plugin_id != b.storage.plugin_id ||
             a.storage.plugin_version != b.storage.plugin_version ||
-            a.storage.json != b.storage.json || a.streams.size() != b.streams.size()) {
+            a.storage.json != b.storage.json || a.segment_policy.mode != b.segment_policy.mode ||
+            !equal_targets(a.segment_policy.targets, b.segment_policy.targets) ||
+            a.retention_policy.mode != b.retention_policy.mode ||
+            !equal_targets(a.retention_policy.targets, b.retention_policy.targets) ||
+            a.streams.size() != b.streams.size()) {
             return false;
         }
         for (std::size_t j = 0; j < a.streams.size(); ++j) {
