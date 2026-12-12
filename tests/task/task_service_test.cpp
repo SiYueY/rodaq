@@ -295,6 +295,44 @@ TEST_F(TaskServiceTest, MaxTasksLimitAndAdmissionValidationRejectInvalidConfigs)
         StatusCode::ResourceExhausted);
 }
 
+TEST_F(TaskServiceTest, ProfileLimitsApplyToSegmentTargetsButNotRetentionTargets) {
+    options_.resource_profiles = {{"basic", 128, 1}};
+    open_service();
+    ASSERT_TRUE(service_);
+    auto candidate = config_;
+    auto& pipeline = candidate.pipelines.front();
+    pipeline.segment_policy.targets = rodaq::LimitTargets::physical_bytes(129).value();
+    EXPECT_EQ(
+        service_->create_task(candidate, {"over-hard-limit"}).status().code(),
+        StatusCode::InvalidArgument);
+    pipeline.segment_policy.targets = rodaq::LimitTargets::physical_bytes(128).value();
+    auto extra = pipeline.streams.front();
+    extra.stream_key = "extra";
+    pipeline.streams.push_back(extra);
+    EXPECT_EQ(
+        service_->create_task(candidate, {"over-stream-limit"}).status().code(),
+        StatusCode::ResourceExhausted);
+    pipeline.streams.pop_back();
+    pipeline.retention_policy.mode = rodaq::RetentionMode::Rolling;
+    pipeline.retention_policy.targets = rodaq::LimitTargets::physical_bytes(129).value();
+    const auto created = service_->create_task(candidate, {"at-hard-limit"});
+    ASSERT_TRUE(created.ok());
+    const auto active = service_->get_active_config(created.value());
+    ASSERT_TRUE(active.ok());
+    EXPECT_EQ(active.value().pipelines.front().segment_policy.targets.physical_bytes_value(), 128U);
+    EXPECT_EQ(
+        active.value().pipelines.front().retention_policy.targets.physical_bytes_value(), 129U);
+    auto changed = active.value();
+    changed.pipelines.front().segment_policy.targets =
+        rodaq::LimitTargets::physical_bytes(129).value();
+    EXPECT_EQ(
+        service_->configure(created.value(), changed, {"configure-over-limit"}, {true, 1})
+            .status()
+            .code(),
+        StatusCode::InvalidArgument);
+    EXPECT_TRUE(service_->create_task(candidate, {"at-hard-limit"}).value() == created.value());
+}
+
 TEST_F(TaskServiceTest, ConcurrentCreateRequestsRespectSlotLimits) {
     options_.max_tasks = 2;
     open_service();
