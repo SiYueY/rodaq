@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cerrno>
 #include <cstdlib>
@@ -19,6 +20,14 @@
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace rodaq {
+
+struct TaskServiceContractAccess {
+    static Result<void> refresh(TaskService& service) { return service.refresh_execution_facts(); }
+};
+
+}  // namespace rodaq
 
 namespace {
 
@@ -617,5 +626,87 @@ TEST_F(TaskServiceTest, ConfigureObserverTimeoutRetainsPublicationOwnerAndReplay
         service_->get_operation(id.value(), replay.value()).value().state,
         OperationState::Succeeded);
 }
+
+class ConfigurePublicationSequenceTest : public TaskServiceTest,
+                                         public testing::WithParamInterface<bool> {};
+
+TEST_P(
+    ConfigurePublicationSequenceTest,
+    IndependentConfigurePublicationDoesNotRegressSnapshotSequence) {
+    using rodaq::persistence::FileStep;
+    std::promise<void> entered, release;
+    auto reached = entered.get_future();
+    auto released = release.get_future().share();
+    std::atomic<bool> armed{false};
+    std::atomic<bool> configuring{false};
+    unsigned syncs = 0;
+    options_.request_wait = 2s;
+    options_.file_faults = [&](FileStep step) {
+        if (step == FileStep::Publish && armed.exchange(false)) {
+            entered.set_value();
+            (void)released.wait_for(3s);
+        }
+        if (configuring && step == FileStep::SyncDirectory && ++syncs == 2 && GetParam()) {
+            return EIO;
+        }
+        return 0;
+    };
+    open_service();
+    ASSERT_TRUE(service_);
+    auto id = service_->create_task(config_, {"independent-create"});
+    ASSERT_TRUE(id.ok());
+    auto changed = service_->get_active_config(id.value()).value();
+    changed.name = "independent-config";
+    configuring = true;
+    armed = true;
+    auto update = std::async(std::launch::async, [&] {
+        return service_->configure(id.value(), changed, {"independent-config"}, {true, 1});
+    });
+    const bool ready = reached.wait_for(1s) == std::future_status::ready;
+    EXPECT_TRUE(ready);
+    // Same production observation path as Composition::observe().
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_TRUE(rodaq::TaskServiceContractAccess::refresh(*service_).ok());
+    }
+    const auto before = service_->get_task(id.value());
+    const auto runtime_before = service_->get_runtime_snapshot(id.value());
+    release.set_value();
+    auto result = update.get();
+    configuring = false;
+    if (GetParam()) {
+        EXPECT_EQ(result.status().code(), StatusCode::Unavailable);
+    } else {
+        ASSERT_TRUE(result.ok()) << result.status().message();
+    }
+    ASSERT_TRUE(before.ok());
+    ASSERT_TRUE(runtime_before.ok());
+    const auto after = service_->get_task(id.value());
+    const auto runtime_after = service_->get_runtime_snapshot(id.value());
+    ASSERT_TRUE(after.ok());
+    ASSERT_TRUE(runtime_after.ok());
+    EXPECT_EQ(after.value().control_generation, 2U);
+    EXPECT_GT(after.value().snapshot_sequence, before.value().snapshot_sequence);
+    EXPECT_GT(runtime_after.value().snapshot_sequence, runtime_before.value().snapshot_sequence);
+    EXPECT_EQ(after.value().snapshot_sequence, runtime_after.value().snapshot_sequence);
+    EXPECT_EQ(after.value().control_generation, runtime_after.value().control_generation);
+    if (GetParam()) {
+        EXPECT_EQ(after.value().execution_condition, rodaq::ExecutionCondition::Protected);
+        EXPECT_EQ(
+            service_->get_active_config_document(id.value()).status().code(),
+            StatusCode::Unavailable);
+    }
+    EXPECT_TRUE(rodaq::TaskServiceContractAccess::refresh(*service_).ok());
+    const auto final_task = service_->get_task(id.value()).value();
+    const auto final_runtime = service_->get_runtime_snapshot(id.value()).value();
+    EXPECT_EQ(final_task.snapshot_sequence, final_runtime.snapshot_sequence);
+    EXPECT_EQ(final_task.control_generation, final_runtime.control_generation);
+    if (GetParam()) {
+        EXPECT_EQ(final_task.snapshot_sequence, after.value().snapshot_sequence);
+    } else {
+        EXPECT_GT(final_task.snapshot_sequence, after.value().snapshot_sequence);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(ActiveAuthority, ConfigurePublicationSequenceTest, testing::Bool());
 
 }  // namespace

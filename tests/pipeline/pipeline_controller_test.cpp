@@ -20,6 +20,7 @@
 #include <iterator>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 
@@ -28,6 +29,24 @@ namespace rodaq {
 struct TaskServiceContractAccess {
     static Result<void> apply_retention(TaskService& service, data::DataCatalog& catalog) {
         return service.apply_retention(catalog);
+    }
+    static std::shared_ptr<data::DataCatalog> retention_catalog(TaskService& service) {
+        return service.state_->options->execution->retention_catalog;
+    }
+
+    static Result<void> wait_maintenance(TaskService& service, TaskId id) {
+        const auto lane = service.state_->options->execution->maintenance_lane;
+        auto idle = lane->wait_idle(std::chrono::steady_clock::now() + std::chrono::seconds{2});
+        if (!idle.ok()) {
+            return idle.status();
+        }
+        const auto entry = service.state_->find(id);
+        if (!entry) {
+            return Status(StatusCode::NotFound, {});
+        }
+        std::lock_guard<std::mutex> lock(entry->control_mutex);
+        return entry->maintenance_active ? Result<void>(Status(StatusCode::InvalidState, {}))
+                                         : Result<void>{};
     }
 };
 
@@ -847,9 +866,11 @@ TEST_F(PipelineControllerTest, KeepAllSwitchRevokesFailedPreRenameRetentionCandi
     auto released = release.get_future().share();
     std::atomic<bool> fail_once{true};
     std::atomic<bool> reject_rename{true};
+    std::atomic<unsigned> rename_calls{0};
     auto options = composition_options();
     options.delete_faults = [&](data::DeleteStep step) {
         if (step == data::DeleteStep::RenameToDeleting) {
+            ++rename_calls;
             if (fail_once.exchange(false)) {
                 entered.set_value();
                 (void)released.wait_for(2s);
@@ -924,6 +945,12 @@ TEST_F(PipelineControllerTest, KeepAllSwitchRevokesFailedPreRenameRetentionCandi
     rolling.pipelines.front().retention_policy.targets =
         rodaq::LimitTargets::physical_bytes(1).value();
     ASSERT_TRUE(composition->tasks().configure(task.value(), rolling, {"rolling"}, {true, 3}).ok());
+    const auto catalog = rodaq::TaskServiceContractAccess::retention_catalog(composition->tasks());
+    const auto pipeline_id = rolling.pipelines.front().pipeline_id;
+    const auto original_candidate = catalog->select_retention(
+        task.value(), pipeline_id, rolling.pipelines.front().retention_policy);
+    ASSERT_TRUE(original_candidate.ok());
+    ASSERT_TRUE(original_candidate.value().candidate);
     ASSERT_TRUE(composition->observe().ok());
     EXPECT_EQ(reached.wait_for(1s), std::future_status::ready);
     auto keep = rolling;
@@ -934,10 +961,27 @@ TEST_F(PipelineControllerTest, KeepAllSwitchRevokesFailedPreRenameRetentionCandi
     release.set_value();
     guard.done = true;
     ASSERT_TRUE(update.get().ok());
+    ASSERT_TRUE(
+        rodaq::TaskServiceContractAccess::wait_maintenance(composition->tasks(), task.value())
+            .ok());
+    ASSERT_EQ(rename_calls.load(), 1U);
+    // Probe the real Catalog eligibility predicate under the old Rolling policy.
+    // This is read-only. A positive selection proves the actual retry backoff
+    // expired for the failed candidate, without advancing a synthetic clock.
+    ASSERT_TRUE(wait_until([&] {
+        const auto eligible = catalog->select_retention(
+            task.value(), pipeline_id, rolling.pipelines.front().retention_policy);
+        return eligible.ok() && eligible.value().candidate == original_candidate.value().candidate;
+    }));
     reject_rename = false;
-    // A later maintenance pass cannot inherit authorization from the failed rename.
-    for (int i = 0; i < 5; ++i) {
+    // Each KeepAll maintenance pass must actually return before its effects
+    // are checked. Successful syscalls are now permitted if an old retry leaks.
+    for (int i = 0; i < 3; ++i) {
         ASSERT_TRUE(composition->observe().ok());
+        ASSERT_TRUE(
+            rodaq::TaskServiceContractAccess::wait_maintenance(composition->tasks(), task.value())
+                .ok());
+        EXPECT_EQ(rename_calls.load(), 1U);
     }
     EXPECT_EQ(inventory(), original_files);
     const auto after = composition->data().query_data(query);

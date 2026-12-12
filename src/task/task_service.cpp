@@ -550,6 +550,14 @@ Result<OperationId> TaskService::configure(
                     return;
                 }
                 entry->control_generation = op.control_generation;
+                // Observations can publish while persistence runs. Assign the
+                // actual sequence only now, under the final control lock, to
+                // both preallocated outcomes from the existing counter.
+                const auto sequence = entry->snapshot_sequence++;
+                success_pub->snapshot.snapshot_sequence = sequence;
+                success_pub->runtime.snapshot_sequence = sequence;
+                unknown_pub->snapshot.snapshot_sequence = sequence;
+                unknown_pub->runtime.snapshot_sequence = sequence;
                 // No potentially allocating construction remains on the durable
                 // success path. Preserve any later publication watermark.
                 if (disposition == task::ConfigPublication::Durable && persisted.ok()) {
@@ -572,7 +580,6 @@ Result<OperationId> TaskService::configure(
                     entry->retention_watermarks = std::move(next_watermarks);
                     entry->current_operation = std::move(op);
                     entry->operations.swap(next_history);
-                    ++entry->snapshot_sequence;
                     std::atomic_store(
                         &entry->published,
                         std::shared_ptr<const task::PublishedTask>(std::move(success_pub)));
@@ -590,7 +597,6 @@ Result<OperationId> TaskService::configure(
                 next_history.update(unknown_op);
                 entry->current_operation = std::move(unknown_op);
                 entry->operations.swap(next_history);
-                ++entry->snapshot_sequence;
                 std::atomic_store(
                     &entry->published,
                     std::shared_ptr<const task::PublishedTask>(std::move(unknown_pub)));
