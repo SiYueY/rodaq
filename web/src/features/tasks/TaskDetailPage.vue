@@ -17,6 +17,8 @@ import { useRequest } from '../../composables/useRequest';
 import { useAppStore } from '../../composables/useApp';
 import { formatTimestampUtc } from '../../format/time';
 import { useTaskMutation } from './useTaskMutation';
+import { serializePortableConfig } from './taskEditorModel';
+import type { PortableTaskConfig } from '../../api/generated';
 import StatusBadge from '../../components/StatusBadge.vue';
 import FreshnessBadge from '../../components/FreshnessBadge.vue';
 import ErrorPanel from '../../components/ErrorPanel.vue';
@@ -196,7 +198,7 @@ function downloadConfigExport(): void {
   if (!configReq.state.data || !task.value) {
     return;
   }
-  const blob = new Blob([configReq.state.data.rawJson], { type: 'application/json' });
+  const blob = new Blob([serializePortableConfig(JSON.parse(configReq.state.data.rawJson) as PortableTaskConfig)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;

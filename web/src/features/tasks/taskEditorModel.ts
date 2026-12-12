@@ -100,19 +100,20 @@ export function createDefaultTaskDraft(caps: CapabilitiesData | null): PortableT
     : {};
 
   return {
-    format_version: '1.0',
+    format_version: '2.0',
     name: '',
-    segment_policy: {
-      max_duration_ms: 60_000,
-      max_physical_bytes: null,
-    },
-    retention_policy: {
-      mode: 'keep_all',
-      max_duration_ms: null,
-      max_physical_bytes: null,
-    },
     pipelines: acq && sto ? [
       {
+        segment_policy: {
+          mode: 'auto_rotation',
+          max_duration_ms: 60_000,
+          max_physical_bytes: null,
+        },
+        retention_policy: {
+          mode: 'keep_all',
+          max_duration_ms: null,
+          max_physical_bytes: null,
+        },
         required: true,
         resource_profile: defaultProfile,
         output_root: defaultRoot,
@@ -138,10 +139,6 @@ export function createDefaultTaskDraft(caps: CapabilitiesData | null): PortableT
   };
 }
 
-function isPositiveInteger(n: number | null | undefined): boolean {
-  return typeof n === 'number' && Number.isInteger(n) && n > 0;
-}
-
 function canonicalPositiveDecimal(value: unknown, maximum: number): boolean {
   return typeof value === 'string' && /^[1-9][0-9]*(?![\s\S])/.test(value) && Number(value) <= maximum;
 }
@@ -151,39 +148,34 @@ export function validateTaskDraft(
   caps: CapabilitiesData | null,
 ): FieldIssue[] {
   const issues: FieldIssue[] = [];
-  if (draft.format_version !== '1.0') {
+  if (draft.format_version !== '2.0') {
     issues.push({ path: '/format_version', messageKey: 'validation.formatVersion' });
   }
   if (draft.name && new TextEncoder().encode(draft.name).length > 128) {
     issues.push({ path: '/name', messageKey: 'validation.taskName' });
   }
-  const hasSegDur = isPositiveInteger(draft.segment_policy.max_duration_ms);
-  const hasSegBytes = isPositiveInteger(draft.segment_policy.max_physical_bytes);
-  if (!hasSegDur && !hasSegBytes) {
-    issues.push({
-      path: '/segment_policy',
-      messageKey: 'validation.segmentBound',
-    });
-  }
-  if (draft.retention_policy.mode !== 'keep_all' && draft.retention_policy.mode !== 'rolling') {
-    issues.push({ path: '/retention_policy/mode', messageKey: 'validation.retentionMode' });
-  } else if (draft.retention_policy.mode === 'rolling') {
-    const hasRetDur = isPositiveInteger(draft.retention_policy.max_duration_ms);
-    const hasRetBytes = isPositiveInteger(draft.retention_policy.max_physical_bytes);
-    if (!hasRetDur && !hasRetBytes) {
-      issues.push({
-        path: '/retention_policy',
-        messageKey: 'validation.rollingBound',
-      });
-    }
-  }
-
   if (!draft.pipelines.length) {
     issues.push({ path: '/pipelines', messageKey: 'validation.pipelineRequired' });
   }
 
   draft.pipelines.forEach((p: PortablePipelineConfig, pIdx: number) => {
     const base = `/pipelines/${pIdx}`;
+    for (const key of ['segment_policy', 'retention_policy'] as const) {
+      const policy = p[key];
+      const disabled = key === 'segment_policy' ? 'boundary_only' : 'keep_all';
+      const enabled = key === 'segment_policy' ? 'auto_rotation' : 'rolling';
+      const validLimit = (value: unknown, maximum: number) =>
+        value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value > 0 && value <= maximum);
+      if (!policy || ![disabled, enabled].includes(policy.mode) ||
+          !validLimit(policy.max_duration_ms, 9223372036854) ||
+          !validLimit(policy.max_physical_bytes, Number.MAX_SAFE_INTEGER) ||
+          (policy.mode === disabled
+            ? policy.max_duration_ms !== null || policy.max_physical_bytes !== null
+            : policy.max_duration_ms === null && policy.max_physical_bytes === null)) {
+        issues.push({ path: `${base}/${key}`, messageKey: key === 'segment_policy' ? 'validation.segmentBound' : 'validation.rollingBound' });
+      }
+    }
+
     if (!p.resource_profile) {
       issues.push({ path: `${base}/resource_profile`, messageKey: 'validation.resourceProfile' });
     }
@@ -350,27 +342,13 @@ export function computeIdentityDiff(
   };
 }
 
-export function serializePortableConfig(draft: PortableTaskConfig): string {
+export function serializeTaskConfig(draft: PortableTaskConfig, preserveIds: boolean): string {
   const cleaned: Record<string, unknown> = {
-    format_version: '1.0',
-    segment_policy: {
-      max_duration_ms: draft.segment_policy.max_duration_ms,
-      max_physical_bytes: draft.segment_policy.max_physical_bytes,
-    },
-    retention_policy:
-      draft.retention_policy.mode === 'keep_all'
-        ? {
-            mode: 'keep_all',
-            max_duration_ms: null,
-            max_physical_bytes: null,
-          }
-        : {
-            mode: 'rolling',
-            max_duration_ms: draft.retention_policy.max_duration_ms,
-            max_physical_bytes: draft.retention_policy.max_physical_bytes,
-          },
+    format_version: '2.0',
     pipelines: draft.pipelines.map((p) => {
       const pipeObj: Record<string, unknown> = {
+        segment_policy: { ...p.segment_policy },
+        retention_policy: { ...p.retention_policy },
         required: p.required,
         resource_profile: p.resource_profile,
         output_root: p.output_root,
@@ -389,23 +367,46 @@ export function serializePortableConfig(draft: PortableTaskConfig): string {
             stream_key: s.stream_key,
             readiness_policy: s.readiness_policy,
           };
-          if (s.stream_id) {
+          if (preserveIds && s.stream_id) {
             stObj.stream_id = s.stream_id;
           }
           if (s.name && s.name.trim().length > 0) {
-            stObj.name = s.name.trim();
+            stObj.name = s.name;
           }
           return stObj;
         }),
       };
-      if (p.pipeline_id) {
+      if (preserveIds && p.pipeline_id) {
         pipeObj.pipeline_id = p.pipeline_id;
       }
       return pipeObj;
     }),
   };
   if (draft.name && draft.name.trim().length > 0) {
-    cleaned.name = draft.name.trim();
+    cleaned.name = draft.name;
   }
   return JSON.stringify(cleaned, null, 2);
+}
+
+export function serializePortableConfig(draft: PortableTaskConfig): string {
+  return serializeTaskConfig(draft, false);
+}
+
+// Import is a portable template. Existing identities can only come from active GET.
+export function importPortableConfig(raw: string): PortableTaskConfig {
+  const value = JSON.parse(raw) as PortableTaskConfig;
+  if (!value || value.format_version !== '2.0' || !Array.isArray(value.pipelines) ||
+      'segment_policy' in value || 'retention_policy' in value) {
+    throw new Error('Expected TaskConfig 2.0 with per-Pipeline policies');
+  }
+  for (const pipe of value.pipelines) {
+    if (!pipe || !pipe.acquisition || !pipe.storage || !Array.isArray(pipe.streams) ||
+        !pipe.segment_policy || !pipe.retention_policy) {
+      throw new Error('Incomplete Pipeline configuration');
+    }
+  }
+  if (validateTaskDraft(value, null).length) {
+    throw new Error('Invalid TaskConfig 2.0');
+  }
+  return JSON.parse(serializePortableConfig(value)) as PortableTaskConfig;
 }

@@ -1,4 +1,5 @@
 #include <type_traits>
+#include <chrono>
 
 #include <rodaq/daq/runtime.hpp>
 #include <rodaq/logging.hpp>
@@ -26,7 +27,26 @@ static_assert(!std::is_copy_constructible_v<rodaq::DataService>);
 static_assert(!HasPublicCreate<rodaq::SystemService>::value);
 static_assert(HasPublicOpen<rodaq::DaqRuntime>::value);
 
+// Retain a link relocation for the new public service method in an external consumer.
+auto active_document_method = &rodaq::TaskService::get_active_config_document;
+
 int main() {
+    const auto duration = rodaq::LimitTargets::duration(std::chrono::milliseconds{9223372036854LL});
+    const auto bytes = rodaq::LimitTargets::physical_bytes(9007199254740991ULL);
+    const auto both = rodaq::LimitTargets::both(std::chrono::milliseconds{100}, 128);
+    const auto invalid = rodaq::LimitTargets::duration(std::chrono::milliseconds{9223372036855LL});
+    if (!duration.ok() || !bytes.ok() || !both.ok() || invalid.ok() ||
+        duration.value().kind() != rodaq::LimitKind::Duration ||
+        bytes.value().physical_bytes_value() != 9007199254740991ULL ||
+        both.value().duration_value() != std::chrono::milliseconds{100} ||
+        active_document_method == nullptr) {
+        return 1;
+    }
+    rodaq::ActiveTaskConfigDocument document{"version", "{}"};
+    if (document.config_version != "version" || document.json != "{}") {
+        return 1;
+    }
+
     const rodaq::Result<int> value(17);
     const auto text = fmt::format("{}", value.value());
     const auto level = rodaq::logging::level();

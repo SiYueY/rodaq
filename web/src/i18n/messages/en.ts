@@ -175,6 +175,8 @@ export default {
     submissionFailed: 'Submission Failed', conflictTitle: 'Control Generation Conflict (409)',
     conflictBody: 'Another operation updated this Task after you loaded generation {generation}. Your draft has been preserved so you can inspect changes before deciding.',
     reloadLatest: 'Reload Latest Server Config', keepDraft: 'Keep Editing Draft', validationIssues: 'Validation Issues',
+    importConfig: 'Import portable configuration',
+    segmentMode: 'Segment mode',
     segmentRetention: 'Segment & Retention Policy', taskName: 'Task Name (optional, ≤ 128 UTF-8 bytes)',
     taskNamePlaceholder: 'e.g. bench-run-1', retentionMode: 'Retention Mode',
     segmentMaxDuration: 'Segment Max Duration (ms, optional)', segmentMaxBytes: 'Segment Max Physical Bytes (optional)',

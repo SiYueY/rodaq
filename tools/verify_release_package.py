@@ -764,7 +764,7 @@ def run_installed_ros2_mcap_workload_and_restart_check(tarball: Path) -> dict:
             dep_file.write_text(
                 json.dumps(
                     {
-                        "format_version": "1.0",
+                        "format_version": "2.0",
                         "static_assets_root": str(prefix / "share/rodaq/web"),
                         "server": {
                             "format_version": "1.0",
@@ -893,19 +893,20 @@ finally:
 
         # Create multi-stream ROS 2 -> MCAP Task under frozen simplified TaskConfig.
         task_cfg = {
-            "format_version": "1.0",
+            "format_version": "2.0",
             "name": f"rel-{ROS_DISTRO}-mcap-qual",
-            "segment_policy": {
-                "max_duration_ms": 2000,
-                "max_physical_bytes": None,
-            },
-            "retention_policy": {
-                "mode": "keep_all",
-                "max_duration_ms": None,
-                "max_physical_bytes": None,
-            },
             "pipelines": [
                 {
+                    "segment_policy": {
+                        "mode": "auto_rotation",
+                        "max_duration_ms": 2000,
+                        "max_physical_bytes": None,
+                    },
+                    "retention_policy": {
+                        "mode": "keep_all",
+                        "max_duration_ms": None,
+                        "max_physical_bytes": None,
+                    },
                     "required": True,
                     "resource_profile": "default",
                     "output_root": "local",
@@ -973,8 +974,8 @@ finally:
         if not EXTERNAL_PUBLISHER:
             rolling_config = json.loads(json.dumps(task_cfg))
             rolling_config["name"] = "rel-rolling-secondary"
-            rolling_config["segment_policy"]["max_duration_ms"] = 1000
-            rolling_config["retention_policy"] = {"mode": "rolling", "max_duration_ms": None,
+            rolling_config["pipelines"][0]["segment_policy"]["max_duration_ms"] = 1000
+            rolling_config["pipelines"][0]["retention_policy"] = {"mode": "rolling", "max_duration_ms": None,
                                                   "max_physical_bytes": 4194304}
             c, created2, _ = http_json(base_url, "POST", "/api/tasks", rolling_config, idem_key="rel-create-2")
             assert c == 201, created2

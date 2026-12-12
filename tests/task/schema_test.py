@@ -17,6 +17,24 @@ def main(args):
     rolling = json.loads((args.fixtures / "rolling.json").read_text())
     cases = [("continuous", continuous, True), ("rolling", rolling, True)]
 
+    # Cartesian product independent of parser implementation and serialization.
+    targets = [(None, None), (100, None), (None, 100), (100, 100)]
+    for segment_mode in ("auto_rotation", "boundary_only"):
+        for retention_mode in ("keep_all", "rolling"):
+            for sd, sb in targets:
+                for rd, rb in targets:
+                    value = copy.deepcopy(continuous)
+                    value["pipelines"][0]["segment_policy"] = {
+                        "mode": segment_mode, "max_duration_ms": sd, "max_physical_bytes": sb}
+                    value["pipelines"][0]["retention_policy"] = {
+                        "mode": retention_mode, "max_duration_ms": rd, "max_physical_bytes": rb}
+                    segment_enabled = sd is not None or sb is not None
+                    retention_enabled = rd is not None or rb is not None
+                    expected = (segment_enabled == (segment_mode == "auto_rotation") and
+                                retention_enabled == (retention_mode == "rolling"))
+                    cases.append((f"policy product {segment_mode}/{retention_mode}/{sd}/{sb}/{rd}/{rb}",
+                                  value, expected))
+
     def pipe(value):
         return value["pipelines"][0]
 

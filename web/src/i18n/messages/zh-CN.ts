@@ -160,6 +160,8 @@ export default {
     submissionFailed: '提交失败', conflictTitle: '控制 Generation 冲突（409）',
     conflictBody: '在你加载 generation {generation} 后，另一个操作更新了该任务。草稿已保留，可先检查变化再决定。',
     reloadLatest: '重新加载 Server 最新配置', keepDraft: '继续编辑草稿', validationIssues: '校验问题',
+    importConfig: '导入便携配置',
+    segmentMode: '分段模式',
     segmentRetention: 'Segment 与保留策略', taskName: '任务名称（可选，≤ 128 UTF-8 字节）',
     taskNamePlaceholder: '例如 bench-run-1', retentionMode: '保留模式', segmentMaxDuration: 'Segment 最大时长（ms，可选）',
     segmentMaxBytes: 'Segment 最大物理字节（可选）', retentionMaxDuration: '保留最大时长（ms）',

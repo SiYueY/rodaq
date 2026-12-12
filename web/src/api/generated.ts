@@ -426,12 +426,8 @@ export interface PortablePipelineConfig {
   acquisition: PortablePluginConfig;
   storage: PortablePluginConfig;
   streams: PortableStreamConfig[];
-}
-
-export interface PortableTaskConfig {
-  format_version: '1.0';
-  name?: string;
   segment_policy: {
+    mode: 'auto_rotation' | 'boundary_only';
     max_duration_ms: number | null;
     max_physical_bytes: number | null;
   };
@@ -440,6 +436,11 @@ export interface PortableTaskConfig {
     max_duration_ms: number | null;
     max_physical_bytes: number | null;
   };
+}
+
+export interface PortableTaskConfig {
+  format_version: '2.0';
+  name?: string | null;
   pipelines: PortablePipelineConfig[];
 }
 

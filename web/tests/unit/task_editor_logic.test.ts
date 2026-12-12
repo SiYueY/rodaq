@@ -11,6 +11,8 @@ import {
   OFFICIAL_MCAP_PLUGIN_ID,
   OFFICIAL_ROS2_PLUGIN_ID,
   serializePortableConfig,
+  serializeTaskConfig,
+  importPortableConfig,
   validateTaskDraft,
 } from '../../src/features/tasks/taskEditorModel';
 
@@ -157,15 +159,15 @@ describe('Task Editor supported-plugin table & simplified Portable TaskConfig (W
     const draft = createDefaultTaskDraft(SAMPLE_CAPS);
     expect(validateTaskDraft(draft, SAMPLE_CAPS)).toEqual([]);
 
-    draft.retention_policy.mode = 'rolling';
+    draft.pipelines[0].retention_policy.mode = 'rolling';
     const issues = validateTaskDraft(draft, SAMPLE_CAPS);
-    expect(issues.some((i) => i.path === '/retention_policy')).toBe(true);
+    expect(issues.some((i) => i.path === '/pipelines/0/retention_policy')).toBe(true);
 
-    draft.retention_policy.max_duration_ms = 300_000;
+    draft.pipelines[0].retention_policy.max_duration_ms = 300_000;
     expect(validateTaskDraft(draft, SAMPLE_CAPS)).toEqual([]);
 
     const json = serializePortableConfig(draft);
-    expect(json).toContain('"format_version": "1.0"');
+    expect(JSON.parse(json).format_version).toBe('2.0');
     expect(json).toContain('"max_duration_ms": 60000');
     expect(json).not.toContain('recording_mode');
     expect(json).not.toContain('start_policy');
@@ -194,5 +196,37 @@ describe('Task Editor supported-plugin table & simplified Portable TaskConfig (W
     expect(diff.preservedStreams).toEqual(['201']);
     expect(diff.removedStreams).toEqual(['202']);
     expect(diff.addedStreams).toBe(1);
+  });
+});
+
+describe('Config 2.0 identity and Pipeline policy contract', () => {
+  it('preserves active IDs only for Configure and imports an ID-free template', () => {
+    const draft = createDefaultTaskDraft(SAMPLE_CAPS);
+    draft.pipelines[0].pipeline_id = '18446744073709551615';
+    draft.pipelines[0].streams[0].stream_id = '9';
+    const second = structuredClone(draft.pipelines[0]);
+    delete second.pipeline_id;
+    delete second.streams[0].stream_id;
+    second.segment_policy = { mode: 'boundary_only', max_duration_ms: null, max_physical_bytes: null };
+    second.retention_policy = { mode: 'rolling', max_duration_ms: null, max_physical_bytes: 100 };
+    draft.pipelines.push(second);
+    expect(validateTaskDraft(draft, SAMPLE_CAPS)).toEqual([]);
+    expect(JSON.parse(serializeTaskConfig(draft, true)).pipelines[0].pipeline_id).toBe('18446744073709551615');
+    const portable = JSON.parse(serializePortableConfig(draft));
+    expect(portable).not.toHaveProperty('segment_policy');
+    expect(portable.pipelines[0]).not.toHaveProperty('pipeline_id');
+    expect(portable.pipelines[0].streams[0]).not.toHaveProperty('stream_id');
+    expect(portable.pipelines[1].retention_policy.max_physical_bytes).toBe(100);
+    expect(importPortableConfig(serializeTaskConfig(draft, true))).toEqual(portable);
+  });
+  it.each([0, -1, 1.5, 9223372036855, undefined])('rejects invalid duration %s', value => {
+    const draft = createDefaultTaskDraft(SAMPLE_CAPS);
+    draft.pipelines[0].segment_policy.max_duration_ms = value as number;
+    expect(validateTaskDraft(draft, null).some(i => i.path === '/pipelines/0/segment_policy')).toBe(true);
+  });
+  it('rejects old root policy and does not rewrite plugin private versions', () => {
+    const draft = createDefaultTaskDraft(SAMPLE_CAPS);
+    expect(importPortableConfig(serializePortableConfig(draft)).pipelines[0].storage.config.format_version).toBe('1.0');
+    expect(() => importPortableConfig(JSON.stringify({ ...draft, format_version: '1.0' }))).toThrow();
   });
 });

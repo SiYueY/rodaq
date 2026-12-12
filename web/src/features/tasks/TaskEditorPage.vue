@@ -14,7 +14,8 @@ import {
   eligibleBackendsForRole,
   isOfficialMcapEditorSupported,
   isOfficialRos2EditorSupported,
-  serializePortableConfig,
+  serializeTaskConfig,
+  importPortableConfig,
   validateTaskDraft,
   type FieldIssue,
 } from './taskEditorModel';
@@ -57,10 +58,33 @@ function parseOptionalPositiveInt(raw: string): number | null {
     return null;
   }
   const n = Number(trimmed);
-  if (!Number.isInteger(n) || n <= 0) {
+  if (!Number.isSafeInteger(n) || n <= 0) {
     return -1;
   }
   return n;
+}
+
+const importText = ref('');
+const importError = ref('');
+function importDraft(): void {
+  try {
+    const imported = importPortableConfig(importText.value);
+    draft.value = imported;
+    syncRawBuffersFromDraft();
+    dirty.value = true;
+    importError.value = '';
+  } catch (error) {
+    importError.value = error instanceof Error ? error.message : t('editor.invalidJson');
+  }
+}
+
+function clearDisabledTargets(p: PortablePipelineConfig): void {
+  for (const policy of [p.segment_policy, p.retention_policy]) {
+    if (policy.mode === 'boundary_only' || policy.mode === 'keep_all') {
+      policy.max_duration_ms = null;
+      policy.max_physical_bytes = null;
+    }
+  }
 }
 
 function syncRawBuffersFromDraft(): void {
@@ -277,16 +301,20 @@ async function loadExistingForConfigure(): Promise<void> {
       }),
       app.api.requestRawConfig(`/api/tasks/${encodeURIComponent(taskId.value)}/config`),
     ]);
-    baseConfigVersion.value = taskSnap.config_version;
+    if (!cfgExport.etag) {
+      throw new Error('Missing active configuration ETag');
+    }
+    baseConfigVersion.value = cfgExport.etag.replace(/^"|"$/g, '');
     baseControlGeneration.value = taskSnap.control_generation;
     originalConfig.value = JSON.parse(cfgExport.rawJson) as PortableTaskConfig;
     draft.value = JSON.parse(cfgExport.rawJson) as PortableTaskConfig;
     syncRawBuffersFromDraft();
     dirty.value = false;
   } catch (err) {
-    if (err instanceof ApiFailure) {
-      loadError.value = err;
-    }
+    loadError.value = err instanceof ApiFailure ? err : new ApiFailure({
+      message: err instanceof Error ? err.message : t('editor.invalidJson'),
+      httpStatus: null, requestId: null, retryAfterMs: null, apiError: null, kind: 'validation',
+    });
   } finally {
     loading.value = false;
   }
@@ -303,7 +331,7 @@ async function submit(): Promise<void> {
     return;
   }
   const isCurrent = mutation.captureScope();
-  const body = serializePortableConfig(draft.value);
+  const body = serializeTaskConfig(draft.value, mode.value === 'configure');
   try {
     if (mode.value === 'create') {
       const created = await mutation.submitCreateTask(body);
@@ -412,85 +440,17 @@ onBeforeUnmount(() => {
 
     <form v-else @submit.prevent="submit" @input="dirty = true">
       <article class="card">
+        <label for="import-config">{{ t('editor.importConfig') }}</label>
+        <textarea id="import-config" v-model="importText" class="mono" rows="3" />
+        <button type="button" class="btn" @click="importDraft">{{ t('editor.importConfig') }}</button>
+        <p v-if="importError" role="alert">{{ importError }}</p>
+      </article>
+      <article class="card">
         <h2 class="card-title">{{ t('editor.segmentRetention') }}</h2>
         <div class="grid-4">
           <div class="form-field">
             <label for="task-name">{{ t('editor.taskName') }}</label>
             <input id="task-name" v-model="draft.name" type="text" :placeholder="t('editor.taskNamePlaceholder')" />
-          </div>
-          <div class="form-field">
-            <label for="retention-mode">{{ t('editor.retentionMode') }}</label>
-            <select id="retention-mode" v-model="draft.retention_policy.mode">
-              <option value="keep_all">keep_all</option>
-              <option value="rolling">rolling</option>
-            </select>
-          </div>
-          <div class="form-field">
-            <label for="seg-duration-ms">{{ t('editor.segmentMaxDuration') }}</label>
-            <input
-              id="seg-duration-ms"
-              :value="draft.segment_policy.max_duration_ms ?? ''"
-              type="text"
-              placeholder="60000"
-              @input="
-                (ev) => {
-                  draft.segment_policy.max_duration_ms = parseOptionalPositiveInt(
-                    (ev.target as HTMLInputElement).value,
-                  );
-                }
-              "
-            />
-          </div>
-          <div class="form-field">
-            <label for="seg-bytes">{{ t('editor.segmentMaxBytes') }}</label>
-            <input
-              id="seg-bytes"
-              :value="draft.segment_policy.max_physical_bytes ?? ''"
-              type="text"
-              placeholder="e.g. 536870912"
-              @input="
-                (ev) => {
-                  draft.segment_policy.max_physical_bytes = parseOptionalPositiveInt(
-                    (ev.target as HTMLInputElement).value,
-                  );
-                }
-              "
-            />
-          </div>
-        </div>
-
-        <div v-if="draft.retention_policy.mode === 'rolling'" class="grid-2" style="margin-top: 8px">
-          <div class="form-field">
-            <label for="ret-dur-ms">{{ t('editor.retentionMaxDuration') }}</label>
-            <input
-              id="ret-dur-ms"
-              :value="draft.retention_policy.max_duration_ms ?? ''"
-              type="text"
-              placeholder="3600000"
-              @input="
-                (ev) => {
-                  draft.retention_policy.max_duration_ms = parseOptionalPositiveInt(
-                    (ev.target as HTMLInputElement).value,
-                  );
-                }
-              "
-            />
-          </div>
-          <div class="form-field">
-            <label for="ret-bytes">{{ t('editor.retentionMaxBytes') }}</label>
-            <input
-              id="ret-bytes"
-              :value="draft.retention_policy.max_physical_bytes ?? ''"
-              type="text"
-              placeholder="1073741824"
-              @input="
-                (ev) => {
-                  draft.retention_policy.max_physical_bytes = parseOptionalPositiveInt(
-                    (ev.target as HTMLInputElement).value,
-                  );
-                }
-              "
-            />
           </div>
         </div>
       </article>
@@ -516,6 +476,91 @@ onBeforeUnmount(() => {
           </button>
         </div>
 
+        <div class="grid-4">
+          <div class="form-field">
+            <label>{{ t('editor.segmentMode') }}</label>
+            <select :id="`segment-mode-${pIdx}`" v-model="p.segment_policy.mode" @change="clearDisabledTargets(p)">
+              <option value="auto_rotation">auto_rotation</option>
+              <option value="boundary_only">boundary_only</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label :for="`retention-mode-${pIdx}`">{{ t('editor.retentionMode') }}</label>
+            <select :id="`retention-mode-${pIdx}`" v-model="p.retention_policy.mode" @change="clearDisabledTargets(p)">
+              <option value="keep_all">keep_all</option>
+              <option value="rolling">rolling</option>
+            </select>
+          </div>
+          <div class="form-field">
+            <label :for="`seg-duration-ms-${pIdx}`">{{ t('editor.segmentMaxDuration') }}</label>
+            <input
+              :id="`seg-duration-ms-${pIdx}`"
+              :value="p.segment_policy.max_duration_ms ?? ''"
+              type="text"
+              :disabled="p.segment_policy.mode === 'boundary_only'"
+              placeholder="60000"
+              @input="
+                (ev) => {
+                  p.segment_policy.max_duration_ms = parseOptionalPositiveInt(
+                    (ev.target as HTMLInputElement).value,
+                  );
+                }
+              "
+            />
+          </div>
+          <div class="form-field">
+            <label :for="`seg-bytes-${pIdx}`">{{ t('editor.segmentMaxBytes') }}</label>
+            <input
+              :id="`seg-bytes-${pIdx}`"
+              :value="p.segment_policy.max_physical_bytes ?? ''"
+              type="text"
+              :disabled="p.segment_policy.mode === 'boundary_only'"
+              placeholder="e.g. 536870912"
+              @input="
+                (ev) => {
+                  p.segment_policy.max_physical_bytes = parseOptionalPositiveInt(
+                    (ev.target as HTMLInputElement).value,
+                  );
+                }
+              "
+            />
+          </div>
+        </div>
+
+        <div v-if="p.retention_policy.mode === 'rolling'" class="grid-2" style="margin-top: 8px">
+          <div class="form-field">
+            <label :for="`ret-dur-ms-${pIdx}`">{{ t('editor.retentionMaxDuration') }}</label>
+            <input
+              :id="`ret-dur-ms-${pIdx}`"
+              :value="p.retention_policy.max_duration_ms ?? ''"
+              type="text"
+              placeholder="3600000"
+              @input="
+                (ev) => {
+                  p.retention_policy.max_duration_ms = parseOptionalPositiveInt(
+                    (ev.target as HTMLInputElement).value,
+                  );
+                }
+              "
+            />
+          </div>
+          <div class="form-field">
+            <label :for="`ret-bytes-${pIdx}`">{{ t('editor.retentionMaxBytes') }}</label>
+            <input
+              :id="`ret-bytes-${pIdx}`"
+              :value="p.retention_policy.max_physical_bytes ?? ''"
+              type="text"
+              placeholder="1073741824"
+              @input="
+                (ev) => {
+                  p.retention_policy.max_physical_bytes = parseOptionalPositiveInt(
+                    (ev.target as HTMLInputElement).value,
+                  );
+                }
+              "
+            />
+          </div>
+        </div>
         <div class="grid-3">
           <div class="form-field">
             <label>
@@ -810,7 +855,7 @@ onBeforeUnmount(() => {
         <h2 class="card-title">{{ t('editor.reviewSummary') }}</h2>
         <div style="font-size: 0.875rem">
           <div>
-            {{ t('editor.retention') }} <strong>{{ draft.retention_policy.mode }}</strong> ·
+
             {{ t('editor.pipelines') }} <strong>{{ draft.pipelines.length }}</strong> ({{ t('editor.required') }}
             <strong>{{ draft.pipelines.filter((p) => p.required).length }}</strong>)
           </div>
