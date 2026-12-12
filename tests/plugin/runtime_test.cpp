@@ -840,6 +840,74 @@ TEST_F(PluginRuntimeTest, DestroyStageSupervisionKeepsOwnershipUntilActualReturn
     EXPECT_EQ(events(), "configure\nshutdown\ndestroy\n");
 }
 
+class LoadSupervision : public PluginRuntimeTest, public testing::WithParamInterface<bool> {};
+
+TEST_P(LoadSupervision, HungLoadReleasesWaitersAndRollsBackLateLibrary) {
+    const bool shutdown_first = GetParam();
+    const auto unloaded = control_ / "unloaded";
+    ASSERT_EQ(mkfifo((control_ / "gate").c_str(), 0600), 0);
+    ASSERT_EQ(setenv("RODAQ_LOADER_FAULT", "hang_load", 1), 0);
+    ASSERT_EQ(setenv("RODAQ_LOADER_GATE", (control_ / "gate").c_str(), 1), 0);
+    ASSERT_EQ(setenv("RODAQ_LOADER_ENTERED", (control_ / "gate.entered").c_str(), 1), 0);
+    ASSERT_EQ(setenv("RODAQ_LOADER_UNLOADED", unloaded.c_str(), 1), 0);
+    fs::copy_file(
+        RODAQ_LOADER_FAULT_PROVIDER, root_ / "counter/lib/libcounter_cpp.so",
+        fs::copy_options::overwrite_existing);
+
+    auto policy = options();
+    policy.search_paths = {root_};
+    auto created = plugin::PluginManager::create(std::move(policy));
+    ASSERT_TRUE(created.ok());
+    auto manager = std::move(created).value();
+    auto library = manager.load("com.example.lifecycle");
+    ASSERT_TRUE(library.ok());
+    auto healthy = library.value().create_instance(config("normal"));
+    ASSERT_TRUE(healthy.ok());
+
+    auto load = [&] { return manager.load("com.example.counter"); };
+    auto follower = std::async(std::launch::async, [&] {
+        EXPECT_TRUE(entered());
+        return load();
+    });
+    auto leader = std::async(std::launch::async, load);
+    EXPECT_TRUE(entered());
+    if (shutdown_first) {
+        const auto deadline = plugin::Deadline::after(100ms).value();
+        EXPECT_EQ(manager.shutdown(deadline).status().code(), rodaq::StatusCode::DeadlineExceeded);
+        EXPECT_FALSE(manager.restart_required());
+    }
+
+    const auto limit = std::chrono::steady_clock::now() + (shutdown_first ? 2s : 34s);
+    EXPECT_EQ(leader.wait_until(limit), std::future_status::ready);
+    EXPECT_EQ(follower.wait_until(limit), std::future_status::ready);
+    EXPECT_EQ(
+        manager.phase(), shutdown_first ? plugin::PluginManagerPhase::ShuttingDown
+                                        : plugin::PluginManagerPhase::Degraded);
+    EXPECT_EQ(manager.restart_required(), !shutdown_first);
+    EXPECT_TRUE(healthy.value().close(soon()).ok());
+    EXPECT_FALSE(fs::exists(unloaded));
+
+    EXPECT_TRUE(release());
+    const auto expected =
+        shutdown_first ? rodaq::StatusCode::InvalidState : rodaq::StatusCode::DeadlineExceeded;
+    EXPECT_EQ(leader.get().status().code(), expected);
+    EXPECT_EQ(follower.get().status().code(), expected);
+    const auto cleanup = std::chrono::steady_clock::now() + 2s;
+    while (!fs::exists(unloaded) && std::chrono::steady_clock::now() < cleanup) {
+        std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_TRUE(fs::exists(unloaded));
+    if (shutdown_first) {
+        EXPECT_TRUE(manager.shutdown(soon()).ok());
+        EXPECT_EQ(manager.phase(), plugin::PluginManagerPhase::Stopped);
+    } else {
+        EXPECT_TRUE(manager.restart_required());
+        EXPECT_EQ(manager.shutdown(soon()).status().code(), rodaq::StatusCode::DeadlineExceeded);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(NativeStages, LoadSupervision, testing::Bool());
+
 TEST_F(PluginRuntimeTest, ConcurrentLoadSingleFlightSharesOnePublishedLibraryState) {
     auto policy = options();
     policy.search_paths = {root_};

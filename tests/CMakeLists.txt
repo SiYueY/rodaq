@@ -212,6 +212,7 @@ target_compile_definitions(rodaq_plugin_runtime_test PRIVATE
     RODAQ_ACQUISITION_PACKAGE="${PROJECT_BINARY_DIR}/counter-matrix/acquisition_provider-0-installed/lib/rodaq/plugins/com.example.acquisition.probe/1.0.0"
     RODAQ_STORAGE_PACKAGE="${PROJECT_BINARY_DIR}/counter-matrix/storage_provider-0-installed/lib/rodaq/plugins/com.example.storage.probe/1.0.0"
     RODAQ_LIFECYCLE_PACKAGE="${PROJECT_BINARY_DIR}/counter-matrix/lifecycle_provider-0-installed/lib/rodaq/plugins/com.example.lifecycle/1.0.0"
+    RODAQ_LOADER_FAULT_PROVIDER="$<TARGET_FILE:rodaq_loader_fault_provider>"
     RODAQ_COUNTER_PACKAGE="${PROJECT_BINARY_DIR}/counter-matrix/cpp_provider-0-installed/lib/rodaq/plugins/com.example.counter/1.0.0"
     RODAQ_PRE_RESET_PLUGIN_FIXTURE="${PROJECT_SOURCE_DIR}/tests/plugin/fixtures/pre_reset_1_0/linux-amd64"
     RODAQ_REV1_PLUGIN_FIXTURE="${PROJECT_SOURCE_DIR}/tests/plugin/fixtures/rev1_1_0/linux-amd64")
@@ -220,6 +221,7 @@ gtest_discover_tests(rodaq_plugin_runtime_test PROPERTIES TIMEOUT 40 FIXTURES_RE
 
 # Invalid bootstrap fixtures exercise the Loader, never the production SDK registration path.
 add_library(rodaq_loader_fault_provider SHARED plugin/loader_fault_provider.cpp)
+add_dependencies(rodaq_plugin_runtime_test rodaq_loader_fault_provider)
 target_include_directories(rodaq_loader_fault_provider PRIVATE ${PROJECT_SOURCE_DIR}/include)
 set_target_properties(rodaq_loader_fault_provider PROPERTIES CXX_VISIBILITY_PRESET hidden)
 rodaq_enable_project_warnings(rodaq_loader_fault_provider)

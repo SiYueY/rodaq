@@ -277,11 +277,16 @@ Result<std::vector<CatalogEntry>> discover_plugins(const std::vector<fs::path>& 
                     }
                     continue;
                 }
-                const auto existing = std::find_if(
-                    catalog.begin(), catalog.end(),
-                    [&](const auto& old) { return old.root == entry.value().root; });
+                const auto& candidate = entry.value();
+                const auto existing =
+                    std::find_if(catalog.begin(), catalog.end(), [&](const auto& old) {
+                        return old.info.plugin_id == candidate.info.plugin_id;
+                    });
                 if (existing == catalog.end()) {
                     catalog.push_back(std::move(entry).value());
+                } else if (existing->root != candidate.root) {
+                    return Status(
+                        StatusCode::Conflict, "Duplicate installed packages for plugin_id");
                 }
             }
         }

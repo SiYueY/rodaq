@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cassert>
+#include <chrono>
 #include <cstdint>
 #include <limits>
 #include <memory>
@@ -33,122 +34,139 @@ Result<PluginInstanceId> reserve_instance_id() {
     }
 }
 
-// Direct single-flight loader: bounded catalog -> dlopen -> dlsym -> ABI &
-// descriptor check -> resident publish. No 30s watchdog on trusted local
-// deployment bootstrap.
 Result<std::shared_ptr<LibraryState>> load_library(
     const std::shared_ptr<ManagerState>& manager, std::size_t index) {
-    bool is_leader = false;
-    {
-        std::unique_lock<std::mutex> lock(manager->mutex);
-        const auto& selected = manager->catalog[index];
-        for (std::size_t i = 0; i < index; ++i) {
-            const auto& candidate = manager->catalog[i];
-            if (candidate.library_path == selected.library_path &&
-                candidate.info.plugin_id == selected.info.plugin_id &&
-                candidate.info.plugin_name == selected.info.plugin_name &&
-                candidate.info.plugin_version == selected.info.plugin_version) {
-                index = i;
-                break;
-            }
-        }
-        auto& slot = manager->load_slots[index];
-        for (;;) {
-            if (manager->phase != PluginManagerPhase::Running) {
-                return Status(StatusCode::InvalidState, "PluginManager is not Running");
-            }
-            if (slot.loaded && slot.library) {
-                return slot.library;
-            }
-            if (!slot.in_flight) {
-                if (manager->loaded_count == manager->options.max_loaded_plugins) {
-                    return Status(StatusCode::ResourceExhausted, "Loaded Plugin capacity");
-                }
-                slot.in_flight = true;
-                slot.last_result = Status{};
-                ++manager->loaded_count;
-                ++manager->active_loads;
-                is_leader = true;
-                break;
-            }
-            manager->changed.wait(lock, [&] {
-                return !slot.in_flight || manager->phase != PluginManagerPhase::Running;
-            });
-            if (slot.loaded && slot.library) {
-                return slot.library;
-            }
-            if (!slot.in_flight && !slot.last_result.ok()) {
-                return slot.last_result;
-            }
-        }
+    std::unique_lock<std::mutex> lock(manager->mutex);
+    if (manager->phase != PluginManagerPhase::Running) {
+        return Status(StatusCode::InvalidState, "PluginManager is not Running");
     }
 
-    assert(is_leader);
-    (void)is_leader;
+    auto& slot = manager->load_slots[index];
+    if (slot.library) {
+        return slot.library;
+    }
+    if (current_manager_invocation(*manager)) {
+        return Status(StatusCode::InvalidState, "Load would wait from a Plugin invocation");
+    }
+
+    auto work = slot.pending;
+    if (!work) {
+        if (manager->loaded_count == manager->options.max_loaded_plugins) {
+            return Status(StatusCode::ResourceExhausted, "Loaded Plugin capacity");
+        }
+        try {
+            work = std::make_shared<LifecycleWork>();
+        } catch (const std::bad_alloc&) {
+            return Status(StatusCode::ResourceExhausted, {});
+        }
+        work->load_index = index;
+        if (!enqueue_locked(*manager, *work)) {
+            return Status(StatusCode::ResourceExhausted, "Lifecycle queue full");
+        }
+        slot.pending = work;
+        ++manager->loaded_count;
+        ++manager->active_loads;
+        manager->changed.notify_all();
+    }
+
+    manager->changed.wait(
+        lock, [&] { return work->done || manager->phase != PluginManagerPhase::Running; });
+    if (!work->done) {
+        if (manager->restart_required) {
+            return Status(manager->failure.code(), {});
+        }
+        return Status(StatusCode::InvalidState, "Manager stopped during load");
+    }
+    if (!work->result.ok()) {
+        try {
+            return work->result;
+        } catch (const std::bad_alloc&) {
+            return Status(StatusCode::ResourceExhausted, {});
+        }
+    }
+    return slot.library;
+}
+
+// A stage can cross its threshold between monitor polls. Check before advancing
+// the stage or committing a resident mapping, under the same lock as the monitor.
+bool load_allowed_locked(ManagerState& manager, LifecycleWork& work) {
+    if (std::chrono::steady_clock::now() - work.stage_started > kLifecycleStageTimeout) {
+        work.reported = true;
+        degrade_locked(manager, Status(StatusCode::DeadlineExceeded, {}));
+        manager.changed.notify_all();
+    }
+    return manager.phase == PluginManagerPhase::Running;
+}
+
+void finish_load_locked(ManagerState& manager, LoadSlot& slot, Status result) {
+    auto& work = *slot.pending;
+    if (!result.ok()) {
+        --manager.loaded_count;
+    }
+    --manager.active_loads;
+    work.result = work.reported ? Status(StatusCode::DeadlineExceeded, {}) : std::move(result);
+    work.done = true;
+    slot.pending.reset();
+    manager.changed.notify_all();
+}
+
+}  // namespace
+
+void run_load(const std::shared_ptr<ManagerState>& manager, std::size_t index) noexcept {
+    auto& slot = manager->load_slots[index];
+    {
+        std::lock_guard<std::mutex> lock(manager->mutex);
+        if (!load_allowed_locked(*manager, *slot.pending)) {
+            finish_load_locked(*manager, slot, Status(StatusCode::InvalidState, {}));
+            return;
+        }
+        slot.pending->stage = WorkStage::NativeLoad;
+        slot.pending->stage_started = std::chrono::steady_clock::now();
+    }
 
     Status failure;
-    std::shared_ptr<LibraryState> committed_lib;
-    bool abi_exception = false;
+    bool violation = false;
     try {
         auto prepared = prepare_library(manager->catalog[index]);
-        if (prepared.ok()) {
-            {
-                std::lock_guard<std::mutex> lock(manager->mutex);
-                if (manager->phase == PluginManagerPhase::Running) {
-                    auto committed = prepared.value().commit();
-                    if (committed.ok()) {
-                        committed_lib = prepared.value().library();
-                    } else {
-                        failure = std::move(committed).status();
-                    }
-                } else {
-                    failure =
-                        Status(StatusCode::InvalidState, "Manager stopped before Library publish");
-                }
-            }
-            if (!committed_lib) {
-                auto rollback = std::move(prepared).value();
-            }
-        } else {
+        if (!prepared.ok()) {
             failure = std::move(prepared).status();
+        } else {
+            // Publication and completion share one linearization point. An unpublished
+            // owner must finish dlclose outside the lock before its slot can be reused.
+            std::lock_guard<std::mutex> lock(manager->mutex);
+            if (load_allowed_locked(*manager, *slot.pending)) {
+                auto committed = prepared.value().commit();
+                if (committed.ok()) {
+                    slot.library = prepared.value().library();
+                    finish_load_locked(*manager, slot, Status{});
+                    return;
+                }
+                failure = std::move(committed).status();
+            } else {
+                failure = Status(StatusCode::InvalidState, {});
+            }
         }
     } catch (const std::bad_alloc&) {
-        failure = Status(StatusCode::ResourceExhausted, "Out of memory loading Plugin");
+        failure = Status(StatusCode::ResourceExhausted, {});
     } catch (...) {
-        abi_exception = true;
-        failure = Status(StatusCode::Internal, "Exception crossed load ABI; restart required");
+        violation = true;
+        failure = Status(StatusCode::Internal, {});
     }
 
     {
         std::lock_guard<std::mutex> lock(manager->mutex);
-        auto& slot = manager->load_slots[index];
-        slot.in_flight = false;
-        --manager->active_loads;
-        if (committed_lib) {
-            slot.loaded = true;
-            slot.library = committed_lib;
-            slot.last_result = Status{};
-        } else {
-            --manager->loaded_count;
-            slot.last_result = failure;
-            if (abi_exception) {
-                degrade_locked(*manager, failure);
-            }
+        load_allowed_locked(*manager, *slot.pending);
+        if (violation) {
+            degrade_locked(*manager, Status(StatusCode::Internal, {}));
         }
+        finish_load_locked(*manager, slot, std::move(failure));
     }
-    manager->changed.notify_all();
-    if (abi_exception) {
+    if (violation) {
         enqueue_diagnostic(
             manager, "Exception crossed load ABI; restart required", &manager->catalog[index].info,
             0, "native-load");
     }
-    if (committed_lib) {
-        return committed_lib;
-    }
-    return failure;
 }
-
-}  // namespace
 
 PluginManager::PluginManager(std::shared_ptr<ManagerState> state) noexcept
 : state_(std::move(state)) {}

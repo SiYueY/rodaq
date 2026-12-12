@@ -37,6 +37,11 @@ public:
     RODAQ_API ~PluginManager() noexcept;
 
     RODAQ_API Result<std::vector<PluginInfo>> plugins() const;
+
+    /** Control-plane only. Concurrent callers for one ID share one supervised load.
+     * A lifecycle timeout requires restart. Native work retains its resources until
+     * actual return and cannot publish a library after shutdown or degradation.
+     */
     RODAQ_API Result<PluginLibrary> load(std::string_view plugin_id);
     RODAQ_API Result<PluginLibrary> load(
         std::string_view plugin_id, std::string_view expected_version);

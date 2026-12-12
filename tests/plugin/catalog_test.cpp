@@ -111,6 +111,23 @@ TEST_F(PluginCatalogTest, DiscoversValidPackage) {
     EXPECT_EQ(catalog.value().front().info.plugin_version, "1.0.0");
 }
 
+TEST_F(PluginCatalogTest, RepeatedSearchPathRefersToOnePackage) {
+    const auto path = package("one", manifest().dump());
+    const auto catalog = plugin::discover_plugins({root_, path});
+    ASSERT_TRUE(catalog.ok());
+    EXPECT_EQ(catalog.value().size(), 1U);
+}
+
+TEST_F(PluginCatalogTest, RejectsDuplicateIdentityDuringDiscoveryRegardlessOfVersion) {
+    const auto first = package("one", manifest().dump());
+    for (const auto* version : {"1.0.0", "2.0.0"}) {
+        const auto second = package("two", manifest("com.example.counter", version).dump());
+        EXPECT_EQ(
+            plugin::discover_plugins({first, second}).status().code(), rodaq::StatusCode::Conflict);
+        EXPECT_EQ(plugin::discover_plugins({root_}).status().code(), rodaq::StatusCode::Conflict);
+    }
+}
+
 TEST_F(PluginCatalogTest, BadPackagesDoNotHideHealthyPackage) {
     package("valid", manifest().dump());
     auto unknown = manifest("com.example.bad1");

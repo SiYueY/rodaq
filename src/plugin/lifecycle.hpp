@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -19,11 +20,14 @@
 
 namespace rodaq::plugin {
 
+inline constexpr auto kLifecycleStageTimeout = std::chrono::seconds(30);
+
 struct InstanceState;
 struct ManagerState;
 
 enum class WorkStage {
     Pending,
+    NativeLoad,
     NativeCreate,
     FoundationValidation,
     NativeConfigure,
@@ -47,6 +51,7 @@ struct LifecycleWork {
     WorkStage stage{WorkStage::Pending};
     std::chrono::steady_clock::time_point stage_started{std::chrono::steady_clock::now()};
     std::weak_ptr<InstanceState> instance;
+    std::optional<std::size_t> load_index;
     bool done{false};
     bool submitted{false};
     bool reported{false};
@@ -54,9 +59,8 @@ struct LifecycleWork {
 };
 
 struct LoadSlot {
-    bool in_flight{false};
-    bool loaded{false};
-    Status last_result;
+    // Pins queued and executing work. Each waiter retains its own attempt across retries.
+    std::shared_ptr<LifecycleWork> pending;
     std::shared_ptr<LibraryState> library;
 };
 
@@ -184,6 +188,7 @@ void enqueue_diagnostic(
     const std::shared_ptr<ManagerState>& manager, std::string_view message,
     const PluginInfo* info = nullptr, PluginInstanceId instance = 0,
     std::string_view stage = {}) noexcept;
+void run_load(const std::shared_ptr<ManagerState>& manager, std::size_t index) noexcept;
 void run_initialization(
     const std::shared_ptr<ManagerState>& manager, const std::shared_ptr<InstanceState>& instance);
 void fail_initialization(

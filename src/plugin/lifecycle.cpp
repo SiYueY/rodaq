@@ -18,8 +18,6 @@
 namespace rodaq::plugin {
 namespace {
 
-constexpr auto kInstanceStageTimeout = std::chrono::seconds(30);
-
 struct CreationAuthority {
     std::mutex mutex;
     std::uint64_t token{0};
@@ -91,7 +89,13 @@ void lifecycle_worker(const std::shared_ptr<ManagerState>& manager) noexcept {
             --manager->queue_count;
             instance = work->instance.lock();
         }
+
         LifecycleInvocation invocation(*manager, instance.get());
+        if (work->load_index) {
+            run_load(manager, *work->load_index);
+            continue;
+        }
+
         try {
             if (!instance) {
                 throw std::bad_alloc();
@@ -236,7 +240,7 @@ void reaper_worker(const std::shared_ptr<ManagerState>& manager) noexcept {
 
 std::chrono::nanoseconds pending_timeout(const ManagerState& manager) noexcept {
     constexpr auto kBase =
-        std::chrono::duration_cast<std::chrono::nanoseconds>(kInstanceStageTimeout).count();
+        std::chrono::duration_cast<std::chrono::nanoseconds>(kLifecycleStageTimeout).count();
     constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
     const auto batches = (manager.options.max_instances + manager.close_workers.size() - 1) /
                          manager.close_workers.size();
@@ -266,7 +270,7 @@ void monitor_worker(const std::shared_ptr<ManagerState>& manager) noexcept {
             }
             auto inspect = [&](LifecycleWork& work, const PluginInfo& info, PluginInstanceId id) {
                 if (work.submitted && !work.done && !work.reported &&
-                    now - work.stage_started > kInstanceStageTimeout &&
+                    now - work.stage_started > kLifecycleStageTimeout &&
                     event_count < events.size()) {
                     work.reported = true;
                     fill_event(
@@ -274,11 +278,16 @@ void monitor_worker(const std::shared_ptr<ManagerState>& manager) noexcept {
                     degrade_locked(*manager, Status(StatusCode::DeadlineExceeded, {}));
                 }
             };
+            for (std::size_t i = 0; i < manager->load_slots.size(); ++i) {
+                if (const auto& pending = manager->load_slots[i].pending) {
+                    inspect(*pending, manager->catalog[i].info, 0);
+                }
+            }
             for (std::size_t i = 0; i < manager->instances.size(); ++i) {
                 const auto& instance = manager->instances[i];
                 if (!instance) {
                     if (manager->reserved_instances[i] &&
-                        now - manager->instance_reserved_at[i] > kInstanceStageTimeout) {
+                        now - manager->instance_reserved_at[i] > kLifecycleStageTimeout) {
                         degrade_locked(*manager, Status(StatusCode::DeadlineExceeded, {}));
                         notify = true;
                     }
@@ -292,7 +301,7 @@ void monitor_worker(const std::shared_ptr<ManagerState>& manager) noexcept {
                 const auto elapsed = now - instance->close_stage_started;
                 bool expired = elapsed > (instance->close_stage == CloseStage::Pending
                                               ? pending_timeout(*manager)
-                                              : kInstanceStageTimeout);
+                                              : kLifecycleStageTimeout);
                 if (instance->close_stage == CloseStage::NativeShutdown) {
                     const auto returned =
                         instance->native_shutdown_returned.load(std::memory_order_acquire);
@@ -312,13 +321,13 @@ void monitor_worker(const std::shared_ptr<ManagerState>& manager) noexcept {
                 }
             }
             if (manager->diagnostic_busy && !manager->diagnostic_reported &&
-                now - manager->diagnostic_started > kInstanceStageTimeout) {
+                now - manager->diagnostic_started > kLifecycleStageTimeout) {
                 manager->diagnostic_reported = true;
                 degrade_locked(*manager, Status(StatusCode::DeadlineExceeded, {}));
                 notify = true;
             }
             if (manager->reap_requested && !manager->reap_done && !manager->reap_reported &&
-                now - manager->reap_started > kInstanceStageTimeout) {
+                now - manager->reap_started > kLifecycleStageTimeout) {
                 manager->reap_reported = true;
                 degrade_locked(*manager, Status(StatusCode::DeadlineExceeded, {}));
                 notify = true;
@@ -343,7 +352,7 @@ void monitor_worker(const std::shared_ptr<ManagerState>& manager) noexcept {
                 "monotonic=%lld",
                 event.plugin.data(), event.version.data(),
                 static_cast<unsigned long long>(event.instance),
-                event.close ? "close" : "initialize", event.stage,
+                event.close ? "close" : (event.instance == 0 ? "load" : "initialize"), event.stage,
                 static_cast<long long>(native_now));
             if (size > 0) {
                 enqueue_diagnostic(
@@ -398,7 +407,7 @@ ManagerState::ManagerState(
   instances(options.max_instances),
   reserved_instances(options.max_instances, false),
   instance_reserved_at(options.max_instances),
-  queue(options.max_instances + 1, nullptr) {}
+  queue(options.max_instances + options.max_loaded_plugins, nullptr) {}
 
 ManagerState::~ManagerState() noexcept {
     for (auto& worker : lifecycle_workers) {
