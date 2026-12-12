@@ -686,6 +686,23 @@ TEST_F(ResetRetireTest, ExistingStartupPreflightsBothRootsBeforeAnyRecoveryMutat
     reject_without_mutation(StatusCode::Unavailable);
     write(marker, marker_bytes);
 
+    // Use a second legitimately initialized marker, including its valid digest.
+    // A forged digest would only exercise corruption, not cross-root identity.
+    const auto other_state = root_ / "other-state";
+    const auto other_volume = root_ / "other-volume";
+    ASSERT_TRUE(fs::create_directory(other_state));
+    ASSERT_TRUE(fs::create_directory(other_volume));
+    auto other_options = make_options(rodaq::DaqOpenMode::Initialize);
+    other_options.state_root = other_state;
+    other_options.volume_root = other_volume;
+    auto other = rodaq::DaqRuntime::open(std::move(other_options));
+    ASSERT_TRUE(other.ok()) << other.status().message();
+    ASSERT_TRUE(other.value()->shutdown(std::chrono::steady_clock::now() + 5s).ok());
+    other.value().reset();
+    write(marker, read(other_volume / ".rodaq/volume.json"));
+    reject_without_mutation(StatusCode::Conflict);
+    write(marker, marker_bytes);
+
     for (const auto& lock : {state / ".daq.lock", volume / ".rodaq/.volume.lock"}) {
         SCOPED_TRACE(lock.string());
         const auto bytes = read(lock);
