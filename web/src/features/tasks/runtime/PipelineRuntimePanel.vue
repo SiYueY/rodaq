@@ -31,6 +31,7 @@ const { t } = useI18n();
             <th scope="col">{{ t('runtime.conditionGate') }}</th>
             <th scope="col" class="num">{{ t('runtime.recvRate') }}</th>
             <th scope="col" class="num">{{ t('runtime.acceptedRejected') }}</th>
+            <th scope="col" class="num">{{ t('runtime.settlement') }}</th>
             <th scope="col" class="num">{{ t('runtime.queue') }}</th>
             <th scope="col" class="num">{{ t('runtime.writerLogical') }}</th>
             <th scope="col" class="num">{{ t('runtime.storagePhysical') }}</th>
@@ -58,6 +59,21 @@ const { t } = useI18n();
             <td class="num">
               {{ formatDecimalCount(p.admission.accepted_records) }} /
               {{ formatDecimalCount(p.admission.rejected_records) }}
+            </td>
+            <td class="num">
+              <div>
+                C {{ formatDecimalCount(p.settlement.consumed_records) }} · K
+                {{ formatDecimalCount(p.settlement.known_unconsumed_records) }} · U
+                {{ formatDecimalCount(p.settlement.unknown_records) }} · P
+                {{ formatDecimalCount(p.settlement.pending_records) }}
+              </div>
+              <div>{{ t('runtime.committedData') }}: {{ formatDecimalCount(p.settlement.committed_data_count) }}</div>
+              <div class="muted">
+                {{ t('runtime.outputUnits') }}:
+                {{ formatDecimalCount(p.output.current?.output_units ?? p.output.ended?.output_units ?? null) }}
+                · {{ t('runtime.outputFailures') }}:
+                {{ formatDecimalCount(p.output.current?.output_failures ?? p.output.ended?.output_failures ?? null) }}
+              </div>
             </td>
             <td class="num">
               {{ formatDecimalCount(p.queue.records) }} ·

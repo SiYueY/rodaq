@@ -94,6 +94,7 @@ export default {
     recvRate: 'Recv Rate', acceptedRejected: 'Accepted / Rejected', queue: 'Queue (Rec / Bytes / HWM / Age)',
     pendingRecords: 'Pending records', pendingBytes: 'Pending bytes',
     writerLogical: 'Writer Logical', storagePhysical: 'Storage Physical', commitLagPending: 'Commit Lag / Pending',
+    settlement: 'Settlement / Output', committedData: 'Committed Data', outputUnits: 'Output units', outputFailures: 'Output failures',
     lastCommittedData: 'Last Committed Data', viewSort: 'View sort:', serverIdentityOrder: 'Server identity order',
     nameClient: 'Name (client view)', rateClient: 'Receive Hz (client view)',
     noStreams: 'No streams published yet.', pipelineStream: 'Pipeline / Stream', entryReady: 'Entry Ready',

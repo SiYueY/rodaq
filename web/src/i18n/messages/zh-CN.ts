@@ -85,6 +85,7 @@ export default {
     recvRate: '接收速率', acceptedRejected: '接纳 / 拒绝', queue: '队列（记录 / 字节 / HWM / Age）',
     pendingRecords: '待写记录', pendingBytes: '待写字节',
     writerLogical: 'Writer 逻辑量', storagePhysical: 'Storage 物理量', commitLagPending: '提交延迟 / Pending',
+    settlement: '结算 / 输出', committedData: '已提交 Data', outputUnits: '输出单位', outputFailures: '输出失败',
     lastCommittedData: '最后提交数据', viewSort: '视图排序：', serverIdentityOrder: 'Server 标识顺序',
     nameClient: '名称（客户端视图）', rateClient: '接收 Hz（客户端视图）', noStreams: '尚未发布 Stream。',
     pipelineStream: 'Pipeline / Stream', entryReady: 'Entry Ready', sourceReady: 'Source Ready', receiving: '接收中',
