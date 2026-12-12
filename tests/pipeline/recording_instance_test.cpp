@@ -333,6 +333,48 @@ TEST_F(RecordingInstanceTest, TimeoutRetainsBorrowedDescriptorUntilNativeReturn)
     segment_->close_admission();
 }
 
+TEST_F(RecordingInstanceTest, StopDuringNativeBindDoesNotPublishOrReportSourceFailure) {
+    prepare(2, R"({"mode":"late_descriptor","delay_ms":350})");
+    auto source = acquisition_->create_instance(
+        R"({"streams":["/first"],"deferred_bind":true,"payload_bytes":4})");
+    ASSERT_TRUE(source.ok());
+    source_instance_.emplace(std::move(source.value()));
+    auto handle = source_instance_->query<acquisition::Interface>();
+    ASSERT_TRUE(handle.ok());
+    source_.emplace(std::move(handle.value()));
+
+    const auto& bindings = state_->streams.bindings();
+    acquisition::PrepareConfig config{{sizeof(config)}, bindings.data(), 1, 2};
+    // Prepare is over. Even an expired Prepare deadline must allow runtime binding.
+    const auto callbacks = state_->callbacks_table(plugin::Deadline::from_native({0}).value());
+    ASSERT_TRUE(source_->prepare(config, callbacks, soon()).ok());
+    ASSERT_TRUE(state_->freeze_open_timeline(200, 0).ok());
+    ASSERT_EQ(
+        state_->gate.open_admission(state_->identity.instance_id, 7),
+        pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(source_->start(soon()).ok());
+    const auto until = std::chrono::steady_clock::now() + 1s;
+    while (std::chrono::steady_clock::now() < until &&
+           (!lane_->snapshot().running || state_->queue.snapshot().queued_controls)) {
+        std::this_thread::sleep_for(1ms);
+    }
+    ASSERT_EQ(lane_->snapshot().running, 1U);
+    ASSERT_TRUE(state_->establish_control_fence().ok());
+    EXPECT_EQ(
+        source_->quiesce(plugin::Deadline::after(10ms).value()).status().code(),
+        StatusCode::DeadlineExceeded);
+    ASSERT_TRUE(source_->quiesce(soon()).ok());
+    ASSERT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    const auto facts = state_->callback_facts();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_FALSE(facts.value().terminal_failure);
+    EXPECT_FALSE(facts.value().streams.front().descriptor_ready);
+    EXPECT_FALSE(facts.value().streams.front().stream_ready);
+    EXPECT_EQ(facts.value().callbacks, 0U);
+    EXPECT_EQ(state_->gate.snapshot().accepted_records, 0U);
+    segment_->close_admission();
+}
+
 class PendingBindingTest : public RecordingInstanceTest,
                            public testing::WithParamInterface<bool> {};
 

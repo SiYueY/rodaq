@@ -364,6 +364,12 @@ private:
                 if (stream.descriptor_id == 0) {
                     auto bound = bind_descriptor(stream);
                     if (!bound.ok()) {
+                        // A host fence can invalidate the binding while quiesce
+                        // waits for this callback. No source fault occurred.
+                        if (bound.status().code() == StatusCode::InvalidState &&
+                            stopping_.load(std::memory_order_acquire)) {
+                            return {};
+                        }
                         if (bound.status().code() == StatusCode::Unavailable) {
                             continue;
                         }
