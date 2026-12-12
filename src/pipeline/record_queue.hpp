@@ -192,7 +192,9 @@ public:
         std::size_t max_records, std::uint64_t max_bytes, std::vector<Record>& destination);
 
     void stop_reservations();
-    void cancel_pending_controls(Status reason);
+    // Permanently cancel queued and not-yet-published descriptor prepares.
+    // Already dispatched work, ordered Boundaries and terminal cuts retain their owners.
+    void fence_descriptors() noexcept;
     RecordQueueSnapshot snapshot() const;
 
 private:

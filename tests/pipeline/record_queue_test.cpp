@@ -260,6 +260,57 @@ TEST_F(RecordQueueTest, ConcurrentCapacityReservationAndStreamCommitPreserveSequ
     EXPECT_LE(queue_->snapshot().high_water_records, 8U);
 }
 
+TEST_F(RecordQueueTest, DescriptorFenceReturnsCreditsWithoutErasingOrderedCuts) {
+    auto queue = pipeline::RecordQueue::create(2, 3).value();
+    const auto deadline = rodaq::plugin::Deadline::infinite();
+    auto descriptor = std::make_shared<pipeline::ControlReply<void>>();
+    auto boundary = std::make_shared<pipeline::ControlReply<pipeline::BoundaryControlOutcome>>();
+    auto terminal = std::make_shared<pipeline::ControlReply<void>>();
+
+    // Advance both cursors so compaction must preserve order across wraparound.
+    for (unsigned i = 0; i < 4; ++i) {
+        queue.publish(queue.reserve().value(), make_record(1).value());
+        ASSERT_TRUE(queue.pop());
+    }
+    auto outstanding = queue.reserve_control().value();
+    queue.publish(queue.reserve().value(), make_record(1).value());
+    queue.publish_control(
+        queue.reserve_control().value(),
+        pipeline::DescriptorControlItem{descriptor_, deadline, 7, descriptor});
+    queue.publish_control(
+        queue.reserve_control().value(),
+        pipeline::BoundaryControlItem{RODAQ_BOUNDARY_FINISH_UNIT, "", "", deadline, 7, boundary});
+    queue.publish(queue.reserve().value(), make_record(2).value());
+    queue.publish_terminal_cut(
+        queue.reserve_terminal_cut().value(),
+        pipeline::DrainCutItem{RODAQ_SEAL_REASON_STOP, 7, 2, terminal});
+
+    queue.fence_descriptors();
+    queue.fence_descriptors();
+    ASSERT_TRUE(descriptor->settled());
+    EXPECT_EQ(descriptor->wait(deadline).status().code(), StatusCode::InvalidState);
+    EXPECT_FALSE(boundary->settled());
+    EXPECT_FALSE(terminal->settled());
+    EXPECT_EQ(queue.snapshot().queued_controls, 1U);
+
+    auto late = std::make_shared<pipeline::ControlReply<void>>();
+    queue.publish_control(
+        std::move(outstanding), pipeline::DescriptorControlItem{descriptor_, deadline, 7, late});
+    EXPECT_TRUE(late->settled());
+    EXPECT_EQ(queue.snapshot().reserved_controls, 0U);
+    auto first = queue.pop();
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->acceptance_sequence, 1U);
+    ASSERT_EQ(queue.peek_kind(), pipeline::QueueItemKind::Boundary);
+    ASSERT_TRUE(queue.pop_control());
+    auto second = queue.pop();
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->acceptance_sequence, 2U);
+    ASSERT_EQ(queue.peek_kind(), pipeline::QueueItemKind::DrainCut);
+    ASSERT_TRUE(queue.pop_control());
+    EXPECT_FALSE(queue.peek_kind());
+}
+
 TEST_F(RecordQueueTest, BatchPopNeverCrossesControlBarriersAndTerminalCutWorksWhenPoolsFull) {
     auto small = pipeline::RecordQueue::create(2, 2);
     ASSERT_TRUE(small.ok());

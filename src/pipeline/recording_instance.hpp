@@ -134,7 +134,6 @@ private:
     const time::PlaybackAnchor playback_anchor_;
     const ReceiveClock sample_;
     const QueueNotification wake_;
-    std::atomic<std::uint64_t> next_descriptor_id_{1};
     std::atomic<std::int64_t> prepare_deadline_ns_{RODAQ_DEADLINE_INFINITE};
     mutable std::mutex facts_mutex_;
     std::condition_variable readiness_changed_;

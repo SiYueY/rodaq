@@ -32,6 +32,7 @@ struct RecordQueueState {
     std::size_t write_position{0};
     std::size_t queued_total{0};
     bool terminal_cut_consumed{false};
+    bool descriptors_fenced{false};
     RecordQueueSnapshot counters;
 };
 
@@ -213,6 +214,13 @@ void RecordQueue::publish_control(
         assert(
             counters.reserved_controls != 0 &&
             counters.queued_controls < counters.control_capacity);
+        if (state_->descriptors_fenced) {
+            --counters.reserved_controls;
+            if (item.reply) {
+                item.reply->complete(Status(StatusCode::InvalidState, {}));
+            }
+            return;
+        }
         assert(state_->queued_total < state_->ring_capacity);
         auto& slot = state_->slots[state_->write_position];
         assert(!slot);
@@ -374,39 +382,43 @@ void RecordQueue::stop_reservations() {
     }
 }
 
-void RecordQueue::cancel_pending_controls(Status reason) {
+void RecordQueue::fence_descriptors() noexcept {
     if (!state_) {
         return;
     }
-    std::vector<std::shared_ptr<ControlReply<void>>> void_replies;
-    std::vector<std::shared_ptr<ControlReply<BoundaryControlOutcome>>> boundary_replies;
-    {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        for (auto& slot : state_->slots) {
-            if (!slot || slot->kind == QueueItemKind::Record || !slot->control) {
-                continue;
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->descriptors_fenced) {
+        return;
+    }
+    state_->descriptors_fenced = true;
+
+    // Compact in FIFO order without allocating during shutdown. The reply is
+    // a leaf lock: completion only stores a result and signals the waiter.
+    auto read = state_->read_position;
+    auto write = read;
+    const auto count = state_->queued_total;
+    for (std::size_t i = 0; i < count; ++i) {
+        auto& slot = state_->slots[read];
+        assert(slot);
+        if (slot->kind == QueueItemKind::DescriptorPrepare) {
+            const auto& item = std::get<DescriptorControlItem>(*slot->control);
+            if (item.reply) {
+                item.reply->complete(Status(StatusCode::InvalidState, {}));
             }
-            if (auto* desc = std::get_if<DescriptorControlItem>(&*slot->control)) {
-                if (desc->reply) {
-                    void_replies.push_back(desc->reply);
-                }
-            } else if (auto* boundary = std::get_if<BoundaryControlItem>(&*slot->control)) {
-                if (boundary->reply) {
-                    boundary_replies.push_back(boundary->reply);
-                }
-            } else if (auto* cut = std::get_if<DrainCutItem>(&*slot->control)) {
-                if (cut->reply) {
-                    void_replies.push_back(cut->reply);
-                }
+            slot.reset();
+            --state_->counters.queued_controls;
+            --state_->queued_total;
+        } else {
+            if (write != read) {
+                assert(!state_->slots[write]);
+                state_->slots[write].emplace(std::move(*slot));
+                slot.reset();
             }
+            write = (write + 1) % state_->ring_capacity;
         }
+        read = (read + 1) % state_->ring_capacity;
     }
-    for (auto& reply : void_replies) {
-        reply->complete(reason);
-    }
-    for (auto& reply : boundary_replies) {
-        reply->complete(reason);
-    }
+    state_->write_position = write;
 }
 
 RecordQueueSnapshot RecordQueue::snapshot() const {

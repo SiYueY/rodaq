@@ -18,6 +18,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <filesystem>
+#include <future>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -276,6 +277,70 @@ TEST_F(RecordingInstanceTest, BackendUsageBeyondHardLimitFailsBeforeReservationE
     segment_->close_admission();
     EXPECT_TRUE(segment_->settle_aborted_after_cleanup().ok());
 }
+
+TEST_F(RecordingInstanceTest, WriterRejectsObsoleteOrExpiredDescriptorBeforeDispatch) {
+    prepare();
+    auto descriptor = pipeline::Descriptor::create(make_descriptor(), 42);
+    ASSERT_TRUE(descriptor.ok());
+    const auto check = [&](std::uint64_t generation, plugin::Deadline deadline, StatusCode code) {
+        auto reply = std::make_shared<pipeline::ControlReply<void>>();
+        state_->queue.publish_control(
+            state_->queue.reserve_control().value(),
+            pipeline::DescriptorControlItem{descriptor.value(), deadline, generation, reply});
+        ASSERT_TRUE(writer_->process_head_control(state_->queue).value());
+        EXPECT_EQ(reply->wait(soon()).status().code(), code);
+    };
+    check(6, soon(), StatusCode::InvalidState);
+    check(7, plugin::Deadline::from_native({0}).value(), StatusCode::DeadlineExceeded);
+    segment_->close_admission();
+}
+
+class PendingBindingTest : public RecordingInstanceTest,
+                           public testing::WithParamInterface<bool> {};
+
+TEST_P(PendingBindingTest, SingleOwnerWhileWriterIsBlocked) {
+    prepare();
+    struct Pause final : rodaq::Work {
+        std::promise<void> release;
+        void run() noexcept override { (void)release.get_future().wait_for(3s); }
+    };
+    auto pause = std::make_shared<Pause>();
+    ASSERT_TRUE(lane_->submit(pause).ok());
+    auto owner = std::async(std::launch::async, [this] {
+        return state_->prepare_descriptor(1, make_descriptor(), soon());
+    });
+    const auto until = std::chrono::steady_clock::now() + 1s;
+    while (!state_->queue.snapshot().queued_controls && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(1ms);
+    }
+    EXPECT_EQ(state_->queue.snapshot().queued_controls, 1U);
+    const bool conflict = GetParam();
+    const auto contender =
+        state_->prepare_descriptor(1, make_descriptor(1, conflict ? "[]" : "{}"), soon());
+    EXPECT_EQ(contender.status().code(), conflict ? StatusCode::Conflict : StatusCode::Unavailable);
+    EXPECT_EQ(state_->queue.snapshot().queued_controls, conflict ? 0U : 1U);
+    if (conflict) {
+        EXPECT_EQ(owner.wait_for(500ms), std::future_status::ready);
+    }
+    pause->release.set_value();
+    const auto result = owner.get();
+    ASSERT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    EXPECT_EQ(state_->gate.admission_fenced(), conflict);
+    const auto facts = state_->callback_facts();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().terminal_failure, conflict);
+    EXPECT_EQ(facts.value().streams.front().descriptor_ready, !conflict);
+    if (conflict) {
+        EXPECT_EQ(result.status().code(), StatusCode::InvalidState);
+    } else {
+        ASSERT_TRUE(result.ok());
+        EXPECT_EQ(state_->prepare_descriptor(1, make_descriptor(), soon()).value(), result.value());
+    }
+    EXPECT_EQ(native_prepares_.load(), conflict ? 0U : 1U);
+    segment_->close_admission();
+}
+
+INSTANTIATE_TEST_SUITE_P(DescriptorFacts, PendingBindingTest, testing::Bool());
 
 TEST_F(RecordingInstanceTest, BindOnceDescriptorIsIdempotentOnSameFactsAndFencesOnConflict) {
     prepare();

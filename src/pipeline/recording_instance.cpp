@@ -240,12 +240,10 @@ Result<rodaq_descriptor_id_t> RecordingInstance::prepare_descriptor(
     if (!stream) {
         return Status(StatusCode::NotFound, {});
     }
-    const auto candidate_id = next_descriptor_id_.fetch_add(1, std::memory_order_relaxed);
-    if (candidate_id == 0) {
-        return Status(StatusCode::ResourceExhausted, {});
-    }
+    // A static stream has one immutable binding per instance. Retrying the
+    // same facts must never consume another identity or wrap a token counter.
     auto created = Descriptor::create(
-        proposal, candidate_id, limits_.max_schema_bytes, limits_.max_descriptor_metadata_bytes);
+        proposal, stream_id, limits_.max_schema_bytes, limits_.max_descriptor_metadata_bytes);
     if (!created.ok()) {
         return created.status();
     }
@@ -254,6 +252,9 @@ Result<rodaq_descriptor_id_t> RecordingInstance::prepare_descriptor(
     bool conflict = false;
     {
         std::lock_guard<std::mutex> lock(stream->mutex);
+        if (gate.admission_fenced()) {
+            return Status(StatusCode::InvalidState, {});
+        }
         if (stream->bind_state == DescriptorBindState::Bound && stream->active_descriptor) {
             if (stream->active_descriptor->facts == next->facts) {
                 return stream->active_descriptor->descriptor_id;
@@ -266,9 +267,6 @@ Result<rodaq_descriptor_id_t> RecordingInstance::prepare_descriptor(
             }
             conflict = true;
         } else {
-            if (gate.admission_fenced()) {
-                return Status(StatusCode::InvalidState, {});
-            }
             stream->bind_state = DescriptorBindState::Binding;
             stream->binding_proposal = next;
         }
@@ -336,6 +334,13 @@ Result<rodaq_descriptor_id_t> RecordingInstance::prepare_descriptor(
     }
 
     {
+        // Revalidate authority after native return in the same Gate -> Stream
+        // order as record admission. Never hold either lock across the call.
+        auto order = gate.enter_control_order(identity.instance_id, identity.control_generation);
+        if (!order.ok()) {
+            rollback_binding();
+            return Status(StatusCode::InvalidState, {});
+        }
         std::lock_guard<std::mutex> lock(stream->mutex);
         if (gate.admission_fenced() || stream->bind_state != DescriptorBindState::Binding ||
             stream->binding_proposal != next) {
@@ -566,7 +571,7 @@ Result<void> RecordingInstance::establish_control_fence(
             fenced_monotonic_ = monotonic_ns;
         }
     }
-    queue.cancel_pending_controls(Status(StatusCode::InvalidState, "Control fenced"));
+    queue.fence_descriptors();
     std::lock_guard<std::mutex> lock(facts_mutex_);
     readiness_changed_.notify_all();
     return result;

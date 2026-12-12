@@ -1,6 +1,7 @@
 #include "pipeline_writer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <new>
 #include <utility>
@@ -176,8 +177,15 @@ Result<bool> PipelineWriter::process_head_control(RecordQueue& queue) {
     }
     if (auto* desc = std::get_if<DescriptorControlItem>(&*item)) {
         Result<void> outcome;
-        if (quiescent_ || failure_ != StatusCode::Ok || gate_.admission_fenced()) {
+        const auto gate = gate_.snapshot();
+        const auto remaining = desc->deadline.remaining();
+        if (quiescent_ || failure_ != StatusCode::Ok || gate.control_fence ||
+            gate.authority_generation != desc->generation) {
             outcome = Status(StatusCode::InvalidState, {});
+        } else if (!remaining.ok()) {
+            outcome = remaining.status();
+        } else if (remaining.value() == std::chrono::nanoseconds::zero()) {
+            outcome = Status(StatusCode::DeadlineExceeded, {});
         } else {
             outcome = prepare_descriptor(desc->descriptor, desc->deadline);
         }
