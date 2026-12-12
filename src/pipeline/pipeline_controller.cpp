@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -22,6 +23,28 @@
 #include "pipeline_controller_state.hpp"
 
 namespace rodaq::pipeline {
+namespace {
+
+Result<void> abort_unopened_segment(
+    const std::shared_ptr<RecordingSegment>& segment,
+    const std::shared_ptr<data::ManagedVolume>& volume) {
+    segment->close_admission();
+    auto verified = volume->verify();
+    if (!verified.ok()) {
+        return verified.status();
+    }
+    std::error_code error;
+    const auto actual = std::filesystem::symlink_status(
+        volume->data_directory() / (std::to_string(segment->metadata.segment_id()) + ".tmp"),
+        error);
+    if ((error && error != std::errc::no_such_file_or_directory) ||
+        actual.type() != std::filesystem::file_type::not_found) {
+        return Status(StatusCode::DataLoss, {});
+    }
+    return segment->settle_aborted_after_cleanup();
+}
+
+}  // namespace
 
 std::uint64_t effective_segment_reservation(const PipelineOptions& options) noexcept {
     constexpr auto kMax = std::numeric_limits<std::uint64_t>::max();
@@ -186,21 +209,27 @@ Result<PreparedPipeline> PipelineController::prepare(plugin::Deadline deadline) 
         for (const auto& binding : output->instance->streams.bindings()) {
             streams.push_back(binding.stream_id);
         }
-        sample = options.receive_clock();
-        if (!sample.ok()) {
-            return sample.status();
-        }
-        auto segment = RecordingSegment::prepare(
-            std::move(identity), std::move(streams), options.envelope, options.manifest_limits,
-            *options.capacity, effective_segment_reservation(options), sample.value().monotonic_ns);
-        if (!segment.ok()) {
-            return segment.status();
-        }
-        std::atomic_store(&output->segment, segment.value());
         if (output->instance->gate.admission_fenced()) {
-            segment.value()->close_admission();
             return Status(StatusCode::Conflict, {});
         }
+        // E04-01: Prepare reserves no Volume capacity and creates no physical
+        // Segment. The first consumable Record (or BEGIN) acquires the segment
+        // reservation + commit credit and opens Storage on demand.
+        output->acquire_segment = [capacity = options.capacity, envelope = options.envelope,
+                                   limits = options.manifest_limits, identity = std::move(identity),
+                                   streams = std::move(streams), clock = options.capacity_clock,
+                                   reservation = effective_segment_reservation(options)]() mutable
+            -> Result<std::shared_ptr<RecordingSegment>> {
+            // Volume space accounting uses the real monotonic clock, not the
+            // Recording-Time projection (which callers/tests may fault inject).
+            auto clock_sample = clock();
+            if (!clock_sample.ok()) {
+                return clock_sample.status();
+            }
+            return RecordingSegment::prepare(
+                identity, streams, envelope, limits, *capacity, reservation,
+                clock_sample.value().monotonic_ns);
+        };
         auto created_source =
             state_->acquisition_library->create_instance(options.definition.acquisition.json);
         if (!created_source.ok()) {
@@ -346,7 +375,7 @@ Result<data::SealedSegment> build_sealed_segment(
         auto manifest = segment->metadata.capture_manifest(
             std::move(evidence), WallTime{}, std::move(output_summary));
         if (!manifest.ok()) {
-            return manifest.status();
+            return Status(manifest.status().code(), "capture_manifest rejected Segment");
         }
         auto reservation = segment->handoff_sealed(seal.total_physical_bytes);
         if (!reservation.ok()) {
@@ -362,6 +391,12 @@ Result<data::SealedSegment> build_sealed_segment(
 }
 
 Result<std::optional<data::SealedSegment>> PipelineController::drain(plugin::Deadline deadline) {
+    return drain(deadline, RODAQ_SEAL_REASON_STOP, {});
+}
+
+Result<std::optional<data::SealedSegment>> PipelineController::drain(
+    plugin::Deadline deadline, storage::SealReason reason,
+    std::function<Result<std::uint64_t>()> allocate_segment_id) {
     PipelineControlCall call(state_->control);
     if (!call) {
         return Status(StatusCode::Conflict, {});
@@ -394,9 +429,6 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(plugin::Dea
             return Status(StatusCode::Conflict, {});
         }
     }
-    if (state_->data_settled) {
-        return std::optional<data::SealedSegment>{};
-    }
     if (state_->data_work.load() != 0) {
         return Status(StatusCode::Conflict, {});
     }
@@ -405,38 +437,191 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(plugin::Dea
         return idle.status();
     }
     auto segment = std::atomic_load(&output->segment);
+    const bool finalized_settled = state_->data_settled.load() && state_->current_finalized;
+    if (finalized_settled) {
+        segment.reset();
+    }
     if (!segment) {
+        const auto queue = output->instance->queue.snapshot();
+        const bool pending_tail = output->writer && output->writer->has_pending_tail();
+        if (state_->data_settled.load() && queue.queued_records == 0 &&
+            queue.queued_controls == 0 && !queue.terminal_cut_queued && !pending_tail) {
+            return std::optional<data::SealedSegment>{};
+        }
+        // No Segment was ever reserved for this instance. Terminate admitted
+        // input as known-unconsumed; Storage cannot have consumed or sealed it.
+        const auto recorded = output->failure.load();
+        const auto termination = recorded == StatusCode::Ok ? StatusCode::InvalidState : recorded;
+        UnsegmentedDiscard discarded;
+        if (output->writer) {
+            const auto capacity = output->instance->queue.snapshot().capacity;
+            std::optional<UnsegmentedDiscard> settled;
+            auto executed = output->execute(output, [output, termination, capacity, &settled] {
+                auto value = output->writer->discard_unsegmented(
+                    output->instance->queue, termination, capacity);
+                if (!value.ok()) {
+                    return Result<void>(value.status());
+                }
+                settled.emplace(value.value());
+                return Result<void>{};
+            });
+            if (!executed.ok()) {
+                return executed.status();
+            }
+            if (!settled.has_value()) {
+                return Status(StatusCode::Internal, {});
+            }
+            discarded = *settled;
+        }
+        state_->add_segmentless(discarded.records, discarded.bytes);
+        state_->data_settled = true;
+        state_->empty_settled = true;
+        if (recorded != StatusCode::Ok) {
+            return Status(recorded, "input terminated without a Segment");
+        }
         return std::optional<data::SealedSegment>{};
     }
     segment->close_admission();
     if (state_->data_handed_off) {
         return Status(StatusCode::Conflict, {});
     }
-    auto drained = output->execute(output, [output, segment, deadline] {
-        for (;;) {
-            const auto snap = output->instance->queue.snapshot();
-            if (snap.queued_records == 0 && snap.queued_controls == 0 &&
-                !snap.terminal_cut_queued) {
+
+    auto abort_current = [&](const std::shared_ptr<RecordingSegment>& target) -> Result<void> {
+        if (output->writer && output->writer->is_active(*target)) {
+            return output->execute(output, [output, target, deadline] {
+                return output->writer->abort_segment(target, deadline);
+            });
+        }
+        return abort_unopened_segment(target, state_->options.volume);
+    };
+
+    for (;;) {
+        const auto snap = output->instance->queue.snapshot();
+        const bool pending_tail = output->writer && output->writer->has_pending_tail();
+        if (snap.queued_records == 0 && snap.queued_controls == 0 && !snap.terminal_cut_queued &&
+            !pending_tail) {
+            break;
+        }
+        std::optional<WriterStep> step;
+        auto executed = output->execute(output, [output, segment, deadline, &step] {
+            auto result =
+                output->writer->write_available(output->instance->queue, segment, deadline);
+            if (!result.ok()) {
+                return Result<void>(result.status());
+            }
+            step.emplace(std::move(result.value()));
+            return Result<void>{};
+        });
+        if (!executed.ok()) {
+            return executed.status();
+        }
+        if (step->segment_full || step->legal_boundary) {
+            if (!allocate_segment_id) {
+                return Status(StatusCode::ResourceExhausted, "Segment envelope reached");
+            }
+            auto next = allocate_segment_id();
+            if (!next.ok()) {
+                return next.status();
+            }
+            auto advanced = state_->advance_full_segment(next.value(), deadline, reason);
+            if (!advanced.ok()) {
+                return advanced.status();
+            }
+            if (advanced.value().has_value()) {
+                return advanced;
+            }
+            segment = std::atomic_load(&output->segment);
+            if (!segment) {
                 break;
             }
-            auto step = output->writer->write_available(output->instance->queue, segment, deadline);
-            if (!step.ok()) {
-                return Result<void>(step.status());
-            }
+            continue;
         }
-        return Result<void>{};
-    });
-    if (!drained.ok()) {
-        return drained.status();
+        const auto processed =
+            static_cast<std::size_t>(step->consumed) + step->known_unconsumed + step->unknown;
+        if (processed == 0 && !step->control_processed) {
+            break;
+        }
     }
-    const auto facts = segment->metadata.snapshot();
-    if (facts.pending_admissions || facts.pending_descriptors || facts.native_inflight ||
-        facts.unresolved_owners) {
-        return Status(StatusCode::InvalidState, {});
+
+    const auto writer_failure = output->failure.load();
+    auto facts = segment->metadata.snapshot();
+    const bool polluted = writer_failure != StatusCode::Ok || facts.unknown != 0 ||
+                          facts.known_unconsumed != 0 || facts.pending_descriptors != 0 ||
+                          facts.consumed != facts.accepted;
+    if (polluted) {
+        if (output->writer && output->writer->has_pending_tail()) {
+            UnsegmentedDiscard discarded;
+            auto settled = output->execute(output, [output, &discarded] {
+                auto value = output->writer->discard_pending_tail();
+                if (!value.ok()) {
+                    return Result<void>(value.status());
+                }
+                discarded = value.value();
+                return Result<void>{};
+            });
+            if (!settled.ok()) {
+                return settled.status();
+            }
+            state_->add_segmentless(discarded.records, discarded.bytes);
+        }
+        auto aborted = abort_current(segment);
+        if (!aborted.ok()) {
+            return Status(
+                aborted.status().code(),
+                std::string("polluted abort failed: ") + std::string(aborted.status().message()));
+        }
+        (void)state_->retire_segment(segment);
+        std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+        state_->data_work = 0;
+        state_->data_settled = true;
+        state_->empty_settled = true;
+        const auto failure_code =
+            facts.unknown != 0
+                ? StatusCode::DataLoss
+                : (writer_failure != StatusCode::Ok ? writer_failure : StatusCode::DataLoss);
+        return Status(failure_code, "failed Segment was not published");
     }
     if (facts.accepted == 0) {
+        auto aborted = abort_current(segment);
+        if (!aborted.ok()) {
+            return Status(aborted.status().code(), "empty abort failed");
+        }
+        (void)state_->retire_segment(segment);
+        std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+        state_->data_settled = true;
+        state_->empty_settled = true;
         return std::optional<data::SealedSegment>{};
     }
+
+    auto health = output->execute(
+        output, [output, segment] { return output->writer->check_output_health(*segment); });
+    if (!health.ok()) {
+        auto aborted = abort_current(segment);
+        if (!aborted.ok()) {
+            return Status(aborted.status().code(), "health abort failed");
+        }
+        (void)state_->retire_segment(segment);
+        std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+        state_->data_work = 0;
+        state_->data_settled = true;
+        state_->empty_settled = true;
+        return health.status();
+    }
+    facts = segment->metadata.snapshot();
+    if (!facts.current_output || facts.current_output->output_units == 0) {
+        // A legal discard-only or idle Segment is closed without publishing an
+        // empty Data object. Consumption stays in the Instance facts.
+        auto aborted = abort_current(segment);
+        if (!aborted.ok()) {
+            return Status(aborted.status().code(), "empty-output abort failed");
+        }
+        (void)state_->retire_segment(segment);
+        std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+        state_->data_settled = true;
+        state_->empty_settled = true;
+        return std::optional<data::SealedSegment>{};
+    }
+
     auto id = next_work_id();
     if (!id.ok()) {
         return id.status();
@@ -446,12 +631,9 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(plugin::Dea
         state_->pending_commit_bytes.reset();
         state_->data_work = id.value();
     }
-    if (facts.unknown != 0 || facts.written == 0) {
-        return Status(StatusCode::DataLoss, {});
-    }
     std::optional<storage::SegmentSealResult> seal;
-    auto sealed = output->execute(output, [output, segment, deadline, &seal] {
-        auto result = output->writer->seal(segment, deadline);
+    auto sealed = output->execute(output, [output, segment, deadline, reason, &seal] {
+        auto result = output->writer->seal(segment, deadline, reason);
         if (!result.ok()) {
             return Result<void>(result.status());
         }
@@ -459,6 +641,15 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(plugin::Dea
         return Result<void>{};
     });
     if (!sealed.ok()) {
+        auto aborted = abort_current(segment);
+        if (!aborted.ok()) {
+            return Status(aborted.status().code(), "seal abort failed");
+        }
+        (void)state_->retire_segment(segment);
+        std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+        state_->data_work = 0;
+        state_->data_settled = true;
+        state_->empty_settled = true;
         return sealed.status();
     }
     auto handoff = build_sealed_segment(
@@ -467,6 +658,8 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(plugin::Dea
     if (!handoff.ok()) {
         return handoff.status();
     }
+    (void)state_->retire_segment(segment);
+    state_->current_finalized = true;
     state_->data_handed_off = true;
     return std::optional<data::SealedSegment>(std::move(handoff.value()));
 }
@@ -485,10 +678,6 @@ Result<void> PipelineController::acknowledge_data(std::uint64_t work_id, std::ui
         if (!old.segment->capacity_snapshot().sealed) {
             return Status(StatusCode::InvalidState, {});
         }
-        auto added = add_segment_records(state_->completed, old.segment->metadata.snapshot(), true);
-        if (!added.ok()) {
-            return added.status();
-        }
         retired = std::move(state_->retained);
         state_->acknowledged[state_->acknowledged_next++ % state_->acknowledged.size()] = {
             work_id, segment_id};
@@ -498,8 +687,22 @@ Result<void> PipelineController::acknowledge_data(std::uint64_t work_id, std::ui
         return {};
     }
     auto segment = std::atomic_load(&state_->output->segment);
-    if (!segment || segment_id != segment->metadata.segment_id() || work_id == 0 ||
-        !state_->data_handed_off) {
+    if (!segment) {
+        if (work_id == 0 || !state_->data_handed_off || !state_->current_finalized) {
+            return Status(StatusCode::Conflict, {});
+        }
+        auto expected = work_id;
+        if (!state_->data_work.compare_exchange_strong(expected, 0)) {
+            return Status(StatusCode::Conflict, {});
+        }
+        state_->data_settled = true;
+        state_->pending_commit_bytes = 0;
+        state_->commit_started_monotonic.reset();
+        state_->acknowledged[state_->acknowledged_next++ % state_->acknowledged.size()] = {
+            work_id, segment_id};
+        return {};
+    }
+    if (segment_id != segment->metadata.segment_id() || work_id == 0 || !state_->data_handed_off) {
         return Status(StatusCode::Conflict, {});
     }
     if (!segment->capacity_snapshot().sealed) {
@@ -611,8 +814,8 @@ Result<void> PipelineController::acknowledge_deleted(
         return Status(StatusCode::InvalidState, {});
     }
     const auto facts = segment->metadata.snapshot();
-    if (facts.pending_admissions || facts.pending_descriptors || facts.native_inflight ||
-        facts.unresolved_owners || state_->output->instance->queue.snapshot().queued_records != 0) {
+    if (facts.pending_descriptors != 0 ||
+        state_->output->instance->queue.snapshot().queued_records != 0) {
         return Status(StatusCode::InvalidState, {});
     }
     auto settled = segment->settle_aborted_after_cleanup();
@@ -661,6 +864,9 @@ void PipelineController::observe_committed(const DataSummary& summary) {
     } else {
         state_->committed_bytes += summary.physical_bytes;
     }
+    if (state_->committed_data_count != std::numeric_limits<std::uint64_t>::max()) {
+        ++state_->committed_data_count;
+    }
     state_->last_committed_data = summary.data_id;
     if (sample.ok()) {
         state_->commit_last_progress =
@@ -689,11 +895,16 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
     }
     std::shared_ptr<RecordingSegment> current;
     std::shared_ptr<RecordingSegment> additional;
+    bool current_finalized = false;
     {
         std::lock_guard<std::mutex> slots(state_->segments);
         current = std::atomic_load(&state_->output->segment);
-        result.records = state_->completed;
-        result.records.closed = true;
+        current_finalized = state_->current_finalized;
+        result.records = state_->closed_records;
+        result.records.known_unconsumed += state_->segmentless.known_unconsumed;
+        result.ended_output = state_->ended_output;
+        result.ended_output_unknown = state_->ended_output_unknown;
+        result.committed_data_count = state_->committed_data_count;
         result.data_work_id = state_->data_work.load();
         result.committed_bytes = state_->committed_bytes;
         result.commit_progress_observed = state_->commit_progress_observed;
@@ -704,7 +915,6 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
             additional = state_->successor;
             result.successor_segment_id = additional->metadata.segment_id();
         } else if (state_->retained) {
-            additional = state_->retained->segment;
             result.data_work_id = state_->retained->work_id;
             ++result.quiescence.commit_inflight;
         }
@@ -722,25 +932,43 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
         if (!segment) {
             continue;
         }
+        if (segment == current && current_finalized) {
+            continue;
+        }
         auto added = add_segment_records(result.records, segment->metadata.snapshot());
         if (!added.ok()) {
             return added.status();
         }
-        result.quiescence.admission_candidates += segment->capacity_snapshot().candidates;
     }
 
     // Admission owns the instance total, including records still queued or held
     // by the Writer. Sample it after segment settlement so a concurrent commit
     // cannot contribute a settled record without its matching acceptance.
     result.gate = state_->output->instance->gate.snapshot();
-    if (result.records.accepted > result.gate.accepted_records) {
-        return Status(StatusCode::DataLoss, "Segment attribution exceeds accepted records");
+    if (result.records.consumed > result.gate.accepted_records ||
+        result.records.known_unconsumed > result.gate.accepted_records - result.records.consumed ||
+        result.records.unknown > result.gate.accepted_records - result.records.consumed -
+                                     result.records.known_unconsumed) {
+        return Status(StatusCode::DataLoss, "Segment settlement exceeds accepted records");
     }
     result.records.accepted = result.gate.accepted_records;
 
     if (current) {
         result.segment_id = current->metadata.segment_id();
         result.capacity = current->capacity_snapshot();
+        const auto facts = current->metadata.snapshot();
+        if (!current_finalized) {
+            result.current_output = facts.current_output;
+            result.current_output_known = facts.current_output.has_value();
+            result.current_file_bytes = facts.file_bytes;
+            result.current_seal_reserve_bytes = facts.seal_reserve_bytes;
+            result.current_buffered_bytes = facts.buffered_bytes;
+            result.current_file_count = facts.file_count;
+            result.current_dir_count = facts.dir_count;
+            result.current_seal_ready = facts.seal_ready;
+            result.current_has_output_data = facts.has_output_data;
+            result.current_first_failure = facts.first_failure_status;
+        }
     }
     result.segment_started_monotonic = state_->segment_started_at.load();
     auto callbacks = state_->output->instance->callback_facts();
@@ -763,8 +991,8 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
     }
     quiet.source_quiesced = state_->source_quiesced.load() && state_->source_closed.load();
     quiet.storage_closed = state_->storage_closed.load();
-    quiet.segment_resources_settled =
-        !current || state_->data_settled.load() || state_->empty_settled.load();
+    quiet.segment_resources_settled = state_->data_settled.load() || state_->empty_settled.load() ||
+                                      (!current && result.data_work_id == 0);
     quiet.callbacks = callbacks.value().callbacks;
     quiet.queued_records = result.queue.queued_records;
     auto outstanding = unsettled_record_count(result.records);
@@ -774,17 +1002,50 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
     quiet.unsettled_records = outstanding.value();
     quiet.buffered_records = state_->output->instance->records.snapshot().records;
     quiet.unsettled_descriptors = result.records.pending_descriptors;
-    quiet.settled =
-        quiet.gate_closed && quiet.control_fenced && result.gate.commit_inflight == 0 &&
-        quiet.control_inflight == 0 && quiet.writer_inflight == 0 && quiet.source_quiesced &&
-        quiet.storage_closed && quiet.segment_resources_settled && quiet.callbacks == 0 &&
-        quiet.queued_records == 0 && result.queue.reserved_slots == 0 &&
-        quiet.unsettled_records == 0 && result.records.pending_admissions == 0 &&
-        result.records.unresolved_owners == 0 && result.records.native_inflight == 0 &&
-        quiet.unsettled_descriptors == 0 && quiet.admission_candidates == 0 &&
-        quiet.buffered_records == 0 && quiet.commit_inflight == 0 &&
-        result.successor_segment_id == 0 && std::atomic_load(&state_->output->segment) == current;
+    quiet.settled = quiet.gate_closed && quiet.control_fenced && result.gate.commit_inflight == 0 &&
+                    quiet.control_inflight == 0 && quiet.writer_inflight == 0 &&
+                    quiet.source_quiesced && quiet.storage_closed &&
+                    quiet.segment_resources_settled && quiet.callbacks == 0 &&
+                    quiet.queued_records == 0 && result.queue.reserved_slots == 0 &&
+                    quiet.unsettled_records == 0 && result.records.pending_descriptors == 0 &&
+                    quiet.unsettled_descriptors == 0 && quiet.buffered_records == 0 &&
+                    quiet.commit_inflight == 0 && result.successor_segment_id == 0 &&
+                    std::atomic_load(&state_->output->segment) == current;
     return result;
+}
+
+Result<void> PipelineController::maintenance() {
+    auto output = state_->output;
+    if (!output || !output->writer) {
+        return {};
+    }
+    if (output->failure.load() != StatusCode::Ok) {
+        return {};
+    }
+    auto segment = std::atomic_load(&output->segment);
+    if (!segment || !output->instance->gate.snapshot().open) {
+        return {};
+    }
+    if (output->maintenance_inflight.exchange(true)) {
+        return {};
+    }
+    std::weak_ptr<WriterDomain> weak_output = output;
+    auto posted = output->post(output, [output, segment]() -> Result<void> {
+        struct ClearInflight {
+            std::atomic<bool>& flag;
+            ~ClearInflight() { flag.store(false, std::memory_order_release); }
+        } clear{output->maintenance_inflight};
+        // Rotation or seal may have replaced the Segment after this check was queued.
+        if (std::atomic_load(&output->segment) != segment || !output->writer ||
+            !output->writer->is_active(*segment)) {
+            return {};
+        }
+        return output->writer->check_output_health(*segment);
+    });
+    if (!posted.ok()) {
+        output->maintenance_inflight.store(false, std::memory_order_release);
+    }
+    return posted;
 }
 
 Result<CallbackFacts> PipelineController::callback_facts() const {

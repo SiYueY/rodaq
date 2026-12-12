@@ -370,7 +370,7 @@ TEST_F(AdmissionTest, AcceptedCopyAndActualFileTransferAllOwnershipIntoAtomicCom
                     .attribute_record(
                         record->stream_id, record->descriptor->descriptor_id,
                         record->acceptance_sequence, record->received, record->recording_offset_ns,
-                        pipeline::RecordSettlementKind::Written, view.payload.size)
+                        pipeline::RecordSettlementKind::Consumed, view.payload.size)
                     .ok());
     ASSERT_TRUE(segment_->attribute_input(view.payload.size).ok());
     record.reset();
@@ -386,8 +386,8 @@ TEST_F(AdmissionTest, AcceptedCopyAndActualFileTransferAllOwnershipIntoAtomicCom
     auto files = data::SealedFiles::open(managed_volume_, 7, seal, storage_limits_, 8192);
     ASSERT_TRUE(files.ok());
     auto manifest = segment_->metadata.capture_manifest(
-        files.value()->evidence(),
-        rodaq::WallTime{std::chrono::nanoseconds{1700000000000000000LL}});
+        files.value()->evidence(), rodaq::WallTime{std::chrono::nanoseconds{1700000000000000000LL}},
+        rodaq::OutputSummary{"record", 1, 0, 0});
     ASSERT_TRUE(manifest.ok());
     EXPECT_EQ(manifest.value().input_coverage[0].accepted, 1ULL);
     EXPECT_EQ(manifest.value().input_coverage[0].consumed, 1ULL);

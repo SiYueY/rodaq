@@ -6,7 +6,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstring>
 #include <fcntl.h>
+#include <limits>
 #include <iterator>
 #include <stdexcept>
 #include <string>
@@ -46,16 +48,37 @@ public:
             }
             for (const auto& item : config.items()) {
                 if (item.key() != "mode" && item.key() != "prefix" && item.key() != "delay_ms" &&
-                    item.key() != "descriptor_bytes" && item.key() != "catalog_slots") {
+                    item.key() != "descriptor_bytes" && item.key() != "catalog_slots" &&
+                    item.key() != "output_cap" && item.key() != "policy_unused" &&
+                    item.key() != "boundary_after" && item.key() != "fail_after_records") {
                     return Status(StatusCode::InvalidArgument, {});
                 }
             }
             mode_ = config.value("mode", std::string("normal"));
             constexpr std::string_view modes[]{
-                "normal",          "prefix_unwritten", "prefix_unknown", "full_failed",
-                "invalid_output",  "late_write",       "hang_write",     "fail_prepare",
-                "fail_descriptor", "fail_open",        "fail_seal",      "fail_quiesce",
-                "fail_shutdown",   "late_seal",        "late_descriptor"};
+                "normal",
+                "prefix_unwritten",
+                "prefix_unknown",
+                "full_failed",
+                "invalid_output",
+                "late_write",
+                "hang_write",
+                "fail_prepare",
+                "fail_descriptor",
+                "fail_open",
+                "fail_seal",
+                "fail_quiesce",
+                "fail_shutdown",
+                "late_seal",
+                "late_descriptor",
+                "legal_partial",
+                "legal_partial_once",
+                "legal_k0_once",
+                "legal_k0_empty",
+                "output_failure_after",
+                "policy_unused",
+                "discard_all",
+                "async_output_failure"};
             if (std::find(std::begin(modes), std::end(modes), mode_) == std::end(modes)) {
                 return Status(StatusCode::InvalidArgument, {});
             }
@@ -76,6 +99,13 @@ public:
             delay_ms_ = static_cast<std::uint32_t>(integer("delay_ms", 100, 5000));
             descriptor_bytes_ = integer("descriptor_bytes", 65536, 1024 * 1024);
             catalog_slots_ = static_cast<std::uint32_t>(integer("catalog_slots", 64, 1024));
+            output_cap_ = integer(
+                "output_cap", std::numeric_limits<std::uint64_t>::max(),
+                std::numeric_limits<std::uint64_t>::max());
+            policy_unused_ = integer("policy_unused", 0, 1024);
+            boundary_after_ = integer("boundary_after", 1, 1024);
+            fail_after_records_ = integer(
+                "fail_after_records", output_cap_, std::numeric_limits<std::uint64_t>::max());
             if (descriptor_bytes_ < 128 || catalog_slots_ == 0) {
                 return Status(StatusCode::InvalidArgument, {});
             }
@@ -181,6 +211,11 @@ public:
         records_ = 0;
         input_bytes_ = 0;
         segment_descriptors_ = 0;
+        consumed_total_ = 0;
+        output_failures_ = 0;
+        first_failure_ = RODAQ_STATUS_OK;
+        boundary_once_ = false;
+        async_failure_armed_ = false;
         for (auto& entry : catalog_) {
             entry.emitted = false;
         }
@@ -220,10 +255,33 @@ public:
             }
             batch_bytes += batch.records[i].payload.size;
         }
-        const bool partial = mode_ == "prefix_unwritten" || mode_ == "prefix_unknown";
-        const auto consumed = partial ? std::min(prefix_, batch.count) : batch.count;
-        for (std::uint32_t i = 0; i < consumed; ++i) {
-            auto written = write_record(batch.records[i]);
+        auto write_one = [&](std::uint32_t index) -> Result<void> {
+            if (mode_ == "discard_all") {
+                return {};
+            }
+            if (mode_ == "output_failure_after" && records_ >= output_cap_) {
+                return {};
+            }
+            return write_record(batch.records[index]);
+        };
+        if (mode_ == "legal_k0_empty" ||
+            (mode_ == "legal_k0_once" && !boundary_once_ && records_ != 0)) {
+            boundary_once_ = true;
+            return {
+                Status{},
+                {{sizeof(storage::BatchResult)},
+                 0,
+                 RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED,
+                 RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY,
+                 0}};
+        }
+        const bool non_ok_partial = mode_ == "prefix_unwritten" || mode_ == "prefix_unknown";
+        const bool legal_partial =
+            mode_ == "legal_partial" || (mode_ == "legal_partial_once" && !boundary_once_);
+        const auto consumed =
+            non_ok_partial || legal_partial ? std::min(prefix_, batch.count) : batch.count;
+        for (std::uint32_t i = 0; i < std::min(consumed, batch.count); ++i) {
+            auto written = write_one(i);
             if (!written.ok()) {
                 return {
                     written.status(),
@@ -235,7 +293,17 @@ public:
                      0}};
             }
         }
-        if (consumed < batch.count) {
+        if (legal_partial && consumed < batch.count) {
+            boundary_once_ = true;
+            return {
+                Status{},
+                {{sizeof(storage::BatchResult)},
+                 consumed,
+                 RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED,
+                 RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY,
+                 0}};
+        }
+        if (non_ok_partial && consumed < batch.count) {
             if (mode_ == "prefix_unknown") {
                 (void)write_record(batch.records[consumed]);
                 poisoned_ = true;
@@ -248,6 +316,16 @@ public:
                                            : RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED,
                  RODAQ_STORAGE_PROGRESS_COMPLETE,
                  0}};
+        }
+        consumed_total_ += batch.count;
+        if (mode_ == "output_failure_after" && consumed_total_ >= fail_after_records_) {
+            output_failures_ = 1;
+            first_failure_ = RODAQ_STATUS_UNAVAILABLE;
+        }
+        if (mode_ == "async_output_failure" && !async_failure_armed_) {
+            async_failure_armed_ = true;
+            async_failure_deadline_ =
+                std::chrono::steady_clock::now() + std::chrono::milliseconds(delay_ms_);
         }
         return {
             mode_ == "full_failed" ? Status(StatusCode::Unavailable, {}) : Status{},
@@ -275,8 +353,8 @@ public:
         usage.seal_reserve_bytes = 9;
         usage.file_count = file_created_ ? 1u : 0u;
         usage.dir_count = 0;
-        usage.seal_ready = file_ >= 0 && !poisoned_ ? 1u : 0u;
-        usage.has_output_data = records_ > 0 ? 1u : 0u;
+        usage.seal_ready = file_ >= 0 && !poisoned_ && output_failures_ == 0 ? 1u : 0u;
+        usage.has_output_data = records_ > policy_unused_ ? 1u : 0u;
         return usage;
     }
 
@@ -284,16 +362,24 @@ public:
         if (!prepared_) {
             return Status(StatusCode::InvalidState, {});
         }
+        if (mode_ == "async_output_failure" && async_failure_armed_ &&
+            std::chrono::steady_clock::now() >= async_failure_deadline_) {
+            output_failures_ = 1;
+            first_failure_ = RODAQ_STATUS_UNAVAILABLE;
+        }
         storage::OutputFacts facts{};
         facts.header.struct_size = sizeof(facts);
         std::memcpy(facts.unit_name, "record", 6);
-        facts.output_units = records_;
-        facts.first_failure_status = RODAQ_STATUS_OK;
+        facts.output_units = records_ > policy_unused_ ? records_ - policy_unused_ : 0;
+        facts.policy_unused = policy_unused_;
+        facts.output_failures = output_failures_;
+        facts.first_failure_status = first_failure_;
+        facts.buffered_bytes = 0;
         return facts;
     }
 
     Result<storage::SegmentSealResult> seal_segment(storage::SealReason, Deadline) {
-        if (file_ < 0 || poisoned_ || stopped_ || mode_ == "fail_seal") {
+        if (file_ < 0 || poisoned_ || stopped_ || output_failures_ != 0 || mode_ == "fail_seal") {
             return Status(StatusCode::InvalidState, {});
         }
         buffer_.clear();
@@ -448,6 +534,16 @@ private:
     std::uint32_t delay_ms_{100};
     std::uint64_t descriptor_bytes_{65536};
     std::uint32_t catalog_slots_{64};
+    std::uint64_t output_cap_{std::numeric_limits<std::uint64_t>::max()};
+    std::uint64_t policy_unused_{0};
+    std::uint64_t boundary_after_{1};
+    std::uint64_t fail_after_records_{0};
+    std::uint64_t consumed_total_{0};
+    mutable std::uint64_t output_failures_{0};
+    mutable rodaq_status_code_t first_failure_{RODAQ_STATUS_OK};
+    bool boundary_once_{false};
+    mutable bool async_failure_armed_{false};
+    mutable std::chrono::steady_clock::time_point async_failure_deadline_{};
     storage::PrepareConfig limits_{};
     std::vector<DescriptorEntry> catalog_;
     std::vector<std::uint8_t> buffer_;

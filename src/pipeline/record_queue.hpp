@@ -182,6 +182,8 @@ public:
     void publish_terminal_cut(TerminalCutReservation reservation, DrainCutItem item) noexcept;
 
     std::optional<QueueItemKind> peek_kind() const;
+    // Payload bytes of the Record at the FIFO head, if and only if it is a Record.
+    Result<std::optional<std::uint32_t>> peek_record_bytes() const;
     std::optional<Record> pop();
     std::optional<ControlItem> pop_control();
 

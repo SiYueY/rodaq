@@ -512,10 +512,65 @@ components:
           $ref: '#/components/schemas/Rfc3339Utc'
         freshness:
           $ref: '#/components/schemas/FreshnessData'
+    OutputSummaryData:
+      type: object
+      additionalProperties: false
+      required: [unit_name, output_units, policy_unused, output_failures]
+      properties:
+        unit_name:
+          type: string
+        output_units:
+          type: integer
+          minimum: 0
+        policy_unused:
+          type: integer
+          minimum: 0
+        output_failures:
+          type: integer
+          minimum: 0
+    SegmentOutputData:
+      type: object
+      additionalProperties: false
+      required: [segment_id, unit_name, output_units, policy_unused, output_failures, buffered_bytes, file_bytes, seal_reserve_bytes, file_count, dir_count, seal_ready, has_output_data, first_failure_status]
+      properties:
+        segment_id:
+          $ref: '#/components/schemas/DecimalString'
+        unit_name:
+          type: string
+        output_units:
+          type: integer
+          minimum: 0
+        policy_unused:
+          type: integer
+          minimum: 0
+        output_failures:
+          type: integer
+          minimum: 0
+        buffered_bytes:
+          type: integer
+          minimum: 0
+        file_bytes:
+          type: integer
+          minimum: 0
+        seal_reserve_bytes:
+          type: integer
+          minimum: 0
+        file_count:
+          type: integer
+          minimum: 0
+        dir_count:
+          type: integer
+          minimum: 0
+        seal_ready:
+          type: boolean
+        has_output_data:
+          type: boolean
+        first_failure_status:
+          type: integer
     PipelineRuntimeData:
       type: object
       additionalProperties: false
-      required: [pipeline_id, required, instance_id, condition, gate_state, received, admission, queue, writer, storage, commit, streams]
+      required: [pipeline_id, required, instance_id, condition, gate_state, received, admission, settlement, output, queue, writer, storage, commit, streams]
       properties:
         pipeline_id:
           $ref: '#/components/schemas/DecimalString'
@@ -532,6 +587,39 @@ components:
           $ref: '#/components/schemas/ReceivedStats'
         admission:
           $ref: '#/components/schemas/AdmissionStats'
+        settlement:
+          type: object
+          additionalProperties: false
+          required: [consumed_records, known_unconsumed_records, unknown_records, pending_records, committed_data_count]
+          properties:
+            consumed_records:
+              type: [integer, 'null']
+              minimum: 0
+            known_unconsumed_records:
+              type: [integer, 'null']
+              minimum: 0
+            unknown_records:
+              type: [integer, 'null']
+              minimum: 0
+            pending_records:
+              type: [integer, 'null']
+              minimum: 0
+            committed_data_count:
+              type: [integer, 'null']
+              minimum: 0
+        output:
+          type: object
+          additionalProperties: false
+          required: [current, ended]
+          properties:
+            current:
+              oneOf:
+                - $ref: '#/components/schemas/SegmentOutputData'
+                - type: 'null'
+            ended:
+              oneOf:
+                - $ref: '#/components/schemas/OutputSummaryData'
+                - type: 'null'
         queue:
           type: object
           additionalProperties: false

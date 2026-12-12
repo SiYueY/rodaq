@@ -110,17 +110,32 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                     callbacks.value().transport_ready && !source.quiescence.source_quiesced;
                 facts.acquisition_terminal_failure = callbacks.value().terminal_failure;
                 facts.accepted_records = source.records.accepted;
-                facts.written_records = source.records.written;
-                facts.known_failed_records = source.records.known_failed;
-                facts.persistence_unknown_records = source.records.unknown;
-                facts.unsettled_records = source.quiescence.unsettled_records;
+                facts.consumed_records = source.records.consumed;
+                facts.known_unconsumed_records = source.records.known_unconsumed;
+                facts.unknown_records = source.records.unknown;
+                facts.pending_records = source.quiescence.unsettled_records;
+                facts.committed_data_count = source.committed_data_count;
+                facts.ended_output = source.ended_output;
+                if (source.current_output) {
+                    facts.current_output = SegmentOutputSnapshot{
+                        source.segment_id,
+                        *source.current_output,
+                        source.current_buffered_bytes,
+                        source.current_file_bytes,
+                        source.current_seal_reserve_bytes,
+                        source.current_file_count,
+                        source.current_dir_count,
+                        source.current_seal_ready,
+                        source.current_has_output_data,
+                        source.current_first_failure};
+                }
                 facts.queued_records = source.queue.queued_records;
                 facts.queued_logical_bytes = source.queue.queued_logical_bytes;
                 facts.commit_items = source.quiescence.commit_inflight;
                 facts.queue_high_water_records = source.queue.high_water_records;
                 facts.queue_high_water_bytes = source.queue.high_water_logical_bytes;
                 facts.queue_oldest_age = source.queue_oldest_age;
-                facts.written_logical_bytes = source.writer.written_logical_bytes;
+                facts.consumed_logical_bytes = source.records.logical_bytes;
                 facts.writer_progress_observed = source.writer.available;
                 facts.storage_physical_bytes = source.writer.physical_bytes;
                 facts.storage_physical_observed = source.writer.physical_observed;
@@ -132,12 +147,19 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                 facts.commit_last_progress_at = source.commit_last_progress;
                 facts.last_committed_data_id = source.last_committed_data;
                 facts.commit_lag = source.commit_lag;
-                if (facts.persistence_unknown_records != 0 ||
-                    source.records.unresolved_owners != 0 ||
+                const bool output_failed =
+                    source.current_first_failure != StatusCode::Ok || source.ended_output_unknown ||
+                    (facts.current_output && facts.current_output->output.output_failures != 0) ||
+                    (facts.ended_output && facts.ended_output->output_failures != 0);
+                if (facts.unknown_records != 0 ||
                     (source.failure != StatusCode::Ok && source.records.accepted != 0 &&
                      !source.quiescence.segment_resources_settled)) {
                     facts.data_impact = DataImpact::PersistenceUnknown;
-                } else if (facts.known_failed_records != 0) {
+                } else if (
+                    output_failed ||
+                    (source.failure != StatusCode::Ok && facts.consumed_records != 0)) {
+                    facts.data_impact = DataImpact::OutputFailure;
+                } else if (facts.known_unconsumed_records != 0) {
                     facts.data_impact = DataImpact::AcceptedKnownUnconsumed;
                 }
                 for (auto& stream : row.streams) {
@@ -160,7 +182,7 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                 }
                 result.evidence_complete = result.evidence_complete &&
                                            callbacks.value().evidence_complete &&
-                                           source.records.unresolved_owners == 0;
+                                           !source.ended_output_unknown;
                 result.data_impact = combine(result.data_impact, facts.data_impact);
                 row.facts = std::move(facts);
                 result.freshness = SnapshotFreshness::Fresh;
@@ -205,9 +227,9 @@ void project_runtime_rates(PublishedTask& current, const PublishedTask* previous
         }
         accepted += row.facts->accepted_records - old.facts->accepted_records;
         if (row.facts->writer_progress_observed && old.facts->writer_progress_observed &&
-            row.facts->written_logical_bytes >= old.facts->written_logical_bytes) {
-            row.facts->writer_logical_bytes_per_second = static_cast<double>(
-                (row.facts->written_logical_bytes - old.facts->written_logical_bytes) / seconds);
+            row.facts->consumed_logical_bytes >= old.facts->consumed_logical_bytes) {
+            row.facts->consumed_logical_bytes_per_second = static_cast<double>(
+                (row.facts->consumed_logical_bytes - old.facts->consumed_logical_bytes) / seconds);
         }
         if (row.facts->storage_physical_observed && old.facts->storage_physical_observed &&
             row.facts->storage_physical_bytes >= old.facts->storage_physical_bytes) {

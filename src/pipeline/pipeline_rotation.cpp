@@ -75,6 +75,21 @@ Result<bool> PipelineController::rotation_due(
     if (!current) {
         return false;
     }
+    if (state_->output->writer && state_->output->writer->has_pending_tail()) {
+        return true;
+    }
+    const auto facts = current->capacity_snapshot();
+    const auto& envelope = state_->options.envelope;
+    if (facts.records != 0) {
+        const auto input_room = facts.input_bytes < envelope.max_segment_input_bytes
+                                    ? envelope.max_segment_input_bytes - facts.input_bytes
+                                    : 0ULL;
+        if (facts.records >= envelope.max_segment_records ||
+            facts.input_bytes >= envelope.max_segment_input_bytes ||
+            envelope.max_record_bytes > input_room) {
+            return true;
+        }
+    }
     const auto started = state_->segment_started_at.load();
     if (now_monotonic < started) {
         return false;
@@ -86,36 +101,27 @@ Result<bool> PipelineController::rotation_due(
             return true;
         }
     }
-    const auto facts = current->capacity_snapshot();
-    const auto& envelope = state_->options.envelope;
     if (facts.records == 0) {
         return false;
     }
     const auto soft_limit = envelope.max_segment_file_bytes - envelope.max_segment_file_bytes / 4;
     const auto rotation_target =
         policy.max_physical_bytes ? std::min(*policy.max_physical_bytes, soft_limit) : soft_limit;
-    if (facts.actual_bytes >= rotation_target || facts.records >= envelope.max_segment_records ||
-        facts.input_bytes >= envelope.max_segment_input_bytes ||
-        envelope.max_record_bytes > envelope.max_segment_input_bytes - facts.input_bytes) {
-        return true;
-    }
-    return false;
+    return facts.actual_bytes >= rotation_target;
 }
 
 Result<void> add_segment_records(
     SegmentMetadataSnapshot& aggregate, const SegmentMetadataSnapshot& segment,
     bool completed_only) {
     auto result = aggregate;
-    if (!add(result.accepted, segment.accepted) || !add(result.written, segment.written) ||
+    if (!add(result.accepted, segment.accepted) || !add(result.consumed, segment.consumed) ||
         !add(result.logical_bytes, segment.logical_bytes) ||
-        !add(result.known_failed, segment.known_failed) || !add(result.unknown, segment.unknown)) {
+        !add(result.known_unconsumed, segment.known_unconsumed) ||
+        !add(result.unknown, segment.unknown)) {
         return Status(StatusCode::ResourceExhausted, {});
     }
     if (!completed_only) {
-        if (!add(result.native_inflight, segment.native_inflight) ||
-            !add(result.unresolved_owners, segment.unresolved_owners) ||
-            !add(result.pending_admissions, segment.pending_admissions) ||
-            !add(result.pending_descriptors, segment.pending_descriptors) ||
+        if (!add(result.pending_descriptors, segment.pending_descriptors) ||
             !add(result.descriptors, segment.descriptors)) {
             return Status(StatusCode::ResourceExhausted, {});
         }
@@ -123,6 +129,270 @@ Result<void> add_segment_records(
     }
     aggregate = result;
     return {};
+}
+
+Result<std::optional<data::SealedSegment>> PipelineController::State::seal_without_successor(
+    plugin::Deadline deadline, storage::SealReason reason) {
+    auto out = output;
+    auto old = std::atomic_load(&out->segment);
+    if (!old) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    auto idle = out->wait_idle(deadline);
+    if (!idle.ok()) {
+        return idle.status();
+    }
+    const auto facts = old->metadata.snapshot();
+    const auto writer_failure = out->failure.load();
+    if (facts.pending_descriptors != 0 || writer_failure != StatusCode::Ok || facts.unknown != 0 ||
+        facts.known_unconsumed != 0 || facts.consumed != facts.accepted) {
+        if (out->writer && out->writer->has_pending_tail()) {
+            UnsegmentedDiscard discarded;
+            auto settled = out->execute(out, [out, &discarded] {
+                auto value = out->writer->discard_pending_tail();
+                if (!value.ok()) {
+                    return Result<void>(value.status());
+                }
+                discarded = value.value();
+                return Result<void>{};
+            });
+            if (!settled.ok()) {
+                return settled.status();
+            }
+            add_segmentless(discarded.records, discarded.bytes);
+        }
+        if (out->writer && out->writer->is_active(*old)) {
+            auto aborted = out->execute(
+                out, [out, old, deadline] { return out->writer->abort_segment(old, deadline); });
+            if (!aborted.ok()) {
+                return aborted.status();
+            }
+        } else {
+            auto aborted = abort_unopened(old, options.volume);
+            if (!aborted.ok()) {
+                return aborted.status();
+            }
+        }
+        (void)retire_segment(old);
+        std::atomic_store(&out->segment, std::shared_ptr<RecordingSegment>{});
+        data_settled = true;
+        empty_settled = true;
+        return Status(writer_failure != StatusCode::Ok ? writer_failure : StatusCode::DataLoss, {});
+    }
+    if (facts.accepted == 0) {
+        if (out->writer && out->writer->is_active(*old)) {
+            auto aborted = out->execute(
+                out, [out, old, deadline] { return out->writer->abort_segment(old, deadline); });
+            if (!aborted.ok()) {
+                return aborted.status();
+            }
+        } else {
+            auto aborted = abort_unopened(old, options.volume);
+            if (!aborted.ok()) {
+                return aborted.status();
+            }
+        }
+        (void)retire_segment(old);
+        std::atomic_store(&out->segment, std::shared_ptr<RecordingSegment>{});
+        data_settled = true;
+        empty_settled = true;
+        return std::optional<data::SealedSegment>{};
+    }
+    auto work = next_work_id();
+    if (!work.ok()) {
+        return work.status();
+    }
+    {
+        std::lock_guard<std::mutex> lock(segments);
+        pending_commit_bytes.reset();
+        data_work = work.value();
+    }
+    std::optional<storage::SegmentSealResult> seal;
+    auto sealed = out->execute(out, [out, old, deadline, reason, &seal] {
+        auto result = out->writer->seal(old, deadline, reason);
+        if (!result.ok()) {
+            return Result<void>(result.status());
+        }
+        seal.emplace(std::move(result.value()));
+        return Result<void>{};
+    });
+    if (!sealed.ok()) {
+        auto aborted = out->execute(
+            out, [out, old, deadline] { return out->writer->abort_segment(old, deadline); });
+        if (!aborted.ok()) {
+            return aborted.status();
+        }
+        (void)retire_segment(old);
+        std::atomic_store(&out->segment, std::shared_ptr<RecordingSegment>{});
+        data_work = 0;
+        data_settled = true;
+        empty_settled = true;
+        return sealed.status();
+    }
+    auto handoff = build_sealed_segment(
+        old, std::move(*seal), options.envelope, options.manifest_limits, work.value());
+    if (!handoff.ok()) {
+        return handoff.status();
+    }
+    (void)retire_segment(old);
+    std::atomic_store(&out->segment, std::shared_ptr<RecordingSegment>{});
+    current_finalized = true;
+    data_handed_off = true;
+    return std::optional<data::SealedSegment>(std::move(handoff.value()));
+}
+
+Result<std::optional<data::SealedSegment>> PipelineController::State::advance_full_segment(
+    std::uint64_t successor_segment_id, plugin::Deadline deadline, storage::SealReason reason) {
+    if (!prepared || successor_segment_id == 0) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    {
+        std::lock_guard<std::mutex> lock(segments);
+        if (retained || successor) {
+            return Status(StatusCode::Conflict, "close cut waits for rotation/commit backlog");
+        }
+    }
+    auto out = output;
+    if (out->instance->gate.snapshot().open) {
+        return Status(StatusCode::InvalidState, "close cut requires closed admission");
+    }
+    auto old = std::atomic_load(&out->segment);
+    if (!old || successor_segment_id == old->metadata.segment_id()) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+    if (options.manifest.segment_sequence == std::numeric_limits<std::uint64_t>::max()) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+    try {
+        std::vector<DescriptorRef> descriptors;
+        std::vector<StreamId> ids;
+        const auto& bindings = out->instance->streams.bindings();
+        descriptors.reserve(bindings.size());
+        ids.reserve(bindings.size());
+        for (const auto& binding : bindings) {
+            auto* stream = out->instance->streams.find(binding.stream_id);
+            std::lock_guard<std::mutex> lock(stream->mutex);
+            descriptors.push_back(stream->active_descriptor);
+            ids.push_back(binding.stream_id);
+        }
+        auto sample = options.capacity_clock();
+        if (!sample.ok()) {
+            return sample.status();
+        }
+        auto identity = options.manifest;
+        identity.acquisition = acquisition_library->info();
+        identity.storage = storage_library->info();
+        identity.playback_anchor = out->instance->playback_anchor();
+        identity.volume_id = options.volume->identity();
+        identity.segment_id = successor_segment_id;
+        ++identity.segment_sequence;
+        auto next = RecordingSegment::prepare(
+            std::move(identity), std::move(ids), options.envelope, options.manifest_limits,
+            *options.capacity, effective_segment_reservation(options), sample.value().monotonic_ns);
+        if (!next.ok()) {
+            const auto code = next.status().code();
+            auto fallback = seal_without_successor(deadline, reason);
+            out->fail(code);
+            if (!fallback.ok()) {
+                return fallback.status();
+            }
+            return fallback;
+        }
+        auto successor_segment = std::move(next.value());
+        auto prepared_descriptors =
+            out->execute(out, [out, successor_segment, descriptors, deadline] {
+                for (const auto& descriptor : descriptors) {
+                    if (descriptor) {
+                        auto ready = out->writer->prepare_descriptor(
+                            successor_segment, descriptor, deadline);
+                        if (!ready.ok()) {
+                            return ready;
+                        }
+                    }
+                }
+                return Result<void>{};
+            });
+        if (!prepared_descriptors.ok()) {
+            const auto code = prepared_descriptors.status().code();
+            (void)abort_unopened(successor_segment, options.volume);
+            auto fallback = seal_without_successor(deadline, reason);
+            out->fail(code);
+            if (!fallback.ok()) {
+                return fallback.status();
+            }
+            return fallback;
+        }
+        const auto watermark = out->instance->gate.snapshot().accepted_records;
+        {
+            std::lock_guard<std::mutex> serial(out->mutex);
+            out->rotating = true;
+        }
+        {
+            std::lock_guard<std::mutex> slots(segments);
+            successor = successor_segment;
+            successor_started_at = sample.value().monotonic_ns;
+            rotation_cut_watermark = watermark;
+            old->close_admission();
+        }
+        auto finished = finish_rotation(deadline);
+        if (!finished.ok()) {
+            std::shared_ptr<RecordingSegment> orphan;
+            {
+                std::lock_guard<std::mutex> slots(segments);
+                orphan = std::move(successor);
+            }
+            {
+                std::lock_guard<std::mutex> serial(out->mutex);
+                out->rotating = false;
+            }
+            if (orphan) {
+                (void)abort_unopened(orphan, options.volume);
+            }
+            out->wake();
+        }
+        (void)reason;
+        return finished;
+    } catch (const std::bad_alloc&) {
+        (void)out->instance->establish_control_fence();
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+}
+
+Result<void> PipelineController::State::retire_segment(
+    const std::shared_ptr<RecordingSegment>& segment) {
+    if (!segment) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+    const auto facts = segment->metadata.snapshot();
+    std::lock_guard<std::mutex> lock(segments);
+    auto added = add_segment_records(closed_records, facts, true);
+    if (!added.ok()) {
+        return added;
+    }
+    if (facts.consumed != 0) {
+        if (!facts.final_output || facts.final_output_unknown) {
+            ended_output_unknown = true;
+        } else if (!ended_output) {
+            ended_output = *facts.final_output;
+        } else if (
+            ended_output->unit_name != facts.final_output->unit_name ||
+            !add(ended_output->output_units, facts.final_output->output_units) ||
+            !add(ended_output->policy_unused, facts.final_output->policy_unused) ||
+            !add(ended_output->output_failures, facts.final_output->output_failures)) {
+            ended_output_unknown = true;
+        }
+    }
+    return {};
+}
+
+void PipelineController::State::add_segmentless(std::uint64_t records, std::uint64_t bytes) {
+    (void)bytes;
+    std::lock_guard<std::mutex> lock(segments);
+    if (records > std::numeric_limits<std::uint64_t>::max() - segmentless.known_unconsumed) {
+        segmentless.known_unconsumed = std::numeric_limits<std::uint64_t>::max();
+    } else {
+        segmentless.known_unconsumed += records;
+    }
 }
 
 Result<std::optional<data::SealedSegment>> PipelineController::rotate(
@@ -136,7 +406,7 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
     }
     {
         std::lock_guard<std::mutex> lock(state_->segments);
-        if (state_->retained) {
+        if (state_->retained || state_->data_work.load() != 0) {
             return Status(StatusCode::ResourceExhausted, {});
         }
         if (state_->successor) {
@@ -149,7 +419,7 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
         return state_->finish_rotation(deadline);
     }
     if (!state_->output->instance->gate.snapshot().open) {
-        return Status(StatusCode::InvalidState, {});
+        return Status(StatusCode::InvalidState, "rotation requires open admission");
     }
     auto output = state_->output;
     auto old = std::atomic_load(&output->segment);
@@ -172,7 +442,7 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
             descriptors.push_back(stream->active_descriptor);
             ids.push_back(binding.stream_id);
         }
-        auto sample = state_->options.receive_clock();
+        auto sample = state_->options.capacity_clock();
         if (!sample.ok()) {
             return sample.status();
         }
@@ -207,7 +477,7 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
             (void)abort_unopened(successor, state_->options.volume);
             return prepared.status();
         }
-        auto cut_sample = state_->options.receive_clock();
+        auto cut_sample = state_->options.capacity_clock();
         if (!cut_sample.ok()) {
             auto aborted = abort_unopened(successor, state_->options.volume);
             output->fail(cut_sample.status().code());
@@ -244,7 +514,7 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
     auto old = std::atomic_load(&output->segment);
     auto next = successor;
     if (!old || !next) {
-        return Status(StatusCode::InvalidState, {});
+        return Status(StatusCode::InvalidState, "rotation owner is missing");
     }
     if (rotation_seal_attempted) {
         return Status(StatusCode::Conflict, {});
@@ -253,46 +523,110 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
     if (!idle.ok()) {
         return idle.status();
     }
-    if (old->capacity_snapshot().candidates != 0) {
-        return Status(StatusCode::Unavailable, {});
-    }
+    // Legal partial consumption already left the untouched suffix in the Writer.
+    // It belongs to the successor and must never be retried on the sealed Segment.
+    const bool tail_retained = output->writer && output->writer->has_pending_tail();
     // Drain strictly up to the rotation cut watermark so records accepted after
-    // the cut remain in the FIFO queue for successor.
-    const auto target_old_accepted = rotation_cut_watermark > completed.accepted
-                                         ? rotation_cut_watermark - completed.accepted
+    // the cut remain in the FIFO queue for the successor.
+    const auto target_old_accepted = rotation_cut_watermark > closed_records.accepted
+                                         ? rotation_cut_watermark - closed_records.accepted
                                          : 0ULL;
-    auto drained = output->execute(output, [owner = output, old, target_old_accepted, deadline] {
-        for (;;) {
-            const auto current_old = old->metadata.snapshot().accepted;
-            if (current_old >= target_old_accepted) {
-                break;
-            }
-            const auto remaining = static_cast<std::size_t>(target_old_accepted - current_old);
-            const auto snap = owner->instance->queue.snapshot();
-            if (snap.queued_records == 0 && snap.queued_controls == 0) {
-                break;
-            }
-            auto step =
-                owner->writer->write_available(owner->instance->queue, old, deadline, remaining);
-            if (!step.ok()) {
-                return Result<void>(step.status());
-            }
-            const auto processed = static_cast<std::size_t>(step.value().written) +
-                                   step.value().known_failed + step.value().unknown;
-            if (processed == 0 && !step.value().control_processed) {
-                break;
-            }
+    if (!tail_retained) {
+        auto drained =
+            output->execute(output, [owner = output, old, target_old_accepted, deadline] {
+                for (;;) {
+                    const auto current_old = old->metadata.snapshot().accepted;
+                    if (current_old >= target_old_accepted) {
+                        break;
+                    }
+                    const auto remaining =
+                        static_cast<std::size_t>(target_old_accepted - current_old);
+                    const auto snap = owner->instance->queue.snapshot();
+                    if (snap.queued_records == 0 && snap.queued_controls == 0) {
+                        break;
+                    }
+                    auto step = owner->writer->write_available(
+                        owner->instance->queue, old, deadline, remaining);
+                    if (!step.ok()) {
+                        return Result<void>(step.status());
+                    }
+                    if (step.value().segment_full || step.value().legal_boundary) {
+                        break;
+                    }
+                    const auto processed = static_cast<std::size_t>(step.value().consumed) +
+                                           step.value().known_unconsumed + step.value().unknown;
+                    if (processed == 0 && !step.value().control_processed) {
+                        break;
+                    }
+                }
+                return Result<void>{};
+            });
+        if (!drained.ok()) {
+            return drained.status();
         }
-        return Result<void>{};
-    });
-    if (!drained.ok()) {
-        return drained.status();
     }
     const auto facts = old->metadata.snapshot();
-    if (facts.pending_admissions || facts.pending_descriptors || facts.native_inflight ||
-        facts.unresolved_owners) {
+    if (facts.pending_descriptors != 0) {
         return Status(StatusCode::Unavailable, {});
     }
+    const auto writer_failure = output->failure.load();
+    const bool polluted = writer_failure != StatusCode::Ok || facts.unknown != 0 ||
+                          facts.known_unconsumed != 0 || facts.consumed != facts.accepted;
+    if (polluted) {
+        if (output->writer && output->writer->has_pending_tail()) {
+            UnsegmentedDiscard discarded;
+            auto settled = output->execute(output, [out = output, &discarded] {
+                auto value = out->writer->discard_pending_tail();
+                if (!value.ok()) {
+                    return Result<void>(value.status());
+                }
+                discarded = value.value();
+                return Result<void>{};
+            });
+            if (!settled.ok()) {
+                return settled.status();
+            }
+            add_segmentless(discarded.records, discarded.bytes);
+        }
+        if (output->writer && output->writer->is_active(*old)) {
+            auto aborted = output->execute(output, [owner = output, old, deadline] {
+                return owner->writer->abort_segment(old, deadline);
+            });
+            if (!aborted.ok()) {
+                return aborted.status();
+            }
+        } else {
+            auto aborted = abort_unopened(old, options.volume);
+            if (!aborted.ok()) {
+                return aborted.status();
+            }
+        }
+        (void)retire_segment(old);
+        {
+            std::lock_guard<std::mutex> slots(segments);
+            retained.reset();
+            std::atomic_store(&output->segment, next);
+            successor.reset();
+            options.manifest.segment_id = next->metadata.segment_id();
+            ++options.manifest.segment_sequence;
+            segment_started_at = successor_started_at;
+            data_work = 0;
+            data_settled = false;
+            data_handed_off = false;
+            empty_settled = false;
+            current_finalized = false;
+            rotation_seal_attempted = false;
+        }
+        {
+            std::lock_guard<std::mutex> serial(output->mutex);
+            output->rotating = false;
+        }
+        output->wake();
+        return Status(
+            writer_failure != StatusCode::Ok ? writer_failure : StatusCode::DataLoss,
+            "polluted rotation segment");
+    }
+
     std::shared_ptr<RotatedSegment> retired;
     std::optional<data::SealedSegment> handoff;
     if (facts.accepted != 0) {
@@ -309,15 +643,12 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
             }
         }
         const auto work = data_work.load();
-        if (facts.unknown != 0 || facts.written == 0) {
-            return Status(StatusCode::DataLoss, {});
-        }
         retired->segment = old;
         retired->work_id = work;
         std::optional<storage::SegmentSealResult> seal;
         rotation_seal_attempted = true;
         auto sealed = output->execute(output, [owner = output, old, deadline, &seal] {
-            auto result = owner->writer->seal(old, deadline);
+            auto result = owner->writer->seal(old, deadline, RODAQ_SEAL_REASON_ROTATION);
             if (!result.ok()) {
                 return Result<void>(result.status());
             }
@@ -332,12 +663,23 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
         if (!built.ok()) {
             return built.status();
         }
+        (void)retire_segment(old);
         handoff.emplace(std::move(built.value()));
     } else {
-        auto aborted = abort_unopened(old, options.volume);
-        if (!aborted.ok()) {
-            return aborted.status();
+        if (output->writer && output->writer->is_active(*old)) {
+            auto aborted = output->execute(output, [owner = output, old, deadline] {
+                return owner->writer->abort_segment(old, deadline);
+            });
+            if (!aborted.ok()) {
+                return aborted.status();
+            }
+        } else {
+            auto aborted = abort_unopened(old, options.volume);
+            if (!aborted.ok()) {
+                return aborted.status();
+            }
         }
+        (void)retire_segment(old);
     }
     {
         std::lock_guard<std::mutex> slots(segments);
@@ -351,6 +693,7 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
         data_settled = false;
         data_handed_off = false;
         empty_settled = false;
+        current_finalized = false;
         rotation_seal_attempted = false;
     }
     {

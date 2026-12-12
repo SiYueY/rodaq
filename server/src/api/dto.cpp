@@ -22,6 +22,37 @@ nlohmann::json observed_count(bool observed, std::uint64_t count) {
     return observed ? nlohmann::json(count) : nlohmann::json(nullptr);
 }
 
+nlohmann::json output_summary_json(const std::optional<OutputSummary>& summary) {
+    if (!summary) {
+        return nullptr;
+    }
+    return nlohmann::json{
+        {"unit_name", summary->unit_name},
+        {"output_units", summary->output_units},
+        {"policy_unused", summary->policy_unused},
+        {"output_failures", summary->output_failures}};
+}
+
+nlohmann::json current_output_json(const std::optional<SegmentOutputSnapshot>& output) {
+    if (!output) {
+        return nullptr;
+    }
+    return nlohmann::json{
+        {"segment_id", std::to_string(output->segment_id)},
+        {"unit_name", output->output.unit_name},
+        {"output_units", output->output.output_units},
+        {"policy_unused", output->output.policy_unused},
+        {"output_failures", output->output.output_failures},
+        {"buffered_bytes", output->buffered_bytes},
+        {"file_bytes", output->file_bytes},
+        {"seal_reserve_bytes", output->seal_reserve_bytes},
+        {"file_count", output->file_count},
+        {"dir_count", output->dir_count},
+        {"seal_ready", output->seal_ready},
+        {"has_output_data", output->has_output_data},
+        {"first_failure_status", static_cast<int>(output->first_failure_status)}};
+}
+
 nlohmann::json progress_time(const std::optional<WallTime>& time) {
     return time ? nlohmann::json(format_rfc3339_utc(*time)) : nlohmann::json(nullptr);
 }
@@ -423,7 +454,11 @@ nlohmann::json serialize_task_runtime(const TaskRuntimeSnapshot& runtime) {
         const auto accepted = pipe.facts ? pipe.facts->accepted_records : 0u;
         const auto queued_rec = pipe.facts ? pipe.facts->queued_records : 0u;
         const auto queued_bytes = pipe.facts ? pipe.facts->queued_logical_bytes : 0u;
-        const auto unsettled = pipe.facts ? pipe.facts->unsettled_records : 0u;
+        const auto pending = pipe.facts ? pipe.facts->pending_records : 0u;
+        const auto consumed = pipe.facts ? pipe.facts->consumed_records : 0u;
+        const auto known_unconsumed = pipe.facts ? pipe.facts->known_unconsumed_records : 0u;
+        const auto unknown = pipe.facts ? pipe.facts->unknown_records : 0u;
+        const auto committed_data_count = pipe.facts ? pipe.facts->committed_data_count : 0u;
         const auto commit_items = pipe.facts ? pipe.facts->commit_items : 0u;
         nlohmann::json instance_id = (pipe.facts && !pipe.facts->instance_id.empty())
                                          ? nlohmann::json(pipe.facts->instance_id)
@@ -458,11 +493,24 @@ nlohmann::json serialize_task_runtime(const TaskRuntimeSnapshot& runtime) {
                 pipe.facts && pipe.facts->queue_oldest_age
                     ? nlohmann::json(to_non_negative_ms(*pipe.facts->queue_oldest_age))
                     : nlohmann::json(nullptr)}}},
+             {"settlement",
+              {{"consumed_records", observed_count(pipe.facts.has_value(), consumed)},
+               {"known_unconsumed_records",
+                observed_count(pipe.facts.has_value(), known_unconsumed)},
+               {"unknown_records", observed_count(pipe.facts.has_value(), unknown)},
+               {"pending_records", observed_count(pipe.facts.has_value(), pending)},
+               {"committed_data_count",
+                observed_count(pipe.facts.has_value(), committed_data_count)}}},
+             {"output",
+              {{"current",
+                current_output_json(pipe.facts ? pipe.facts->current_output : std::nullopt)},
+               {"ended",
+                output_summary_json(pipe.facts ? pipe.facts->ended_output : std::nullopt)}}},
              {"writer",
               {{"logical_bytes_per_second",
                 observed_rate(
-                    pipe.facts ? pipe.facts->writer_logical_bytes_per_second : std::nullopt)},
-               {"pending_records", observed_count(pipe.facts.has_value(), unsettled)},
+                    pipe.facts ? pipe.facts->consumed_logical_bytes_per_second : std::nullopt)},
+               {"pending_records", observed_count(pipe.facts.has_value(), pending)},
                {"last_progress_at",
                 progress_time(pipe.facts ? pipe.facts->writer_last_progress_at : std::nullopt)}}},
              {"storage",

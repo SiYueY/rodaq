@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -17,19 +18,33 @@ namespace rodaq::pipeline {
 
 struct WriterProgress {
     bool available{false};
-    std::uint64_t written_logical_bytes{0};
+    std::uint64_t consumed_logical_bytes{0};
     std::uint64_t physical_bytes{0};
     bool physical_observed{false};
     std::optional<WallTime> writer_last_progress;
     std::optional<WallTime> storage_last_progress;
+    // Latest valid Storage output snapshot. Never fabricated from Core counts.
+    std::optional<OutputSummary> current_output;
+};
+
+struct UnsegmentedDiscard {
+    std::uint64_t records{0};
+    std::uint64_t bytes{0};
+    std::uint32_t controls{0};
 };
 
 struct WriterStep {
     StatusCode failure{StatusCode::Ok};
-    std::uint32_t written{0};
-    std::uint32_t known_failed{0};
+    std::uint32_t consumed{0};
+    std::uint32_t known_unconsumed{0};
     std::uint32_t unknown{0};
     bool control_processed{false};
+    // The Segment reached a hard Writer envelope with input still queued.
+    bool segment_full{false};
+    // Storage accepted a legal domain boundary. Any untouched suffix remains
+    // owned by this Writer as pending tail and must be consumed first after the
+    // current Segment is handed off.
+    bool legal_boundary{false};
     std::optional<QueueItemKind> next_kind;
 };
 
@@ -46,7 +61,6 @@ public:
 
     // Prepares an immutable Descriptor in Storage without requiring an open Segment.
     Result<void> prepare_descriptor(DescriptorRef descriptor, plugin::Deadline deadline);
-    // Overload kept for direct segment-scoped tests (registers in SegmentMetadata too).
     Result<void> prepare_descriptor(
         std::shared_ptr<RecordingSegment> segment, DescriptorRef descriptor,
         plugin::Deadline deadline);
@@ -54,13 +68,41 @@ public:
     // Processes one ordered control item if head is non-Record (works without a Segment).
     Result<bool> process_head_control(RecordQueue& queue);
 
+    // Idempotent lazy open for Writer-lane work that must reach Storage before
+    // the first Record (a BEGIN boundary in E05 uses the same path).
+    Result<void> ensure_opened(
+        std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
+    Result<void> request_soft_cut(plugin::Deadline deadline);
+
+    bool is_active(const RecordingSegment& segment) const noexcept {
+        return active_ != nullptr && active_.get() == &segment;
+    }
+
+    bool has_pending_tail() const noexcept { return pending_tail_.load(std::memory_order_acquire); }
+
+    // Aborts the active Segment, discards its staging tree and settles the
+    // coarse reservation. Must run on the Writer lane after admission closes.
+    Result<void> abort_segment(
+        std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
+
+    // Terminates queued work without any writable Segment: pending tail and
+    // queued Records become KnownUnconsumed; controls receive `reason`.
+    Result<UnsegmentedDiscard> discard_unsegmented(
+        RecordQueue& queue, StatusCode reason, std::size_t max_records_per_pop);
+    // Settles a retained legal-boundary tail as KnownUnconsumed before an abort.
+    Result<UnsegmentedDiscard> discard_pending_tail();
+
     Result<WriterStep> write_available(
         RecordQueue& queue, std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline,
         std::size_t max_records_override = 0);
+    // Storage output facts are the only asynchronous output-failure source.
+    Result<void> check_output_health(RecordingSegment& segment);
     Result<storage::SegmentSealResult> seal(
-        std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
+        std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline,
+        storage::SealReason reason = RODAQ_SEAL_REASON_ROTATION);
     Result<void> quiesce(plugin::Deadline deadline);
     WriterProgress progress() const;
+    StatusCode failure() const noexcept { return failure_.load(std::memory_order_acquire); }
 
 private:
     PipelineWriter(
@@ -73,7 +115,12 @@ private:
     void observe_physical_progress(std::uint64_t segment_id, std::uint64_t bytes);
     void fail(StatusCode failure) noexcept;
     Result<void> settle(
-        RecordingSegment& segment, WriterStep& progress, std::uint32_t prefix, bool unknown);
+        RecordingSegment& segment, WriterStep& step, std::size_t count, RecordSettlementKind kind);
+    Result<void> prepare_descriptor_impl(
+        DescriptorRef descriptor, plugin::Deadline deadline, bool allow_after_fence);
+    Result<void> record_output(RecordingSegment& segment, const storage::OutputFacts& facts);
+    Result<void> sample_output_once(RecordingSegment& segment, bool final);
+    void set_pending_tail() noexcept;
 
     storage::Handle storage_;
     const storage::PrepareConfig envelope_;
@@ -85,9 +132,11 @@ private:
     std::shared_ptr<RecordingSegment> active_;
     std::vector<DescriptorRef> catalog_;
     std::uint32_t catalog_capacity_{0};
-    StatusCode failure_{StatusCode::Ok};
+    std::atomic<StatusCode> failure_{StatusCode::Ok};
+    bool health_failed_{false};
     bool seal_attempted_{false};
     bool quiescent_{false};
+    std::atomic<bool> pending_tail_{false};
     mutable std::mutex progress_mutex_;
     WriterProgress progress_;
     std::uint64_t observed_segment_{0};

@@ -21,36 +21,13 @@ struct SegmentCapacitySnapshot {
     std::uint64_t actual_bytes{0};
     std::uint64_t input_bytes{0};
     std::uint64_t records{0};
-    std::uint32_t candidates{0};
     bool writable{false};
     bool sealed{false};
     StatusCode admission_failure{StatusCode::Ok};
 };
 
-class RecordingSegment;
-
-// RAII pre-admission candidate guard ensuring closed segments wait for every
-// in-flight candidate to settle before sealing.
-class RecordCandidate {
-public:
-    RecordCandidate(const RecordCandidate&) = delete;
-    RecordCandidate& operator=(const RecordCandidate&) = delete;
-    RecordCandidate(RecordCandidate&& other) noexcept;
-    RecordCandidate& operator=(RecordCandidate&&) = delete;
-    ~RecordCandidate() noexcept;
-
-    Result<void> transfer();
-
-private:
-    friend class RecordingSegment;
-    RecordCandidate(std::shared_ptr<RecordingSegment> owner, std::uint64_t input_bytes) noexcept;
-    std::shared_ptr<RecordingSegment> owner_;
-    std::uint64_t input_bytes_{0};
-};
-
-// Owns one Segment's coarse VolumeReservation + SegmentMetadata.
-// Replaces per-record CapacityModel expansion with coarse SegmentReservation,
-// actual physical size observation, and Volume watermark enforcement.
+// Owns one Segment's coarse VolumeReservation + SegmentMetadata. The Writer
+// acquires this owner lazily, before Storage sees a physical staging tree.
 class RecordingSegment : public std::enable_shared_from_this<RecordingSegment> {
 public:
     static Result<std::shared_ptr<RecordingSegment>> prepare(
@@ -59,8 +36,7 @@ public:
         data::VolumeCapacity& volume, std::uint64_t reservation_bytes,
         std::uint64_t now_monotonic_ns);
 
-    Result<RecordCandidate> reserve_record(
-        std::uint64_t logical_bytes, std::uint64_t now_monotonic_ns);
+    // Writer-side hard-limit accounting for an already attributed input.
     Result<void> attribute_input(std::uint64_t logical_bytes);
     Result<void> observe_usage(const storage::SegmentUsage& usage);
     void mark_effects_possible() noexcept;
@@ -77,7 +53,6 @@ public:
     const data::VolumeId volume_id;
 
 private:
-    friend class RecordCandidate;
     RecordingSegment(
         SegmentMetadata facts, storage::PrepareConfig envelope, std::uint64_t manifest_reserve,
         data::VolumeReservation reservation, std::uint64_t reserved_bytes, InstanceId instance,

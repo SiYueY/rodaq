@@ -54,6 +54,19 @@ struct StreamRuntimeSnapshot {
     std::optional<StreamRuntimeFacts> facts;
 };
 
+struct SegmentOutputSnapshot {
+    std::uint64_t segment_id{0};
+    OutputSummary output;
+    std::uint64_t buffered_bytes{0};
+    std::uint64_t file_bytes{0};
+    std::uint64_t seal_reserve_bytes{0};
+    std::uint32_t file_count{0};
+    std::uint32_t dir_count{0};
+    bool seal_ready{false};
+    bool has_output_data{false};
+    StatusCode first_failure_status{StatusCode::Ok};
+};
+
 struct PipelineRuntimeFacts {
     std::string instance_id;
     ControlGeneration control_generation{0};
@@ -64,17 +77,17 @@ struct PipelineRuntimeFacts {
     bool transport_ready{false};
     bool acquisition_terminal_failure{false};
     std::uint64_t accepted_records{0};
-    std::uint64_t written_records{0};
-    std::uint64_t known_failed_records{0};
-    std::uint64_t persistence_unknown_records{0};
-    std::uint64_t unsettled_records{0};
+    std::uint64_t consumed_records{0};
+    std::uint64_t known_unconsumed_records{0};
+    std::uint64_t unknown_records{0};
+    std::uint64_t pending_records{0};
     std::uint64_t queued_records{0};
     std::uint64_t queued_logical_bytes{0};
     std::uint32_t commit_items{0};
     std::uint64_t queue_high_water_records{0};
     std::uint64_t queue_high_water_bytes{0};
     std::optional<std::chrono::nanoseconds> queue_oldest_age;
-    std::uint64_t written_logical_bytes{0};
+    std::uint64_t consumed_logical_bytes{0};
     bool writer_progress_observed{false};
     std::uint64_t storage_physical_bytes{0};
     bool storage_physical_observed{false};
@@ -86,9 +99,12 @@ struct PipelineRuntimeFacts {
     std::optional<WallTime> commit_last_progress_at;
     std::optional<DataId> last_committed_data_id;
     std::optional<std::chrono::nanoseconds> commit_lag;
-    std::optional<double> writer_logical_bytes_per_second;
+    std::optional<double> consumed_logical_bytes_per_second;
     std::optional<double> storage_physical_bytes_per_second;
     std::optional<double> durable_bytes_per_second;
+    std::optional<SegmentOutputSnapshot> current_output;
+    std::optional<OutputSummary> ended_output;
+    std::uint64_t committed_data_count{0};
     DataImpact data_impact{DataImpact::None};
 };
 

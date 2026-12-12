@@ -673,15 +673,26 @@ TEST(RuntimeDtoTest, ProjectsActualStageFactsAndPreservesUnknown) {
     facts.queued_records = 0;
     facts.queue_high_water_records = 12;
     facts.queue_high_water_bytes = 8192;
-    facts.writer_logical_bytes_per_second = 3.0;
+    facts.consumed_logical_bytes_per_second = 3.0;
     facts.storage_physical_bytes_per_second = 5.0;
     facts.durable_bytes_per_second = 7.0;
     facts.pending_commit_bytes = 99;
+    facts.accepted_records = 10;
+    facts.consumed_records = 7;
+    facts.known_unconsumed_records = 1;
+    facts.unknown_records = 1;
+    facts.pending_records = 1;
+    facts.committed_data_count = 2;
     runtime.pipelines.push_back(row);
     const auto dto = serialize_task_runtime(runtime)["pipelines"][0];
     EXPECT_EQ(dto["queue"]["records"], 0);
     EXPECT_EQ(dto["queue"]["high_watermark_records"], 12);
     EXPECT_EQ(dto["writer"]["logical_bytes_per_second"], 3.0);
+    EXPECT_EQ(dto["settlement"]["consumed_records"], 7);
+    EXPECT_EQ(dto["settlement"]["known_unconsumed_records"], 1);
+    EXPECT_EQ(dto["settlement"]["unknown_records"], 1);
+    EXPECT_EQ(dto["settlement"]["pending_records"], 1);
+    EXPECT_EQ(dto["settlement"]["committed_data_count"], 2);
     EXPECT_EQ(dto["storage"]["physical_bytes_per_second"], 5.0);
     EXPECT_TRUE(dto["storage"]["pending_bytes"].is_null());
     EXPECT_EQ(dto["commit"]["durable_bytes_per_second"], 7.0);
@@ -693,9 +704,12 @@ TEST(RuntimeDtoTest, ProjectsActualStageFactsAndPreservesUnknown) {
     EXPECT_TRUE(missing["queue"]["high_watermark_records"].is_null());
     EXPECT_TRUE(missing["queue"]["records"].is_null());
     EXPECT_TRUE(missing["writer"]["pending_records"].is_null());
+    EXPECT_TRUE(missing["settlement"]["consumed_records"].is_null());
+    EXPECT_TRUE(missing["output"]["current"].is_null());
+    EXPECT_TRUE(missing["output"]["ended"].is_null());
     EXPECT_TRUE(missing["commit"]["pending_bytes"].is_null());
     runtime.pipelines[0].facts.emplace();
-    runtime.pipelines[0].facts->writer_logical_bytes_per_second = 0.0;
+    runtime.pipelines[0].facts->consumed_logical_bytes_per_second = 0.0;
     EXPECT_EQ(
         serialize_task_runtime(runtime)["pipelines"][0]["writer"]["logical_bytes_per_second"], 0.0);
 }

@@ -188,6 +188,7 @@ protected:
         opts.volume = volume_;
         opts.capacity = capacity_;
         opts.receive_clock = &test_clock;
+        opts.capacity_clock = &test_clock;
         return opts;
     }
 
@@ -335,7 +336,7 @@ TEST_F(PipelineControllerTest, UnverifiedClosingTimelineBlocksStartUntilComplete
     EXPECT_EQ(
         service->start(id, {"unsafe-start"}, {true, 3}).status().code(), StatusCode::Unavailable);
     const auto reset = service->reset(id, {"reset"}, {true, 3});
-    ASSERT_TRUE(reset.ok());
+    ASSERT_TRUE(reset.ok()) << reset.status().message();
     ASSERT_TRUE(wait_until(
         [&] { return service->get_operation(id, reset.value()).value().terminal_at.has_value(); }));
     EXPECT_EQ(
@@ -359,12 +360,7 @@ TEST_F(PipelineControllerTest, FailedSamplingRetainsPreviousRuntimeAndMarksStale
     clock_failed.store(false);
     auto options = make_options(7, 1);
     const auto definition = options.definition;
-    options.receive_clock = []() -> rodaq::Result<rodaq::time::ClockSample> {
-        if (clock_failed.load()) {
-            throw std::runtime_error("injected sample failure");
-        }
-        return test_clock();
-    };
+    options.receive_clock = &test_clock;
     auto created = pipeline::PipelineController::create(std::move(options));
     ASSERT_TRUE(created.ok());
     auto controller = std::move(created.value());
@@ -411,11 +407,12 @@ TEST_F(PipelineControllerTest, FailedSamplingRetainsPreviousRuntimeAndMarksStale
     ASSERT_TRUE(first.value()->runtime.pipelines[0].facts);
     const auto accepted = first.value()->runtime.pipelines[0].facts->accepted_records;
     EXPECT_EQ(accepted, cut.value().gate.accepted_records);
-    EXPECT_EQ(first.value()->runtime.pipelines[0].facts->unsettled_records, accepted);
+    EXPECT_EQ(first.value()->runtime.pipelines[0].facts->pending_records, accepted);
     EXPECT_GE(accepted, 2U);
-    clock_failed.store(true);
+    const std::function<void()> fail_clock = [] { throw std::runtime_error("sample failure"); };
+    clock_hook = &fail_clock;
     auto stale = rodaq::task::make_task_publication(entry, config, 2, first.value().get());
-    clock_failed.store(false);
+    clock_hook = nullptr;
     ASSERT_TRUE(stale.ok());
     EXPECT_EQ(stale.value()->runtime.freshness, rodaq::SnapshotFreshness::Stale);
     EXPECT_EQ(stale.value()->runtime.pipelines[0].facts->accepted_records, accepted);
@@ -424,7 +421,8 @@ TEST_F(PipelineControllerTest, FailedSamplingRetainsPreviousRuntimeAndMarksStale
         first.value()->runtime.pipelines[0].facts->queue_high_water_records);
     EXPECT_GE(stale.value()->runtime.age, first.value()->runtime.age);
     auto drained = controller->drain(soon());
-    ASSERT_TRUE(drained.ok());
+    ASSERT_TRUE(drained.ok()) << static_cast<int>(drained.status().code()) << " "
+                              << drained.status().message();
     ASSERT_TRUE(drained.value());
     const auto work = drained.value()->work_id;
     ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
@@ -508,7 +506,7 @@ TEST_F(PipelineControllerTest, ConfigureWaitsForOldDeletionAndTimeoutCannotPubli
         auto runtime = composition->tasks().get_runtime_snapshot(id);
         return runtime.ok() && !runtime.value().pipelines.empty() &&
                runtime.value().pipelines[0].facts &&
-               runtime.value().pipelines[0].facts->written_records >= 4;
+               runtime.value().pipelines[0].facts->consumed_records >= 4;
     }));
     const auto start_result = composition->tasks().get_operation(id, start.value());
     EXPECT_EQ(start_result.value().state, rodaq::OperationState::Succeeded)
@@ -593,7 +591,8 @@ TEST_F(PipelineControllerTest, FullPrepareOpenRotateDrainCommitAndCleanupLifecyc
 
     // Wait for records to be accepted, then rotate to segment 8.
     const auto until = std::chrono::steady_clock::now() + 2s;
-    while (controller->snapshot().value().gate.accepted_records < 2 &&
+    while ((controller->snapshot().value().gate.accepted_records < 2 ||
+            controller->snapshot().value().segment_id != 7U) &&
            std::chrono::steady_clock::now() < until) {
         std::this_thread::sleep_for(2ms);
     }
@@ -635,7 +634,8 @@ TEST_F(PipelineControllerTest, FullPrepareOpenRotateDrainCommitAndCleanupLifecyc
     ASSERT_GE(controller->snapshot().value().gate.accepted_records, accepted_before_successor + 2);
     ASSERT_TRUE(controller->close_admission(7).ok());
     auto drained = controller->drain(soon());
-    ASSERT_TRUE(drained.ok()) << drained.status().message();
+    ASSERT_TRUE(drained.ok()) << static_cast<int>(drained.status().code()) << " "
+                              << drained.status().message();
     ASSERT_TRUE(drained.value().has_value());
     const auto drained_work = drained.value()->work_id;
     EXPECT_EQ(drained.value()->segment_id, 8ULL);
@@ -693,33 +693,27 @@ TEST_F(PipelineControllerTest, TaskStopReportsImpactWhenWrittenSegmentCannotSeal
         }
         return predicate();
     };
-    EXPECT_TRUE(wait_until([&] { return controller->snapshot().value().records.written >= 2; }));
+    EXPECT_TRUE(wait_until([&] { return controller->snapshot().value().records.consumed >= 2; }));
 
     auto stop = service->stop(id, {"stop"}, {true, 2});
     ASSERT_TRUE(stop.ok());
     const auto terminal = wait_terminal(stop.value());
     const auto facts = controller->snapshot().value();
-    EXPECT_EQ(terminal.state, rodaq::OperationState::Failed);
+    EXPECT_EQ(terminal.state, rodaq::OperationState::PartiallySucceeded);
     EXPECT_NE(terminal.status_code, StatusCode::Ok);
-    EXPECT_EQ(terminal.data_impact, rodaq::DataImpact::PersistenceUnknown);
-    EXPECT_EQ(service->get_task(id).value().data_impact, rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_EQ(terminal.data_impact, rodaq::DataImpact::OutputFailure);
+    EXPECT_EQ(service->get_task(id).value().data_impact, rodaq::DataImpact::OutputFailure);
     EXPECT_EQ(
-        service->get_runtime_snapshot(id).value().data_impact,
-        rodaq::DataImpact::PersistenceUnknown);
-    EXPECT_GT(facts.records.written, 0U);
-    EXPECT_EQ(facts.records.accepted, facts.records.written);
-    EXPECT_FALSE(facts.quiescence.settled);
+        service->get_runtime_snapshot(id).value().data_impact, rodaq::DataImpact::OutputFailure);
+    EXPECT_GT(facts.records.consumed, 0U);
+    EXPECT_EQ(facts.records.accepted, facts.records.consumed);
+    EXPECT_TRUE(facts.quiescence.settled);
     EXPECT_EQ(catalog_->snapshot().visible, 0U);
-
-    // Failed Seal retains the staging owner; only the isolated test may
-    // remove it after both plugins are actually closed and acknowledge proof.
     EXPECT_TRUE(facts.quiescence.storage_closed);
     EXPECT_TRUE(facts.quiescence.source_quiesced);
-    ASSERT_NE(facts.data_work_id, 0U);
-    fs::remove_all(volume_->data_directory() / "7.tmp");
-    ASSERT_TRUE(controller->acknowledge_deleted(facts.data_work_id, 7).ok());
+    EXPECT_EQ(facts.data_work_id, 0U);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
     ASSERT_TRUE(controller->cleanup(soon()).ok());
-    EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
 }
 
 TEST_F(PipelineControllerTest, TaskStopSettlesBothSegmentsAfterInterruptedRotation) {
@@ -765,7 +759,7 @@ TEST_F(PipelineControllerTest, TaskStopSettlesBothSegmentsAfterInterruptedRotati
         }
         return predicate();
     };
-    EXPECT_TRUE(wait_until([&] { return controller->snapshot().value().records.written >= 2; }));
+    EXPECT_TRUE(wait_until([&] { return controller->snapshot().value().records.consumed >= 2; }));
 
     // Block the actual Writer lane after successor descriptor preparation, before
     // the Segment cut. A producer schedules the pump behind the blocker. The
@@ -802,13 +796,13 @@ TEST_F(PipelineControllerTest, TaskStopSettlesBothSegmentsAfterInterruptedRotati
     const auto facts = controller->snapshot().value();
     EXPECT_EQ(terminal.state, rodaq::OperationState::Succeeded)
         << "Stop status=" << static_cast<int>(terminal.status_code)
-        << " accepted=" << facts.records.accepted << " written=" << facts.records.written
+        << " accepted=" << facts.records.accepted << " consumed=" << facts.records.consumed
         << " queued=" << facts.queue.queued_records;
     EXPECT_EQ(terminal.status_code, StatusCode::Ok);
     EXPECT_EQ(terminal.data_impact, rodaq::DataImpact::None);
     EXPECT_TRUE(facts.quiescence.settled);
-    EXPECT_EQ(facts.records.accepted, facts.records.written);
-    EXPECT_EQ(facts.records.known_failed, 0ULL);
+    EXPECT_EQ(facts.records.accepted, facts.records.consumed);
+    EXPECT_EQ(facts.records.known_unconsumed, 0ULL);
     EXPECT_EQ(facts.records.unknown, 0ULL);
     EXPECT_EQ(catalog_->snapshot().visible, 2U);
     std::uint64_t persisted = 0;
@@ -866,14 +860,16 @@ TEST_F(PipelineControllerTest, GenericAcquisitionThroughMcapAndDataCommit) {
     auth.opened_monotonic = prepared.value().prepared_monotonic;
     ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
     const auto until = std::chrono::steady_clock::now() + 2s;
-    while (controller->snapshot().value().gate.accepted_records < 2 &&
+    while ((controller->snapshot().value().gate.accepted_records < 2 ||
+            controller->snapshot().value().segment_id != 7U) &&
            std::chrono::steady_clock::now() < until) {
         std::this_thread::sleep_for(2ms);
     }
     ASSERT_GE(controller->snapshot().value().gate.accepted_records, 2ULL);
     ASSERT_TRUE(controller->close_admission(7).ok());
     auto drained = controller->drain(soon());
-    ASSERT_TRUE(drained.ok()) << drained.status().message();
+    ASSERT_TRUE(drained.ok()) << static_cast<int>(drained.status().code()) << " "
+                              << drained.status().message();
     ASSERT_TRUE(drained.value());
     const auto work = drained.value()->work_id;
     const auto physical = drained.value()->files.total_physical_bytes;
@@ -939,14 +935,11 @@ TEST_F(PipelineControllerTest, StorageUnknownFailurePreventsNormalDataCommit) {
     // Storage Unknown failure refuses normal commit and returns DataLoss.
     EXPECT_EQ(drained.status().code(), StatusCode::DataLoss);
     EXPECT_EQ(catalog_->snapshot().visible, 0U);
-    const auto work_id = controller->snapshot().value().data_work_id;
-    ASSERT_NE(work_id, 0ULL);
-    // First cleanup closes acquisition + storage; data_work keeps it unsettled until staging
-    // is removed and acknowledged.
-    EXPECT_EQ(controller->cleanup(soon()).status().code(), StatusCode::InvalidState);
-    std::error_code ec;
-    fs::remove_all(volume_->data_directory() / "11.tmp", ec);
-    ASSERT_TRUE(controller->acknowledge_deleted(work_id, 11).ok());
+    const auto facts = controller->snapshot().value();
+    EXPECT_EQ(facts.data_work_id, 0U);
+    EXPECT_GT(facts.records.unknown, 0U);
+    EXPECT_EQ(facts.records.unknown + facts.records.known_unconsumed, facts.gate.accepted_records);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "11.tmp"));
     ASSERT_TRUE(controller->cleanup(soon()).ok());
     EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
 }
@@ -1069,4 +1062,463 @@ TEST_F(PipelineControllerTest, TaskCloseTimeoutRetainsQueuedPipelineOwnership) {
         EXPECT_EQ(wait_terminal(retry.value()).status_code, StatusCode::DeadlineExceeded);
         EXPECT_EQ(children->snapshot().queued, std::min(child_capacity, 2U));
     }
+}
+
+TEST_F(PipelineControllerTest, LazySegmentReservationWaitsForFirstAcceptedRecord) {
+    auto created = pipeline::PipelineController::create(make_options(7, 1));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    EXPECT_EQ(controller->snapshot().value().segment_id, 0U);
+
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] {
+        const auto snap = controller->snapshot();
+        return snap.ok() && capacity_->snapshot().segment_slots == 1 &&
+               snap.value().segment_id == 7ULL && fs::exists(volume_->data_directory() / "7.tmp");
+    }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    ASSERT_TRUE(drained.ok());
+    ASSERT_TRUE(drained.value());
+    const auto work = drained.value()->work_id;
+    drained.value()->on_committed = [controller](const rodaq::DataSummary& summary) {
+        controller->observe_committed(summary);
+    };
+    ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
+    ASSERT_TRUE(controller->acknowledge_data(work, 7).ok());
+    EXPECT_EQ(controller->snapshot().value().committed_data_count, 1U);
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+    EXPECT_TRUE(catalog_->get(rodaq::DataId{7}).ok());
+}
+
+TEST_F(PipelineControllerTest, ReservationFailureSettlesAcceptedInputAsKnownUnconsumed) {
+    auto options = make_options(13, 1);
+    auto limited = data::VolumeCapacity::create(
+        {500000, 1000, 100, 100000000000ULL, 16, 1, 32, 200, 400, 1000});
+    ASSERT_TRUE(limited.ok());
+    auto probe = limited.value().begin_space_sample(100);
+    ASSERT_TRUE(probe.ok());
+    ASSERT_TRUE(limited.value().finish_space_sample(probe.value(), 10000000, 100).ok());
+    auto limited_capacity = std::make_shared<data::VolumeCapacity>(std::move(limited.value()));
+    options.capacity = limited_capacity;
+
+    auto created = pipeline::PipelineController::create(std::move(options));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    EXPECT_EQ(limited_capacity->snapshot().segment_slots, 0U);
+
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] {
+        const auto snap = controller->snapshot();
+        return snap.ok() && snap.value().gate.accepted_records != 0 &&
+               snap.value().failure != StatusCode::Ok;
+    }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    EXPECT_EQ(drained.status().code(), StatusCode::ResourceExhausted);
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().segment_id, 0U);
+    EXPECT_EQ(facts.value().records.consumed, 0U);
+    EXPECT_EQ(facts.value().records.unknown, 0U);
+    EXPECT_EQ(facts.value().records.known_unconsumed, facts.value().gate.accepted_records);
+    EXPECT_EQ(limited_capacity->snapshot().segment_slots, 0U);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "13.tmp"));
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+}
+
+TEST_F(PipelineControllerTest, OutputFailureDoesNotRollbackConsumedInputAndOldDataSurvives) {
+    {
+        auto created = pipeline::PipelineController::create(make_options(11, 1));
+        ASSERT_TRUE(created.ok());
+        auto controller = std::move(created.value());
+        auto prepared = controller->prepare(soon());
+        ASSERT_TRUE(prepared.ok());
+        pipeline::OpenAuthorization auth;
+        auth.task_id = rodaq::test::manifest_identity().task_id;
+        auth.pipeline_id = 1;
+        auth.instance_id = prepared.value().instance_id;
+        auth.control_generation = 7;
+        auth.prepared_monotonic = prepared.value().prepared_monotonic;
+        auth.opened_monotonic = prepared.value().prepared_monotonic;
+        ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+        ASSERT_TRUE(
+            wait_until([&] { return controller->snapshot().value().records.consumed >= 2; }));
+        ASSERT_TRUE(controller->close_admission(7).ok());
+        auto drained = controller->drain(soon());
+        ASSERT_TRUE(drained.ok());
+        ASSERT_TRUE(drained.value());
+        const auto work = drained.value()->work_id;
+        ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
+        ASSERT_TRUE(controller->acknowledge_data(work, 11).ok());
+        ASSERT_TRUE(controller->cleanup(soon()).ok());
+    }
+    ASSERT_EQ(catalog_->snapshot().visible, 1U);
+    const auto old = catalog_->get(rodaq::DataId{11});
+    ASSERT_TRUE(old.ok());
+
+    auto options = make_options(
+        12, 2, R"({"mode":"output_failure_after","output_cap":90,"fail_after_records":100})",
+        R"({"streams":["first","second"],"period_us":200,"payload_bytes":4})");
+    options.envelope.max_batch_records = 10;
+    auto created = pipeline::PipelineController::create(std::move(options));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 2;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] {
+        const auto snap = controller->snapshot();
+        return snap.ok() && snap.value().records.consumed >= 100 &&
+               snap.value().failure != StatusCode::Ok;
+    }));
+    const auto observed = controller->snapshot();
+    ASSERT_TRUE(observed.ok());
+    const auto consumed = observed.value().records.consumed;
+    EXPECT_GE(consumed, 100U);
+    ASSERT_TRUE(observed.value().current_output);
+    EXPECT_EQ(observed.value().current_output->output_units, 90U);
+    EXPECT_EQ(observed.value().current_output->output_failures, 1U);
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    EXPECT_FALSE(drained.ok());
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().records.consumed, consumed);
+    EXPECT_GE(facts.value().records.consumed, 100U);
+    EXPECT_EQ(facts.value().records.unknown, 0U);
+    EXPECT_EQ(
+        facts.value().records.accepted,
+        facts.value().records.consumed + facts.value().records.known_unconsumed);
+    EXPECT_TRUE(facts.value().ended_output);
+    EXPECT_EQ(facts.value().ended_output->output_failures, 1U);
+    EXPECT_EQ(catalog_->snapshot().visible, 1U);
+    EXPECT_TRUE(catalog_->get(rodaq::DataId{11}).ok());
+    EXPECT_FALSE(catalog_->get(rodaq::DataId{12}).ok());
+    EXPECT_EQ(facts.value().data_work_id, 0U);
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+}
+
+TEST_F(PipelineControllerTest, PolicyUnusedAndOutputUnitsRemainStorageFacts) {
+    auto created = pipeline::PipelineController::create(
+        make_options(17, 1, R"({"mode":"policy_unused","policy_unused":1})"));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] { return controller->snapshot().value().records.consumed >= 3; }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    ASSERT_TRUE(drained.ok());
+    ASSERT_TRUE(drained.value());
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().records.accepted, facts.value().records.consumed);
+    EXPECT_EQ(facts.value().ended_output->policy_unused, 1U);
+    EXPECT_EQ(facts.value().ended_output->output_failures, 0U);
+    EXPECT_EQ(drained.value()->manifest.output_summary.policy_unused, 1U);
+    EXPECT_EQ(
+        drained.value()->manifest.output_summary.output_units + 1U, facts.value().records.consumed);
+    const auto work = drained.value()->work_id;
+    ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
+    ASSERT_TRUE(controller->acknowledge_data(work, 17).ok());
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+}
+
+TEST_F(PipelineControllerTest, DiscardOnlySegmentClosesWithoutDataAndRetainsConsumption) {
+    auto created =
+        pipeline::PipelineController::create(make_options(18, 1, R"({"mode":"discard_all"})"));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] { return controller->snapshot().value().records.consumed >= 2; }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    ASSERT_TRUE(drained.ok());
+    EXPECT_FALSE(drained.value().has_value());
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().records.unknown, 0U);
+    EXPECT_EQ(facts.value().records.known_unconsumed, 0U);
+    EXPECT_EQ(facts.value().records.accepted, facts.value().records.consumed);
+    EXPECT_EQ(facts.value().committed_data_count, 0U);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+    EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
+}
+
+TEST_F(PipelineControllerTest, CommitBacklogBoundsNextSegmentReservation) {
+    auto options = make_options(19, 1);
+    auto limited = data::VolumeCapacity::create(
+        {10000000, 4000000, 100, 100000000000ULL, 1, 1, 32, 200, 400, 1000});
+    ASSERT_TRUE(limited.ok());
+    auto probe = limited.value().begin_space_sample(100);
+    ASSERT_TRUE(probe.ok());
+    ASSERT_TRUE(limited.value().finish_space_sample(probe.value(), 10000000, 100).ok());
+    auto limited_capacity = std::make_shared<data::VolumeCapacity>(std::move(limited.value()));
+    options.capacity = limited_capacity;
+    auto created = pipeline::PipelineController::create(std::move(options));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] { return controller->snapshot().value().records.consumed >= 2; }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    ASSERT_TRUE(drained.ok());
+    ASSERT_TRUE(drained.value());
+    // The sealed handoff retains the only Segment/commit slot until actual
+    // publication acknowledgement. A successor must not oversubscribe it.
+    EXPECT_EQ(controller->snapshot().value().data_work_id, drained.value()->work_id);
+    auto blocked = controller->rotate(20, soon());
+    EXPECT_EQ(blocked.status().code(), StatusCode::ResourceExhausted);
+    const auto work = drained.value()->work_id;
+    ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
+    ASSERT_TRUE(controller->acknowledge_data(work, 19).ok());
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+    EXPECT_TRUE(catalog_->get(rodaq::DataId{19}).ok());
+}
+
+TEST_F(PipelineControllerTest, LegalPartialTailIsConsumedBeforeLaterInputAfterRotation) {
+    auto created = pipeline::PipelineController::create(
+        make_options(22, 1, R"({"mode":"legal_partial_once","prefix":1})"));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] { return controller->snapshot().value().records.consumed >= 1; }));
+
+    auto rotated = controller->rotate(23, soon());
+    ASSERT_TRUE(rotated.ok()) << rotated.status().message();
+    ASSERT_TRUE(rotated.value());
+    EXPECT_EQ(rotated.value()->segment_id, 22U);
+    const auto old_work = rotated.value()->work_id;
+    ASSERT_TRUE(catalog_->commit(std::move(*rotated.value())).ok());
+    ASSERT_TRUE(controller->acknowledge_data(old_work, 22).ok());
+
+    // The untouched suffix from the legal boundary is now consumed on segment
+    // 23 before newly admitted records.
+    ASSERT_TRUE(wait_until([&] { return controller->snapshot().value().records.consumed >= 2; }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    ASSERT_TRUE(drained.ok()) << drained.status().message();
+    ASSERT_TRUE(drained.value());
+    EXPECT_EQ(drained.value()->segment_id, 23U);
+    const auto new_work = drained.value()->work_id;
+    ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
+    ASSERT_TRUE(controller->acknowledge_data(new_work, 23).ok());
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+    EXPECT_TRUE(catalog_->get(rodaq::DataId{22}).ok());
+    EXPECT_TRUE(catalog_->get(rodaq::DataId{23}).ok());
+}
+
+TEST_F(PipelineControllerTest, OpenFailureSettlesInputsWithoutAnyPublishedSegment) {
+    auto created =
+        pipeline::PipelineController::create(make_options(24, 1, R"({"mode":"fail_open"})"));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] {
+        const auto snap = controller->snapshot();
+        return snap.ok() && snap.value().failure != StatusCode::Ok &&
+               snap.value().gate.accepted_records != 0;
+    }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    EXPECT_FALSE(drained.ok());
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().records.consumed, 0U);
+    EXPECT_EQ(facts.value().records.unknown, 0U);
+    EXPECT_EQ(facts.value().records.known_unconsumed, facts.value().gate.accepted_records);
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "24.tmp"));
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+}
+
+TEST_F(PipelineControllerTest, IdleMaintenanceDetectsAsynchronousOutputFailure) {
+    auto created = pipeline::PipelineController::create(make_options(
+        25, 1, R"({"mode":"async_output_failure","delay_ms":20})",
+        R"({"streams":["first","second"],"period_us":500000,"payload_bytes":4})"));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] { return controller->snapshot().value().records.consumed >= 1; }));
+    EXPECT_EQ(controller->snapshot().value().failure, StatusCode::Ok);
+    ASSERT_TRUE(wait_until([&] {
+        (void)controller->maintenance();
+        std::this_thread::sleep_for(5ms);
+        return controller->snapshot().value().failure != StatusCode::Ok;
+    }));
+    const auto detected = controller->snapshot();
+    ASSERT_TRUE(detected.ok());
+    EXPECT_TRUE(detected.value().gate.control_fence);
+    ASSERT_TRUE(detected.value().current_output);
+    EXPECT_EQ(detected.value().current_output->output_failures, 1U);
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    EXPECT_FALSE(drained.ok());
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+}
+
+TEST_F(PipelineControllerTest, NextSegmentReservationFailureStillPublishesLegalPredecessor) {
+    auto options = make_options(
+        26, 1, "{}",
+        R"({"streams":["first","second"],"period_us":1000,"payload_bytes":4,"record_limit":40})");
+    options.envelope.max_segment_records = 8;
+    auto limited = data::VolumeCapacity::create(
+        {10000000, 4000000, 100, 100000000000ULL, 1, 1, 32, 200, 400, 1000});
+    ASSERT_TRUE(limited.ok());
+    auto probe = limited.value().begin_space_sample(100);
+    ASSERT_TRUE(probe.ok());
+    ASSERT_TRUE(limited.value().finish_space_sample(probe.value(), 10000000, 100).ok());
+    auto limited_capacity = std::make_shared<data::VolumeCapacity>(std::move(limited.value()));
+    options.capacity = limited_capacity;
+    auto created = pipeline::PipelineController::create(std::move(options));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth;
+    auth.task_id = rodaq::test::manifest_identity().task_id;
+    auth.pipeline_id = 1;
+    auth.instance_id = prepared.value().instance_id;
+    auth.control_generation = 7;
+    auth.prepared_monotonic = prepared.value().prepared_monotonic;
+    auth.opened_monotonic = prepared.value().prepared_monotonic;
+    ASSERT_EQ(controller->open_admission(auth), pipeline::GateOpenResult::Opened);
+    ASSERT_TRUE(wait_until([&] {
+        const auto snap = controller->snapshot();
+        return snap.ok() && snap.value().records.consumed >= 8 &&
+               snap.value().gate.accepted_records >= 20;
+    }));
+    ASSERT_TRUE(controller->close_admission(7).ok());
+
+    auto drained = controller->drain(
+        soon(), RODAQ_SEAL_REASON_STOP, [] { return rodaq::Result<std::uint64_t>(30); });
+    ASSERT_TRUE(drained.ok()) << drained.status().message();
+    ASSERT_TRUE(drained.value());
+    EXPECT_EQ(drained.value()->segment_id, 26U);
+    const auto work = drained.value()->work_id;
+    ASSERT_TRUE(catalog_->commit(std::move(*drained.value())).ok());
+    ASSERT_TRUE(controller->acknowledge_data(work, 26).ok());
+    EXPECT_TRUE(catalog_->get(rodaq::DataId{26}).ok());
+
+    auto remaining = controller->drain(
+        soon(), RODAQ_SEAL_REASON_STOP, [] { return rodaq::Result<std::uint64_t>(30); });
+    EXPECT_EQ(remaining.status().code(), StatusCode::ResourceExhausted);
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().segment_id, 0U);
+    EXPECT_EQ(facts.value().records.unknown, 0U);
+    EXPECT_EQ(
+        facts.value().records.accepted,
+        facts.value().records.consumed + facts.value().records.known_unconsumed);
+    EXPECT_EQ(catalog_->snapshot().visible, 1U);
+    EXPECT_EQ(limited_capacity->snapshot().segment_slots, 0U);
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+}
+
+TEST_F(PipelineControllerTest, IdleInstancePublishesNothingAndSettlesWithoutSegment) {
+    auto created = pipeline::PipelineController::create(
+        make_options(27, 1, "{}", R"({"mode":"silent","streams":["first","second"]})"));
+    ASSERT_TRUE(created.ok());
+    auto controller = std::move(created.value());
+    auto prepared = controller->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    ASSERT_TRUE(controller->close_admission(7).ok());
+    auto drained = controller->drain(soon());
+    ASSERT_TRUE(drained.ok());
+    EXPECT_FALSE(drained.value().has_value());
+    const auto facts = controller->snapshot();
+    ASSERT_TRUE(facts.ok());
+    EXPECT_EQ(facts.value().records.accepted, 0U);
+    EXPECT_EQ(facts.value().segment_id, 0U);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "27.tmp"));
+    ASSERT_TRUE(controller->cleanup(soon()).ok());
+    EXPECT_TRUE(controller->snapshot().value().quiescence.settled);
 }

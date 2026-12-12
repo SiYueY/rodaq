@@ -8,37 +8,6 @@
 
 namespace rodaq::pipeline {
 
-RecordCandidate::RecordCandidate(
-    std::shared_ptr<RecordingSegment> owner, std::uint64_t input_bytes) noexcept
-: owner_(std::move(owner)), input_bytes_(input_bytes) {}
-
-RecordCandidate::RecordCandidate(RecordCandidate&& other) noexcept
-: owner_(std::move(other.owner_)), input_bytes_(std::exchange(other.input_bytes_, 0)) {}
-
-RecordCandidate::~RecordCandidate() noexcept {
-    if (owner_) {
-        std::lock_guard<std::mutex> lock(owner_->mutex_);
-        --owner_->capacity_.candidates;
-    }
-}
-
-Result<void> RecordCandidate::transfer() {
-    if (!owner_) {
-        return Status(StatusCode::InvalidState, {});
-    }
-    auto owner = std::move(owner_);
-    std::lock_guard<std::mutex> lock(owner->mutex_);
-    --owner->capacity_.candidates;
-    if (!owner->capacity_.writable || owner->capacity_.admission_failure != StatusCode::Ok ||
-        owner->capacity_.records >= owner->envelope_.max_segment_records ||
-        input_bytes_ > owner->envelope_.max_segment_input_bytes - owner->capacity_.input_bytes) {
-        return Status(StatusCode::ResourceExhausted, {});
-    }
-    ++owner->capacity_.records;
-    owner->capacity_.input_bytes += input_bytes_;
-    return {};
-}
-
 RecordingSegment::RecordingSegment(
     SegmentMetadata facts, storage::PrepareConfig envelope, std::uint64_t manifest_reserve,
     data::VolumeReservation reservation, std::uint64_t reserved_bytes, InstanceId instance,
@@ -82,47 +51,14 @@ Result<std::shared_ptr<RecordingSegment>> RecordingSegment::prepare(
     if (!reserved.ok()) {
         return reserved.status();
     }
-    const auto manifest_reserve = manifest_limits.max_bytes;
     try {
         return std::shared_ptr<RecordingSegment>(new RecordingSegment(
-            std::move(metadata.value()), envelope, manifest_reserve, std::move(reserved.value()),
-            reservation_bytes, instance.value(), volume_id, task_id, pipeline_id));
+            std::move(metadata.value()), envelope, manifest_limits.max_bytes,
+            std::move(reserved.value()), reservation_bytes, instance.value(), volume_id, task_id,
+            pipeline_id));
     } catch (const std::bad_alloc&) {
         return Status(StatusCode::ResourceExhausted, {});
     }
-}
-
-Result<RecordCandidate> RecordingSegment::reserve_record(
-    std::uint64_t logical_bytes, std::uint64_t now_monotonic_ns) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!capacity_.writable || !reservation_) {
-        return Status(StatusCode::InvalidState, {});
-    }
-    if (capacity_.admission_failure != StatusCode::Ok) {
-        return Status(capacity_.admission_failure, {});
-    }
-    if (logical_bytes > envelope_.max_record_bytes ||
-        capacity_.records >= envelope_.max_segment_records ||
-        logical_bytes > envelope_.max_segment_input_bytes - capacity_.input_bytes ||
-        capacity_.actual_bytes >= capacity_.reserved_bytes) {
-        return Status(StatusCode::ResourceExhausted, {});
-    }
-    const auto space = reservation_->space_snapshot(now_monotonic_ns);
-    if (space.protection != StatusCode::Ok) {
-        capacity_.admission_failure = space.protection;
-        return Status(space.protection, {});
-    }
-    if (space.condition == data::VolumeSpaceCondition::Stopped) {
-        capacity_.admission_failure = StatusCode::ResourceExhausted;
-        return Status(StatusCode::ResourceExhausted, {});
-    }
-    if (space.condition == data::VolumeSpaceCondition::Unknown ||
-        space.condition == data::VolumeSpaceCondition::Recovering) {
-        capacity_.admission_failure = StatusCode::Unavailable;
-        return Status(StatusCode::Unavailable, {});
-    }
-    ++capacity_.candidates;
-    return RecordCandidate(shared_from_this(), logical_bytes);
 }
 
 Result<void> RecordingSegment::attribute_input(std::uint64_t logical_bytes) {
@@ -159,6 +95,7 @@ Result<void> RecordingSegment::observe_usage(const storage::SegmentUsage& usage)
         return updated.status();
     }
     capacity_.actual_bytes = usage.file_bytes;
+    metadata.observe_usage(usage);
     return {};
 }
 
@@ -187,8 +124,12 @@ void RecordingSegment::close_admission() {
 
 Result<data::CommitReservation> RecordingSegment::handoff_sealed(std::uint64_t storage_bytes) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (capacity_.writable || capacity_.candidates != 0 || !reservation_ || capacity_.sealed) {
-        return Status(StatusCode::InvalidState, {});
+    if (capacity_.writable || !reservation_ || capacity_.sealed) {
+        return Status(
+            StatusCode::InvalidState,
+            capacity_.writable
+                ? "handoff while writable"
+                : (!reservation_ ? "handoff without reservation" : "handoff after sealed"));
     }
     if (storage_bytes > envelope_.max_segment_file_bytes ||
         storage_bytes > capacity_.reserved_bytes - manifest_reserve_) {
@@ -211,6 +152,7 @@ Result<void> RecordingSegment::settle_aborted_after_cleanup() {
     auto result = reservation_->settle_aborted_after_cleanup();
     if (result.ok()) {
         reservation_.reset();
+        capacity_.sealed = true;
     }
     return result;
 }

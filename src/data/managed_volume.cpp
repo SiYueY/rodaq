@@ -590,6 +590,42 @@ Result<std::uint64_t> ManagedVolume::allocate_segment_id() const {
     return Status(StatusCode::Conflict, "Failed to allocate unique random segment_id");
 }
 
+Result<void> ManagedVolume::discard_staging(
+    std::uint64_t segment_id, const persistence::SafeTreeLimits& limits,
+    std::size_t manifest_byte_limit) {
+    try {
+        auto verified = verify();
+        if (!verified.ok()) {
+            return verified.status();
+        }
+        auto opened_parent = open_data_directory();
+        if (!opened_parent.ok()) {
+            return opened_parent.status();
+        }
+        auto parent = std::move(opened_parent.value());
+        const auto final_name = std::to_string(segment_id);
+        struct stat info {};
+        if (fstatat(parent.get(), final_name.c_str(), &info, AT_SYMLINK_NOFOLLOW) == 0) {
+            return Status(StatusCode::DataLoss, {});
+        }
+        if (errno != ENOENT) {
+            return Status(StatusCode::Unavailable, {});
+        }
+        const auto staging_name = final_name + ".tmp";
+        auto removed = persistence::remove_safe_tree_bounded(
+            parent.get(), staging_name.c_str(), limits, persistence::CleanupTreeKind::Staging,
+            manifest_byte_limit);
+        if (!removed.ok()) {
+            return removed.status();
+        }
+        return verify();
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::ResourceExhausted, {});
+    } catch (...) {
+        return Status(StatusCode::Internal, {});
+    }
+}
+
 Result<std::filesystem::path> ManagedVolume::create_staging(std::uint64_t segment_id) {
     if (segment_id == 0) {
         return Status(StatusCode::InvalidArgument, {});

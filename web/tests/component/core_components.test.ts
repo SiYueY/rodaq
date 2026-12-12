@@ -352,6 +352,14 @@ describe('StreamRuntimeTable 0 Hz semantics & 200-row windowing', () => {
         rejected_records: 0,
         reject_reasons: [],
       },
+      settlement: {
+        consumed_records: 100,
+        known_unconsumed_records: 0,
+        unknown_records: 0,
+        pending_records: 0,
+        committed_data_count: 0,
+      },
+      output: { current: null, ended: null },
       queue: {
         records: 0,
         bytes: 0,

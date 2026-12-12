@@ -106,12 +106,15 @@ void settle_pipeline_close(
             // Writer confirmation alone is not final Data publication.
             // An unclosed Segment or outstanding handoff after Close cannot
             // prove that its accepted records reached persistent Data.
-            if (snap.value().records.unknown != 0 || snap.value().records.unresolved_owners != 0 ||
+            if (snap.value().records.unknown != 0 ||
                 (snap.value().records.accepted != 0 &&
                  (!snap.value().quiescence.segment_resources_settled ||
                   snap.value().quiescence.commit_inflight != 0))) {
                 impact = combine_impact(impact, DataImpact::PersistenceUnknown);
-            } else if (snap.value().records.known_failed != 0) {
+            } else if (
+                snap.value().failure != StatusCode::Ok && snap.value().records.consumed != 0) {
+                impact = combine_impact(impact, DataImpact::OutputFailure);
+            } else if (snap.value().records.known_unconsumed != 0) {
                 impact = combine_impact(impact, DataImpact::AcceptedKnownUnconsumed);
             }
         }
@@ -1187,6 +1190,7 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
                 if (!pipe.active || !pipe.controller) {
                     continue;
                 }
+                (void)pipe.controller->maintenance();
                 auto check = pipe.controller->rotation_due(cfg->segment_policy, now_monotonic);
                 if (check.ok() && check.value()) {
                     due = true;

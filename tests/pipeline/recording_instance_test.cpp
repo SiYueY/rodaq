@@ -565,13 +565,13 @@ TEST_F(RecordingInstanceTest, DdsDeferredBindWritesKeyedSamplesAfterGateOpen) {
     ASSERT_TRUE(source_->start(soon()).ok());
 
     const auto until = std::chrono::steady_clock::now() + 2s;
-    while (segment_->metadata.snapshot().written < 4 && std::chrono::steady_clock::now() < until) {
+    while (segment_->metadata.snapshot().consumed < 4 && std::chrono::steady_clock::now() < until) {
         std::this_thread::sleep_for(2ms);
     }
     ASSERT_TRUE(source_->quiesce(soon()).ok());
     ASSERT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
     EXPECT_EQ(native_prepares_.load(), 2U);
-    EXPECT_GE(segment_->metadata.snapshot().written, 4U);
+    EXPECT_GE(segment_->metadata.snapshot().consumed, 4U);
     ASSERT_TRUE(state_->gate.close_and_capture(state_->identity.instance_id).ok());
     segment_->close_admission();
 }
@@ -608,7 +608,7 @@ TEST_F(RecordingInstanceTest, FakeAcquisitionCallbacksDriveEndToEndIngestion) {
     // Drain & settle everything cleanly.
     auto step = writer_->write_available(state_->queue, segment_, soon());
     ASSERT_TRUE(step.ok());
-    EXPECT_GE(step.value().written, 2U);
+    EXPECT_GE(step.value().consumed, 2U);
     ASSERT_TRUE(state_->gate.close_and_capture(state_->identity.instance_id).ok());
     segment_->close_admission();
 }

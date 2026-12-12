@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <limits>
 #include <mutex>
 #include <new>
 #include <utility>
@@ -283,6 +284,27 @@ std::optional<QueueItemKind> RecordQueue::peek_kind() const {
     const auto& slot = state_->slots[state_->read_position];
     assert(slot);
     return slot->kind;
+}
+
+Result<std::optional<std::uint32_t>> RecordQueue::peek_record_bytes() const {
+    if (!state_) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    if (state_->queued_total == 0) {
+        return std::optional<std::uint32_t>{};
+    }
+    const auto& slot = state_->slots[state_->read_position];
+    assert(slot);
+    if (slot->kind != QueueItemKind::Record) {
+        return std::optional<std::uint32_t>{};
+    }
+    assert(slot->record);
+    const auto size = slot->record->payload.size();
+    if (size > std::numeric_limits<std::uint32_t>::max()) {
+        return Status(StatusCode::DataLoss, {});
+    }
+    return std::optional<std::uint32_t>{static_cast<std::uint32_t>(size)};
 }
 
 std::optional<Record> RecordQueue::pop() {

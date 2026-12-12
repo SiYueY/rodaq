@@ -9,6 +9,7 @@
 
 #include "../persistence/atomic_file.hpp"
 #include "../persistence/file_descriptor.hpp"
+#include "../persistence/safe_tree.hpp"
 
 namespace rodaq::data {
 
@@ -65,6 +66,11 @@ public:
     Result<std::uint64_t> allocate_segment_id() const;
     // Lazy Writer work only. No-replace staging directory creation (<id>.tmp).
     Result<std::filesystem::path> create_staging(std::uint64_t segment_id);
+    // Discards an unpublished staging tree after Storage abort. Refuses when a
+    // final directory for the same identity already exists.
+    Result<void> discard_staging(
+        std::uint64_t segment_id, const persistence::SafeTreeLimits& limits,
+        std::size_t manifest_byte_limit);
 
 private:
     struct State;

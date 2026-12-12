@@ -210,16 +210,17 @@ TEST_F(PipelineWriterTest, WritesDrainsSealsAndCommitsCleanSegment) {
     submit(*first_, 4);
     submit(*second_, 4);
     auto step = writer_->write_available(*queue_, segment_, soon());
-    ASSERT_TRUE(step.ok()) << step.status().message();
+    ASSERT_TRUE(step.ok()) << static_cast<int>(step.status().code()) << " "
+                           << step.status().message();
     EXPECT_EQ(step.value().failure, StatusCode::Ok);
-    EXPECT_EQ(step.value().written, 2U);
-    EXPECT_EQ(step.value().known_failed, 0U);
+    EXPECT_EQ(step.value().consumed, 2U);
+    EXPECT_EQ(step.value().known_unconsumed, 0U);
     EXPECT_EQ(step.value().unknown, 0U);
     EXPECT_EQ(budget_->snapshot().records, 0U);
     EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
     const auto progress = writer_->progress();
     EXPECT_TRUE(progress.available);
-    EXPECT_EQ(progress.written_logical_bytes, 8U);
+    EXPECT_EQ(progress.consumed_logical_bytes, 8U);
     EXPECT_TRUE(progress.physical_observed);
     EXPECT_GT(progress.physical_bytes, 0U);
     EXPECT_TRUE(progress.writer_last_progress);
@@ -235,9 +236,11 @@ TEST_F(PipelineWriterTest, WritesDrainsSealsAndCommitsCleanSegment) {
     auto files = data::SealedFiles::open(
         volume_, segment_->metadata.segment_id(), sealed.value(), envelope(), 16384);
     ASSERT_TRUE(files.ok());
+    const auto& final = sealed.value().final_output;
     auto manifest = segment_->metadata.capture_manifest(
-        files.value()->evidence(),
-        rodaq::WallTime{std::chrono::nanoseconds{1700000000000000000LL}});
+        files.value()->evidence(), rodaq::WallTime{std::chrono::nanoseconds{1700000000000000000LL}},
+        rodaq::OutputSummary{
+            final.unit_name, final.output_units, final.policy_unused, final.output_failures});
     ASSERT_TRUE(manifest.ok());
     EXPECT_EQ(manifest.value().input_coverage.size(), 2U);
     EXPECT_EQ(manifest.value().logical_bytes, 8ULL);
@@ -256,16 +259,16 @@ TEST_F(PipelineWriterTest, PartialUnknownWriteClassifiesConfirmedPrefixAndBlocks
     submit(*first_, 4);
     submit(*first_, 4);
     auto step = writer_->write_available(*queue_, segment_, soon());
-    ASSERT_TRUE(step.ok());
+    ASSERT_TRUE(step.ok()) << step.status().message();
     EXPECT_NE(step.value().failure, StatusCode::Ok);
-    EXPECT_EQ(step.value().written, 1U);
+    EXPECT_EQ(step.value().consumed, 1U);
     EXPECT_EQ(step.value().unknown, 2U);
 
     close_segment();
     // Storage with Unknown tail refuses normal seal_segment (fail-closed).
     EXPECT_FALSE(writer_->seal(segment_, soon()).ok());
     const auto snap = segment_->metadata.snapshot();
-    EXPECT_EQ(snap.written, 1ULL);
+    EXPECT_EQ(snap.consumed, 1ULL);
     EXPECT_EQ(snap.unknown, 2ULL);
 }
 
@@ -274,11 +277,128 @@ TEST_F(PipelineWriterTest, PartialDefinitelyUnwrittenPreservesConfirmedPrefixAnd
     submit(*first_, 4);
     submit(*first_, 4);
     auto step = writer_->write_available(*queue_, segment_, soon());
-    ASSERT_TRUE(step.ok());
+    ASSERT_TRUE(step.ok()) << step.status().message();
     EXPECT_NE(step.value().failure, StatusCode::Ok);
-    EXPECT_EQ(step.value().written, 1U);
-    EXPECT_EQ(step.value().known_failed, 1U);
+    EXPECT_EQ(step.value().consumed, 1U);
+    EXPECT_EQ(step.value().known_unconsumed, 1U);
     EXPECT_EQ(step.value().unknown, 0U);
 }
 
 }  // namespace
+
+TEST_F(PipelineWriterTest, LegalPartialKeepsOriginalPendingTailAcrossSegments) {
+    prepare(R"({"mode":"legal_partial","prefix":2})");
+    submit(*first_, 4);
+    submit(*second_, 4);
+    submit(*first_, 4);
+
+    auto first_step = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(first_step.ok()) << first_step.status().message();
+    EXPECT_EQ(first_step.value().failure, StatusCode::Ok);
+    EXPECT_TRUE(first_step.value().legal_boundary);
+    EXPECT_EQ(first_step.value().consumed, 2U);
+    EXPECT_EQ(first_step.value().known_unconsumed, 0U);
+    EXPECT_EQ(first_step.value().unknown, 0U);
+    EXPECT_TRUE(writer_->has_pending_tail());
+    EXPECT_EQ(queue_->snapshot().queued_records, 0U);
+    EXPECT_EQ(budget_->snapshot().records, 1U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 1U);
+    EXPECT_EQ(segment_->metadata.snapshot().accepted, 2U);
+    EXPECT_EQ(segment_->metadata.snapshot().consumed, 2U);
+
+    // The original tail, not a re-queued copy, is consumed first on the next
+    // Segment after the legal boundary hands off the old Segment.
+    close_segment();
+    auto sealed_old = writer_->seal(segment_, soon());
+    ASSERT_TRUE(sealed_old.ok()) << sealed_old.status().message();
+    auto successor = new_segment(8);
+    ASSERT_TRUE(successor.ok());
+    ASSERT_TRUE(
+        writer_->prepare_descriptor(successor.value(), first_->active_descriptor, soon()).ok());
+    ASSERT_TRUE(
+        writer_->prepare_descriptor(successor.value(), second_->active_descriptor, soon()).ok());
+    successor.value()->close_admission();
+    auto second_step = writer_->write_available(*queue_, successor.value(), soon());
+    ASSERT_TRUE(second_step.ok()) << second_step.status().message();
+    EXPECT_EQ(second_step.value().consumed, 1U);
+    EXPECT_FALSE(second_step.value().legal_boundary);
+    EXPECT_FALSE(writer_->has_pending_tail());
+    EXPECT_EQ(budget_->snapshot().records, 0U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
+    EXPECT_EQ(successor.value()->metadata.snapshot().accepted, 1U);
+    EXPECT_EQ(successor.value()->metadata.snapshot().consumed, 1U);
+}
+
+TEST_F(PipelineWriterTest, LegalK0BoundaryRequiresExistingOutputAndRetainsTail) {
+    prepare(R"({"mode":"legal_k0_once"})");
+    submit(*first_, 4);
+    submit(*second_, 4);
+
+    auto first_step = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(first_step.ok()) << first_step.status().message();
+    EXPECT_EQ(first_step.value().consumed, 2U);
+    ASSERT_EQ(segment_->metadata.snapshot().consumed, 2U);
+
+    submit(*first_, 4);
+    submit(*second_, 4);
+    auto zero_step = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(zero_step.ok()) << zero_step.status().message();
+    EXPECT_TRUE(zero_step.value().legal_boundary);
+    EXPECT_EQ(zero_step.value().consumed, 0U);
+    EXPECT_TRUE(writer_->has_pending_tail());
+    EXPECT_EQ(segment_->metadata.snapshot().consumed, 2U);
+    EXPECT_EQ(budget_->snapshot().records, 2U);
+}
+
+TEST_F(PipelineWriterTest, EmptyK0BoundaryIsRejectedWithoutReplay) {
+    prepare(R"({"mode":"legal_k0_empty"})");
+    submit(*first_, 4);
+    auto step = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(step.ok()) << step.status().message();
+    EXPECT_NE(step.value().failure, StatusCode::Ok);
+    EXPECT_EQ(step.value().consumed, 0U);
+    EXPECT_EQ(step.value().unknown, 1U);
+    EXPECT_FALSE(writer_->has_pending_tail());
+    EXPECT_EQ(budget_->snapshot().records, 0U);
+    EXPECT_EQ(queue_->snapshot().queued_records, 0U);
+}
+
+TEST_F(PipelineWriterTest, InvalidProviderOutcomeMarksWholeBatchUnknown) {
+    prepare(R"({"mode":"invalid_output"})");
+    submit(*first_, 4);
+    submit(*second_, 4);
+    auto step = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(step.ok()) << step.status().message();
+    EXPECT_NE(step.value().failure, StatusCode::Ok);
+    EXPECT_EQ(step.value().consumed, 0U);
+    EXPECT_EQ(step.value().unknown, 2U);
+    EXPECT_EQ(segment_->metadata.snapshot().unknown, 2U);
+    EXPECT_FALSE(writer_->has_pending_tail());
+}
+
+TEST_F(PipelineWriterTest, FullNonOkStillPreservesConsumptionButForbidsSeal) {
+    prepare(R"({"mode":"full_failed"})");
+    submit(*first_, 4);
+    submit(*second_, 4);
+    auto step = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(step.ok()) << step.status().message();
+    EXPECT_NE(step.value().failure, StatusCode::Ok);
+    EXPECT_EQ(step.value().consumed, 2U);
+    EXPECT_EQ(step.value().unknown, 0U);
+    close_segment();
+    EXPECT_FALSE(writer_->seal(segment_, soon()).ok());
+    EXPECT_EQ(segment_->metadata.snapshot().consumed, 2U);
+}
+
+TEST_F(PipelineWriterTest, LateNativeReturnSettlesTheOriginalBatchOnce) {
+    prepare(R"({"mode":"late_write","delay_ms":20})");
+    submit(*first_, 4);
+    const auto short_deadline = plugin::Deadline::after(1ms).value();
+    auto step = writer_->write_available(*queue_, segment_, short_deadline);
+    ASSERT_TRUE(step.ok()) << step.status().message();
+    EXPECT_EQ(step.value().failure, StatusCode::Ok);
+    EXPECT_EQ(step.value().consumed, 1U);
+    EXPECT_EQ(segment_->metadata.snapshot().consumed, 1U);
+    EXPECT_EQ(budget_->snapshot().records, 0U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
+}

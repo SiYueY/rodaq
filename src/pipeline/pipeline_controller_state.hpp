@@ -49,9 +49,13 @@ struct PipelineController::WriterDomain {
     std::shared_ptr<RecordingInstance> instance;
     std::shared_ptr<RecordingSegment> segment;
     std::unique_ptr<PipelineWriter> writer;
+    // Lazily acquires the initial Segment reservation + commit credit on the
+    // first consumable Record (or BEGIN once E05 adds it).
+    std::function<Result<std::shared_ptr<RecordingSegment>>()> acquire_segment;
     std::shared_ptr<ExecutionLane> lane;
     std::chrono::nanoseconds timeout;
     std::atomic<StatusCode> failure{StatusCode::Ok};
+    std::atomic<bool> maintenance_inflight{false};
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::uint32_t jobs{0};
@@ -121,6 +125,30 @@ struct PipelineController::WriterDomain {
         }
     }
 
+    // Fire-and-forget Writer-lane maintenance. The caller never waits, so a
+    // slow in-flight consume cannot block the observation thread.
+    Result<void> post(std::shared_ptr<WriterDomain> self, std::function<Result<void>()> body) {
+        try {
+            auto job = std::make_shared<Operation>();
+            job->owner = std::move(self);
+            job->body = std::move(body);
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                ++jobs;
+            }
+            auto queued = lane->submit(job);
+            if (!queued.ok()) {
+                std::lock_guard<std::mutex> lock(mutex);
+                --jobs;
+                changed.notify_all();
+                return queued.status();
+            }
+            return {};
+        } catch (const std::bad_alloc&) {
+            return Status(StatusCode::ResourceExhausted, {});
+        }
+    }
+
     void wake() noexcept {
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -145,6 +173,7 @@ struct PipelineController::WriterDomain {
         void run() noexcept override {
             auto segment = std::atomic_load(&owner->segment);
             bool continue_draining = true;
+            bool progressed = true;
             try {
                 auto deadline = plugin::Deadline::after(owner->timeout);
                 if (!deadline.ok()) {
@@ -152,13 +181,30 @@ struct PipelineController::WriterDomain {
                     continue_draining = false;
                 } else if (owner->writer) {
                     const auto head = owner->instance->queue.peek_kind();
-                    if (head && *head != QueueItemKind::Record) {
+                    if (head && *head == QueueItemKind::Record && !segment) {
+                        if (!owner->acquire_segment) {
+                            owner->fail(StatusCode::InvalidState);
+                            continue_draining = false;
+                        } else {
+                            auto created = owner->acquire_segment();
+                            if (!created.ok()) {
+                                owner->fail(created.status().code());
+                                continue_draining = false;
+                            } else {
+                                segment = std::move(created.value());
+                                std::atomic_store(&owner->segment, segment);
+                            }
+                        }
+                    }
+                    if (continue_draining && head && *head != QueueItemKind::Record) {
                         auto ctrl = owner->writer->process_head_control(owner->instance->queue);
                         if (!ctrl.ok()) {
                             owner->fail(ctrl.status().code());
                             continue_draining = false;
+                        } else {
+                            progressed = ctrl.value();
                         }
-                    } else if (head && segment) {
+                    } else if (continue_draining && head && segment) {
                         auto result = owner->writer->write_available(
                             owner->instance->queue, segment, deadline.value());
                         if (!result.ok()) {
@@ -166,8 +212,14 @@ struct PipelineController::WriterDomain {
                             continue_draining = false;
                         } else if (result.value().failure != StatusCode::Ok) {
                             owner->fail(result.value().failure);
+                            progressed = false;
+                        } else {
+                            // Hard-envelope and legal-boundary steps deliberately
+                            // consume nothing until the coordinator cuts.
+                            progressed =
+                                !(result.value().segment_full || result.value().legal_boundary);
                         }
-                    } else if (head && !segment) {
+                    } else if (continue_draining && head && !segment) {
                         owner->fail(StatusCode::InvalidState);
                         continue_draining = false;
                     }
@@ -175,6 +227,9 @@ struct PipelineController::WriterDomain {
                     owner->fail(StatusCode::InvalidState);
                     continue_draining = false;
                 }
+            } catch (const std::exception& error) {
+                owner->fail(StatusCode::Internal);
+                continue_draining = false;
             } catch (...) {
                 owner->fail(StatusCode::Internal);
                 continue_draining = false;
@@ -184,8 +239,9 @@ struct PipelineController::WriterDomain {
                 std::lock_guard<std::mutex> lock(owner->mutex);
                 const auto snap = owner->instance->queue.snapshot();
                 const bool has_work = snap.queued_records != 0 || snap.queued_controls != 0 ||
-                                      snap.terminal_cut_queued;
-                more = continue_draining && !owner->rotating && has_work;
+                                      snap.terminal_cut_queued ||
+                                      (owner->writer && owner->writer->has_pending_tail());
+                more = continue_draining && !owner->rotating && has_work && progressed;
                 if (!more) {
                     owner->scheduled = false;
                     owner->changed.notify_all();
@@ -276,7 +332,14 @@ struct PipelineController::State {
     std::optional<std::uint64_t> commit_started_monotonic;
     std::shared_ptr<RecordingSegment> successor;
     std::shared_ptr<RotatedSegment> retained;
-    SegmentMetadataSnapshot completed;
+    SegmentMetadataSnapshot closed_records;
+    SegmentMetadataSnapshot segmentless;
+    std::optional<OutputSummary> ended_output;
+    bool ended_output_unknown{false};
+    std::uint64_t committed_data_count{0};
+    // The current sealed Segment's facts already entered closed_records and its
+    // owner is retained only until Commit acknowledgement.
+    bool current_finalized{false};
     std::atomic<std::uint64_t> segment_started_at{0};
     std::uint64_t successor_started_at{0};
     std::uint64_t rotation_cut_watermark{0};
@@ -285,6 +348,18 @@ struct PipelineController::State {
     std::size_t acknowledged_next{0};
 
     Result<std::optional<data::SealedSegment>> finish_rotation(plugin::Deadline deadline);
+    // Close-path hard-envelope cut: admission is already closed, so no Gate
+    // watermark is required. Installs a fresh successor Segment.
+    Result<std::optional<data::SealedSegment>> advance_full_segment(
+        std::uint64_t successor_segment_id, plugin::Deadline deadline, storage::SealReason reason);
+    // Close-path fallback when no next reservation can be obtained: publish the
+    // legal predecessor and leave remaining input for Instance settlement.
+    Result<std::optional<data::SealedSegment>> seal_without_successor(
+        plugin::Deadline deadline, storage::SealReason reason);
+    // Adds one final Segment fact set to the Instance aggregate exactly once.
+    Result<void> retire_segment(const std::shared_ptr<RecordingSegment>& segment);
+    // Records admitted inputs that terminated before any Segment existed.
+    void add_segmentless(std::uint64_t records, std::uint64_t bytes);
 };
 
 }  // namespace rodaq::pipeline

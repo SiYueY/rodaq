@@ -1,7 +1,6 @@
 #include "segment_metadata.hpp"
 
 #include <algorithm>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -23,12 +22,12 @@ struct DescriptorEntry {
 }  // namespace
 
 Result<std::uint64_t> unsettled_record_count(const SegmentMetadataSnapshot& snapshot) {
-    if (snapshot.written > snapshot.accepted ||
-        snapshot.known_failed > snapshot.accepted - snapshot.written ||
-        snapshot.unknown > snapshot.accepted - snapshot.written - snapshot.known_failed) {
+    if (snapshot.consumed > snapshot.accepted ||
+        snapshot.known_unconsumed > snapshot.accepted - snapshot.consumed ||
+        snapshot.unknown > snapshot.accepted - snapshot.consumed - snapshot.known_unconsumed) {
         return Status(StatusCode::DataLoss, {});
     }
-    return snapshot.accepted - snapshot.written - snapshot.known_failed - snapshot.unknown;
+    return snapshot.accepted - snapshot.consumed - snapshot.known_unconsumed - snapshot.unknown;
 }
 
 struct SegmentMetadataState {
@@ -48,178 +47,6 @@ struct SegmentMetadataState {
     std::uint64_t first_recording{std::numeric_limits<std::uint64_t>::max()};
     std::uint64_t last_recording{0};
 };
-
-RecordSettlement::RecordSettlement(
-    std::shared_ptr<SegmentMetadataState> state, std::size_t stream) noexcept
-: state_(std::move(state)), stream_(stream) {}
-
-RecordSettlement::RecordSettlement(RecordSettlement&& other) noexcept
-: state_(std::move(other.state_)), stream_(other.stream_), native_entered_(other.native_entered_) {}
-
-RecordSettlement& RecordSettlement::operator=(RecordSettlement&& other) noexcept {
-    if (this != &other) {
-        abandon();
-        state_ = std::move(other.state_);
-        stream_ = other.stream_;
-        native_entered_ = other.native_entered_;
-    }
-    return *this;
-}
-
-RecordSettlement::~RecordSettlement() noexcept { abandon(); }
-
-void RecordSettlement::abandon() noexcept {
-    if (!state_) {
-        return;
-    }
-    auto state = std::move(state_);
-    std::lock_guard<std::mutex> lock(state->mutex);
-    ++state->facts.unresolved_owners;
-}
-
-RecordSettlement::operator bool() const noexcept { return static_cast<bool>(state_); }
-
-Result<void> RecordSettlement::mark_native_entered() {
-    if (!state_ || native_entered_) {
-        return Status(StatusCode::InvalidState, {});
-    }
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    ++state_->facts.native_inflight;
-    native_entered_ = true;
-    return {};
-}
-
-Result<void> RecordSettlement::finish(RecordSettlementKind kind, std::uint64_t logical_bytes) {
-    if (!state_) {
-        return Status(StatusCode::InvalidState, {});
-    }
-    if (kind != RecordSettlementKind::Written && kind != RecordSettlementKind::KnownFailed &&
-        kind != RecordSettlementKind::Unknown) {
-        return Status(StatusCode::InvalidArgument, {});
-    }
-    if (!native_entered_ && kind != RecordSettlementKind::KnownFailed) {
-        return Status(StatusCode::InvalidState, {});
-    }
-    auto state = state_;
-    std::lock_guard<std::mutex> lock(state->mutex);
-    if (kind == RecordSettlementKind::Written &&
-        logical_bytes > std::numeric_limits<std::uint64_t>::max() - state->facts.logical_bytes) {
-        return Status(StatusCode::DataLoss, {});
-    }
-    state_.reset();
-    auto& coverage = state->streams[stream_];
-    if (native_entered_) {
-        --state->facts.native_inflight;
-    }
-    switch (kind) {
-        case RecordSettlementKind::Written:
-            state->facts.logical_bytes += logical_bytes;
-            ++coverage.consumed;
-            ++state->facts.written;
-            break;
-        case RecordSettlementKind::KnownFailed:
-            ++coverage.known_unconsumed;
-            ++state->facts.known_failed;
-            break;
-        case RecordSettlementKind::Unknown:
-            ++coverage.unknown;
-            ++state->facts.unknown;
-            break;
-    }
-    return {};
-}
-
-RecordMetadataReservation::RecordMetadataReservation(
-    std::shared_ptr<SegmentMetadataState> state, std::size_t stream, std::size_t descriptor,
-    time::ClockSample received, std::uint64_t recording_ns) noexcept
-: state_(std::move(state)),
-  stream_(stream),
-  descriptor_(descriptor),
-  received_(received),
-  recording_ns_(recording_ns) {}
-
-RecordMetadataReservation::RecordMetadataReservation(RecordMetadataReservation&& other) noexcept
-: state_(std::move(other.state_)),
-  stream_(other.stream_),
-  descriptor_(other.descriptor_),
-  received_(other.received_),
-  recording_ns_(other.recording_ns_) {}
-
-RecordMetadataReservation::~RecordMetadataReservation() noexcept {
-    if (state_) {
-        std::lock_guard<std::mutex> lock(state_->mutex);
-        --state_->facts.pending_admissions;
-    }
-}
-
-RecordSettlement RecordMetadataReservation::accept(std::uint64_t sequence) noexcept {
-    assert(state_ && sequence != 0);
-    auto state = std::move(state_);
-    {
-        std::lock_guard<std::mutex> lock(state->mutex);
-        assert(!state->facts.closed);
-        auto& coverage = state->streams[stream_];
-        assert(coverage.accepted == 0 || sequence > coverage.last_sequence);
-        --state->facts.pending_admissions;
-        ++state->facts.accepted;
-
-        if (coverage.accepted == 0) {
-            coverage.first_sequence = sequence;
-        }
-        ++coverage.accepted;
-        coverage.last_sequence = sequence;
-        ++state->descriptors[descriptor_].facts->accepted_records;
-
-        state->first_receive = std::min(state->first_receive, received_.monotonic_ns);
-        state->last_receive = std::max(state->last_receive, received_.monotonic_ns);
-        state->min_realtime = std::min(state->min_realtime, received_.realtime_ns);
-        state->max_realtime = std::max(state->max_realtime, received_.realtime_ns);
-        state->first_recording = std::min(state->first_recording, recording_ns_);
-        state->last_recording = std::max(state->last_recording, recording_ns_);
-    }
-    return RecordSettlement(std::move(state), stream_);
-}
-
-DescriptorMetadataReservation::DescriptorMetadataReservation(
-    std::shared_ptr<SegmentMetadataState> state, std::size_t descriptor) noexcept
-: state_(std::move(state)), descriptor_(descriptor) {}
-
-DescriptorMetadataReservation::DescriptorMetadataReservation(
-    DescriptorMetadataReservation&& other) noexcept
-: state_(std::move(other.state_)),
-  descriptor_(other.descriptor_),
-  transferred_(other.transferred_) {}
-
-DescriptorMetadataReservation::~DescriptorMetadataReservation() noexcept {
-    if (!state_) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    --state_->facts.pending_descriptors;
-    if (!transferred_) {
-        auto& entry = state_->descriptors[descriptor_];
-        state_->facts.reserved_manifest_bytes -= entry.reserved_bytes;
-        entry.reserved_bytes = 0;
-        entry.facts.reset();
-        --state_->facts.descriptors;
-    }
-}
-
-void DescriptorMetadataReservation::transfer() noexcept {
-    assert(state_ && !transferred_);
-    transferred_ = true;
-}
-
-Result<void> DescriptorMetadataReservation::mark_prepared() {
-    if (!state_ || !transferred_) {
-        return Status(StatusCode::InvalidState, {});
-    }
-    auto state = std::move(state_);
-    std::lock_guard<std::mutex> lock(state->mutex);
-    state->descriptors[descriptor_].ready = true;
-    --state->facts.pending_descriptors;
-    return {};
-}
 
 SegmentMetadata::SegmentMetadata(std::shared_ptr<SegmentMetadataState> state) noexcept
 : state_(std::move(state)) {}
@@ -283,52 +110,6 @@ Result<SegmentMetadata> SegmentMetadata::create(
     }
 }
 
-Result<DescriptorMetadataReservation> SegmentMetadata::reserve_descriptor(
-    data::ManifestDescriptor facts) {
-    if (facts.accepted_records != 0) {
-        return Status(StatusCode::InvalidArgument, {});
-    }
-    auto descriptor_bytes = data::manifest_descriptor_upper_bound(facts, state_->limits);
-    if (!descriptor_bytes.ok()) {
-        return descriptor_bytes.status();
-    }
-    std::lock_guard<std::mutex> lock(state_->mutex);
-    if (state_->facts.closed) {
-        return Status(StatusCode::InvalidState, {});
-    }
-    if (std::none_of(state_->streams.begin(), state_->streams.end(), [&](const auto& stream) {
-            return stream.stream_id == facts.stream_id;
-        })) {
-        return Status(StatusCode::InvalidArgument, {});
-    }
-    for (const auto& entry : state_->descriptors) {
-        if (entry.facts && entry.facts->stream_id == facts.stream_id &&
-            entry.facts->descriptor_id == facts.descriptor_id) {
-            return Status(StatusCode::Conflict, {});
-        }
-    }
-    const std::size_t used_bytes =
-        state_->facts.base_manifest_bytes + state_->facts.reserved_manifest_bytes;
-    if (descriptor_bytes.value() > state_->limits.max_bytes - used_bytes) {
-        return Status(
-            StatusCode::ResourceExhausted,
-            "Cumulative Manifest descriptor budget exceeds max_manifest_bytes");
-    }
-    for (std::size_t index = 0; index < state_->descriptors.size(); ++index) {
-        auto& entry = state_->descriptors[index];
-        if (!entry.facts) {
-            entry.facts.emplace(std::move(facts));
-            entry.reserved_bytes = descriptor_bytes.value();
-            entry.ready = false;
-            state_->facts.reserved_manifest_bytes += entry.reserved_bytes;
-            ++state_->facts.descriptors;
-            ++state_->facts.pending_descriptors;
-            return DescriptorMetadataReservation(state_, index);
-        }
-    }
-    return Status(StatusCode::ResourceExhausted, {});
-}
-
 Result<void> SegmentMetadata::ensure_descriptor(data::ManifestDescriptor facts) {
     if (facts.accepted_records != 0) {
         return Status(StatusCode::InvalidArgument, {});
@@ -346,6 +127,10 @@ Result<void> SegmentMetadata::ensure_descriptor(data::ManifestDescriptor facts) 
     for (auto& entry : state_->descriptors) {
         if (entry.facts && entry.facts->stream_id == facts.stream_id &&
             entry.facts->descriptor_id == facts.descriptor_id) {
+            if (entry.facts->schema_digest != facts.schema_digest ||
+                entry.facts->channel_name != facts.channel_name) {
+                return Status(StatusCode::Conflict, {});
+            }
             entry.ready = true;
             return {};
         }
@@ -377,6 +162,8 @@ Result<void> SegmentMetadata::attribute_record(
     if (sequence == 0 || received.monotonic_ns < state_->identity.playback_anchor.monotonic_ns) {
         return Status(StatusCode::InvalidArgument, {});
     }
+    // Closed admission forbids new recruitment, not attribution of Records
+    // already accepted before the cut.
     std::lock_guard<std::mutex> lock(state_->mutex);
     const auto stream = std::find_if(
         state_->streams.begin(), state_->streams.end(),
@@ -389,17 +176,19 @@ Result<void> SegmentMetadata::attribute_record(
     if (stream == state_->streams.end() || descriptor == state_->descriptors.end()) {
         return Status(StatusCode::InvalidState, {});
     }
-    if (state_->facts.accepted >= state_->max_records) {
+    if (state_->facts.accepted >= state_->max_records ||
+        (stream->accepted != 0 && sequence <= stream->last_sequence)) {
         return Status(StatusCode::ResourceExhausted, {});
     }
-    if (kind == RecordSettlementKind::Written &&
+    if (kind == RecordSettlementKind::Consumed &&
         logical_bytes > std::numeric_limits<std::uint64_t>::max() - state_->facts.logical_bytes) {
         return Status(StatusCode::DataLoss, {});
     }
-    if (stream->accepted == 0) {
+
+    ++stream->accepted;
+    if (stream->accepted == 1) {
         stream->first_sequence = sequence;
     }
-    ++stream->accepted;
     stream->last_sequence = sequence;
     ++state_->facts.accepted;
     ++descriptor->facts->accepted_records;
@@ -409,15 +198,16 @@ Result<void> SegmentMetadata::attribute_record(
     state_->max_realtime = std::max(state_->max_realtime, received.realtime_ns);
     state_->first_recording = std::min(state_->first_recording, recording_offset_ns);
     state_->last_recording = std::max(state_->last_recording, recording_offset_ns);
+
     switch (kind) {
-        case RecordSettlementKind::Written:
+        case RecordSettlementKind::Consumed:
             state_->facts.logical_bytes += logical_bytes;
             ++stream->consumed;
-            ++state_->facts.written;
+            ++state_->facts.consumed;
             break;
-        case RecordSettlementKind::KnownFailed:
+        case RecordSettlementKind::KnownUnconsumed:
             ++stream->known_unconsumed;
-            ++state_->facts.known_failed;
+            ++state_->facts.known_unconsumed;
             break;
         case RecordSettlementKind::Unknown:
             ++stream->unknown;
@@ -427,36 +217,43 @@ Result<void> SegmentMetadata::attribute_record(
     return {};
 }
 
-Result<RecordMetadataReservation> SegmentMetadata::reserve_record(
-    StreamId stream_id, rodaq_descriptor_id_t descriptor_id, const time::ClockSample& received,
-    std::uint64_t recording_ns) {
-    if (received.monotonic_ns < state_->identity.playback_anchor.monotonic_ns) {
-        return Status(StatusCode::InvalidArgument, {});
+void SegmentMetadata::observe_usage(const storage::SegmentUsage& usage) noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->facts.file_bytes = usage.file_bytes;
+    state_->facts.seal_reserve_bytes = usage.seal_reserve_bytes;
+    state_->facts.file_count = usage.file_count;
+    state_->facts.dir_count = usage.dir_count;
+    state_->facts.seal_ready = usage.seal_ready != 0;
+    state_->facts.has_output_data = usage.has_output_data != 0;
+}
+
+void SegmentMetadata::record_current_output(
+    OutputSummary summary, std::uint64_t buffered_bytes) noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->facts.current_output = std::move(summary);
+    state_->facts.buffered_bytes = buffered_bytes;
+}
+
+void SegmentMetadata::record_final_output(OutputSummary summary) noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->facts.final_output = std::move(summary);
+    state_->facts.final_output_unknown = false;
+}
+
+void SegmentMetadata::record_final_output_unknown() noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->facts.final_output.reset();
+    state_->facts.final_output_unknown = true;
+}
+
+void SegmentMetadata::record_first_failure(StatusCode status) noexcept {
+    if (status == StatusCode::Ok) {
+        return;
     }
     std::lock_guard<std::mutex> lock(state_->mutex);
-    if (state_->facts.closed) {
-        return Status(StatusCode::InvalidState, {});
+    if (state_->facts.first_failure_status == StatusCode::Ok) {
+        state_->facts.first_failure_status = status;
     }
-    const auto stream = std::find_if(
-        state_->streams.begin(), state_->streams.end(),
-        [&](const auto& entry) { return entry.stream_id == stream_id; });
-    const auto descriptor = std::find_if(
-        state_->descriptors.begin(), state_->descriptors.end(), [&](const auto& entry) {
-            return entry.ready && entry.facts && entry.facts->stream_id == stream_id &&
-                   entry.facts->descriptor_id == descriptor_id;
-        });
-    if (stream == state_->streams.end() || descriptor == state_->descriptors.end()) {
-        return Status(StatusCode::InvalidState, {});
-    }
-    if (state_->facts.pending_admissions >= 65536 ||
-        state_->facts.accepted >= state_->max_records ||
-        state_->facts.pending_admissions >= state_->max_records - state_->facts.accepted) {
-        return Status(StatusCode::ResourceExhausted, {});
-    }
-    ++state_->facts.pending_admissions;
-    return RecordMetadataReservation(
-        state_, static_cast<std::size_t>(stream - state_->streams.begin()),
-        static_cast<std::size_t>(descriptor - state_->descriptors.begin()), received, recording_ns);
 }
 
 void SegmentMetadata::close_admission() {
@@ -471,7 +268,7 @@ SegmentMetadataSnapshot SegmentMetadata::snapshot() const {
 
 Result<data::SegmentManifest> SegmentMetadata::capture_manifest(
     std::vector<data::FileEvidence> files, WallTime committed_at,
-    std::optional<OutputSummary> output_summary) const {
+    OutputSummary output_summary) const {
     try {
         if (files.size() > state_->max_files ||
             std::any_of(files.begin(), files.end(), [&](const auto& file) {
@@ -486,11 +283,10 @@ Result<data::SegmentManifest> SegmentMetadata::capture_manifest(
         {
             std::lock_guard<std::mutex> lock(state_->mutex);
             const auto& facts = state_->facts;
-            if (!facts.closed || facts.accepted == 0 || facts.pending_admissions != 0 ||
-                facts.pending_descriptors != 0 || facts.native_inflight != 0 ||
-                facts.unresolved_owners != 0 || facts.written > facts.accepted ||
-                facts.known_failed > facts.accepted - facts.written ||
-                facts.unknown != facts.accepted - facts.written - facts.known_failed) {
+            if (!facts.closed || facts.accepted == 0 || facts.pending_descriptors != 0 ||
+                facts.consumed != facts.accepted || facts.known_unconsumed != 0 ||
+                facts.unknown != 0 || output_summary.output_units == 0 ||
+                output_summary.output_failures != 0) {
                 return Status(StatusCode::InvalidState, {});
             }
             manifest.identity = state_->identity;
@@ -499,6 +295,10 @@ Result<data::SegmentManifest> SegmentMetadata::capture_manifest(
             manifest.files = std::move(files);
             for (const auto& stream : state_->streams) {
                 if (stream.accepted != 0) {
+                    if (stream.accepted != stream.consumed || stream.known_unconsumed != 0 ||
+                        stream.unknown != 0) {
+                        return Status(StatusCode::InvalidState, {});
+                    }
                     manifest.input_coverage.push_back(stream);
                 }
             }
@@ -507,8 +307,7 @@ Result<data::SegmentManifest> SegmentMetadata::capture_manifest(
                     manifest.descriptors.push_back(*descriptor.facts);
                 }
             }
-            manifest.output_summary = output_summary ? std::move(*output_summary)
-                                                     : OutputSummary{"record", facts.written, 0, 0};
+            manifest.output_summary = std::move(output_summary);
             manifest.first_receive_monotonic = state_->first_receive;
             manifest.last_receive_monotonic = state_->last_receive;
             manifest.min_receive_realtime = state_->min_realtime;

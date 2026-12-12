@@ -271,6 +271,25 @@ export interface StreamRuntimeData {
   freshness: FreshnessInfo;
 }
 
+export interface OutputSummaryData {
+  unit_name: string;
+  output_units: number;
+  policy_unused: number;
+  output_failures: number;
+}
+
+export interface SegmentOutputData extends OutputSummaryData {
+  segment_id: DecimalString;
+  buffered_bytes: number;
+  file_bytes: number;
+  seal_reserve_bytes: number;
+  file_count: number;
+  dir_count: number;
+  seal_ready: boolean;
+  has_output_data: boolean;
+  first_failure_status: number;
+}
+
 export interface PipelineRuntimeData {
   pipeline_id: DecimalString;
   required: boolean;
@@ -287,6 +306,17 @@ export interface PipelineRuntimeData {
     accepted_records: number | null;
     rejected_records: number | null;
     reject_reasons: RejectReasonCount[];
+  };
+  settlement: {
+    consumed_records: number | null;
+    known_unconsumed_records: number | null;
+    unknown_records: number | null;
+    pending_records: number | null;
+    committed_data_count: number | null;
+  };
+  output: {
+    current: SegmentOutputData | null;
+    ended: OutputSummaryData | null;
   };
   queue: {
     records: number | null;
