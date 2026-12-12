@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -40,6 +41,15 @@ public:
     Result<void> attribute_input(std::uint64_t logical_bytes);
     Result<void> observe_usage(const storage::SegmentUsage& usage);
     void mark_effects_possible() noexcept;
+    // True once Storage may have observed native side effects (Open attempted).
+    // A Segment that was never opened settles without producing ended output.
+    bool effects_possible() const noexcept {
+        return effects_possible_.load(std::memory_order_acquire);
+    }
+    // Exactly-once retirement gate for the single settlement authority.
+    bool claim_retirement() noexcept {
+        return !retirement_claimed_.exchange(true, std::memory_order_acq_rel);
+    }
     void invalidate_usage();
     void close_admission();
     Result<data::CommitReservation> handoff_sealed(std::uint64_t storage_bytes);
@@ -59,6 +69,8 @@ private:
         data::VolumeId volume, TaskId task, PipelineId pipeline) noexcept;
 
     mutable std::mutex mutex_;
+    std::atomic<bool> effects_possible_{false};
+    std::atomic<bool> retirement_claimed_{false};
     const storage::PrepareConfig envelope_;
     const std::uint64_t manifest_reserve_{0};
     std::optional<data::VolumeReservation> reservation_;

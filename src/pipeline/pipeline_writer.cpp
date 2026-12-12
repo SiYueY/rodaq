@@ -123,7 +123,12 @@ Result<void> PipelineWriter::record_output(
     OutputSummary summary{
         std::string(facts.unit_name), facts.output_units, facts.policy_unused,
         facts.output_failures};
-    segment.metadata.record_current_output(summary, facts.buffered_bytes);
+    auto observed = segment.metadata.observe_output(
+        summary, facts.buffered_bytes, static_cast<StatusCode>(facts.first_failure_status));
+    if (!observed.ok()) {
+        fail(observed.status().code());
+        return observed;
+    }
     {
         std::lock_guard<std::mutex> lock(progress_mutex_);
         progress_.current_output = std::move(summary);
@@ -133,21 +138,35 @@ Result<void> PipelineWriter::record_output(
 
 Result<void> PipelineWriter::sample_output_once(RecordingSegment& segment, bool final) {
     auto facts = storage_.output_facts();
-    if (facts.ok() && storage::abi::valid_output_facts(facts.value())) {
-        OutputSummary summary{
-            std::string(facts.value().unit_name), facts.value().output_units,
-            facts.value().policy_unused, facts.value().output_failures};
+    if (!facts.ok() || !storage::abi::valid_output_facts(facts.value())) {
+        // A failed or invalid query is never a fabricated zero. Only an actual
+        // final sample may latch terminal-unknown; a current sample is evidence.
         if (final) {
-            segment.metadata.record_final_output(std::move(summary));
-        } else {
-            segment.metadata.record_current_output(std::move(summary), 0);
+            segment.metadata.record_final_output_unknown();
+        }
+        return Status(StatusCode::Unavailable, {});
+    }
+    OutputSummary summary{
+        std::string(facts.value().unit_name), facts.value().output_units,
+        facts.value().policy_unused, facts.value().output_failures};
+    const auto first_failure = static_cast<StatusCode>(facts.value().first_failure_status);
+    if (final) {
+        auto finalized = segment.metadata.finalize_output(
+            std::move(summary), facts.value().buffered_bytes, first_failure);
+        if (!finalized.ok()) {
+            segment.metadata.record_final_output_unknown();
+            fail(finalized.status().code());
+            return finalized;
         }
         return {};
     }
-    if (final) {
-        segment.metadata.record_final_output_unknown();
+    auto observed = segment.metadata.observe_output(
+        std::move(summary), facts.value().buffered_bytes, first_failure);
+    if (!observed.ok()) {
+        fail(observed.status().code());
+        return observed;
     }
-    return Status(StatusCode::Unavailable, {});
+    return {};
 }
 
 Result<void> PipelineWriter::check_output_health(RecordingSegment& segment) {
@@ -156,20 +175,24 @@ Result<void> PipelineWriter::check_output_health(RecordingSegment& segment) {
     }
     auto facts = storage_.output_facts();
     if (!facts.ok()) {
-        segment.metadata.record_final_output_unknown();
+        // A health query failure during operation is fault evidence, not a final
+        // fact: the terminal result is established only by Seal/Abort.
         segment.metadata.record_first_failure(facts.status().code());
         health_failed_ = true;
         fail(facts.status().code());
         return facts.status();
     }
     if (!storage::abi::valid_output_facts(facts.value())) {
-        segment.metadata.record_final_output_unknown();
         segment.metadata.record_first_failure(StatusCode::Internal);
         health_failed_ = true;
         fail(StatusCode::Internal);
         return Status(StatusCode::Internal, "Invalid Storage OutputFacts");
     }
-    (void)record_output(segment, facts.value());
+    auto observed = record_output(segment, facts.value());
+    if (!observed.ok()) {
+        health_failed_ = true;
+        return observed;
+    }
     if (facts.value().output_failures != 0) {
         health_failed_ = true;
         const auto code = facts.value().first_failure_status == RODAQ_STATUS_OK
@@ -652,9 +675,15 @@ Result<void> PipelineWriter::abort_segment(
     // query makes the final output unknown rather than replaying stale facts.
     auto final_facts = storage_.output_facts();
     if (final_facts.ok() && storage::abi::valid_output_facts(final_facts.value())) {
-        segment->metadata.record_final_output(OutputSummary{
+        OutputSummary summary{
             std::string(final_facts.value().unit_name), final_facts.value().output_units,
-            final_facts.value().policy_unused, final_facts.value().output_failures});
+            final_facts.value().policy_unused, final_facts.value().output_failures};
+        auto finalized = segment->metadata.finalize_output(
+            std::move(summary), final_facts.value().buffered_bytes,
+            static_cast<StatusCode>(final_facts.value().first_failure_status));
+        if (!finalized.ok()) {
+            segment->metadata.record_final_output_unknown();
+        }
     } else {
         segment->metadata.record_final_output_unknown();
     }
@@ -727,14 +756,23 @@ Result<storage::SegmentSealResult> PipelineWriter::seal(
     }
     auto sealed = storage_.seal_segment(reason, deadline);
     if (!sealed.ok()) {
-        (void)sample_output_once(*segment, true);
+        // Seal failure keeps the immediate query as current/fault evidence only.
+        // Abort establishes the terminal facts; do not predeclare them final.
+        (void)sample_output_once(*segment, false);
         fail(sealed.status().code());
         return sealed.status();
     }
     const auto& final = sealed.value().final_output;
-    segment->metadata.record_final_output(OutputSummary{
-        std::string(final.unit_name), final.output_units, final.policy_unused,
-        final.output_failures});
+    auto finalized = segment->metadata.finalize_output(
+        OutputSummary{
+            std::string(final.unit_name), final.output_units, final.policy_unused,
+            final.output_failures},
+        final.buffered_bytes, static_cast<StatusCode>(final.first_failure_status));
+    if (!finalized.ok()) {
+        (void)sample_output_once(*segment, false);
+        fail(StatusCode::DataLoss);
+        return Status(StatusCode::DataLoss, "SealResult inconsistent with trusted output facts");
+    }
     if (sealed.value().total_physical_bytes > physical.reserved_bytes) {
         segment->invalidate_usage();
         fail(StatusCode::DataLoss);

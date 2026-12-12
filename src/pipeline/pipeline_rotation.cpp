@@ -164,7 +164,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::seal_witho
                 return aborted.status();
             }
         }
-        (void)retire_segment(old);
+        auto retire_status = retire_segment(old);
+        if (!retire_status.ok()) {
+            return retire_status.status();
+        }
         std::atomic_store(&out->segment, std::shared_ptr<RecordingSegment>{});
         data_settled = true;
         empty_settled = true;
@@ -183,7 +186,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::seal_witho
                 return aborted.status();
             }
         }
-        (void)retire_segment(old);
+        auto retire_status = retire_segment(old);
+        if (!retire_status.ok()) {
+            return retire_status.status();
+        }
         std::atomic_store(&out->segment, std::shared_ptr<RecordingSegment>{});
         data_settled = true;
         empty_settled = true;
@@ -213,7 +219,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::seal_witho
         if (!aborted.ok()) {
             return aborted.status();
         }
-        (void)retire_segment(old);
+        auto retire_status = retire_segment(old);
+        if (!retire_status.ok()) {
+            return retire_status.status();
+        }
         std::atomic_store(&out->segment, std::shared_ptr<RecordingSegment>{});
         data_work = 0;
         data_settled = true;
@@ -228,7 +237,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::seal_witho
         if (!settled.ok()) {
             return settled.status();
         }
-        (void)retire_segment(old);
+        auto retire_status = retire_segment(old);
+        if (!retire_status.ok()) {
+            return retire_status.status();
+        }
         std::atomic_store(&out->segment, std::shared_ptr<RecordingSegment>{});
         data_work = 0;
         data_settled = true;
@@ -244,7 +256,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::seal_witho
     if (!handoff.ok()) {
         return handoff.status();
     }
-    (void)retire_segment(old);
+    auto retire_status = retire_segment(old);
+    if (!retire_status.ok()) {
+        return retire_status.status();
+    }
     std::atomic_store(&out->segment, std::shared_ptr<RecordingSegment>{});
     current_finalized = true;
     data_handed_off = true;
@@ -374,24 +389,54 @@ Result<void> PipelineController::State::retire_segment(
         return Status(StatusCode::InvalidArgument, {});
     }
     const auto facts = segment->metadata.snapshot();
+    const bool opened = segment->effects_possible();
     std::lock_guard<std::mutex> lock(segments);
-    auto added = add_segment_records(closed_records, facts, true);
+    // Exactly one settlement authority: a repeated retirement for the same
+    // Segment is a no-op instead of a double accumulation. The claim and the
+    // aggregate update happen under the same state lock.
+    if (!segment->claim_retirement()) {
+        return {};
+    }
+
+    // Compute the whole next aggregate in temporaries. Publish only after every
+    // checked add succeeds so a failure never leaves partially accumulated facts.
+    SegmentMetadataSnapshot next_closed = closed_records;
+    auto added = add_segment_records(next_closed, facts, true);
     if (!added.ok()) {
+        ended_output_unknown = true;
         return added;
     }
-    if (facts.consumed != 0) {
-        if (!facts.final_output || facts.final_output_unknown) {
-            ended_output_unknown = true;
-        } else if (!ended_output) {
-            ended_output = *facts.final_output;
-        } else if (
-            ended_output->unit_name != facts.final_output->unit_name ||
-            !add(ended_output->output_units, facts.final_output->output_units) ||
-            !add(ended_output->policy_unused, facts.final_output->policy_unused) ||
-            !add(ended_output->output_failures, facts.final_output->output_failures)) {
-            ended_output_unknown = true;
+
+    bool next_unknown = ended_output_unknown;
+    std::optional<OutputSummary> next_ended = ended_output;
+    if (opened) {
+        // Ended output is decided by real Open/terminal evidence, never by
+        // consumed != 0. An opened Segment with zero consumed can still own a
+        // trustworthy final fact set (for example a K=0 output failure), and an
+        // unopened Segment with no native side effect owns no ended output.
+        if (facts.final_output_unknown || !facts.final_output.has_value()) {
+            next_unknown = true;
+        } else if (!next_unknown) {
+            if (!next_ended.has_value()) {
+                next_ended = *facts.final_output;
+            } else if (next_ended->unit_name != facts.final_output->unit_name) {
+                next_unknown = true;
+            } else {
+                OutputSummary candidate = *next_ended;
+                if (!add(candidate.output_units, facts.final_output->output_units) ||
+                    !add(candidate.policy_unused, facts.final_output->policy_unused) ||
+                    !add(candidate.output_failures, facts.final_output->output_failures)) {
+                    next_unknown = true;
+                } else {
+                    next_ended = std::move(candidate);
+                }
+            }
         }
     }
+
+    closed_records = std::move(next_closed);
+    ended_output = std::move(next_ended);
+    ended_output_unknown = next_unknown;
     return {};
 }
 
@@ -611,7 +656,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
                 return aborted.status();
             }
         }
-        (void)retire_segment(old);
+        auto retire_status = retire_segment(old);
+        if (!retire_status.ok()) {
+            return retire_status.status();
+        }
         {
             std::lock_guard<std::mutex> slots(segments);
             retained.reset();
@@ -676,7 +724,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
             if (!settled.ok()) {
                 return settled.status();
             }
-            (void)retire_segment(old);
+            auto retire_status = retire_segment(old);
+            if (!retire_status.ok()) {
+                return retire_status.status();
+            }
             retired.reset();
             if (!valid_empty) {
                 output->fail(StatusCode::DataLoss);
@@ -688,7 +739,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
             if (!built.ok()) {
                 return built.status();
             }
-            (void)retire_segment(old);
+            auto retire_status = retire_segment(old);
+            if (!retire_status.ok()) {
+                return retire_status.status();
+            }
             handoff.emplace(std::move(built.value()));
         }
     } else {
@@ -705,7 +759,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
                 return aborted.status();
             }
         }
-        (void)retire_segment(old);
+        auto retire_status = retire_segment(old);
+        if (!retire_status.ok()) {
+            return retire_status.status();
+        }
     }
     {
         std::lock_guard<std::mutex> slots(segments);

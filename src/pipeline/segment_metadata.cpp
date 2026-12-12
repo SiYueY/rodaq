@@ -19,6 +19,28 @@ struct DescriptorEntry {
     bool ready{false};
 };
 
+// Owner cross-snapshot contract (Pipeline §5.1.1): unit_name is stable within a
+// Segment, output_failures never decreases, and the first non-OK failure status
+// is latched. output_units/buffered_bytes may legitimately move in either
+// direction (for example a legal domain discard).
+StatusCode validate_output_observation(
+    const SegmentMetadataSnapshot& trusted, const OutputSummary& next,
+    StatusCode first_failure) noexcept {
+    if (trusted.current_output.has_value()) {
+        if (trusted.current_output->unit_name != next.unit_name) {
+            return StatusCode::DataLoss;
+        }
+        if (next.output_failures < trusted.current_output->output_failures) {
+            return StatusCode::DataLoss;
+        }
+    }
+    if (trusted.first_failure_status != StatusCode::Ok && first_failure != StatusCode::Ok &&
+        first_failure != trusted.first_failure_status) {
+        return StatusCode::DataLoss;
+    }
+    return StatusCode::Ok;
+}
+
 }  // namespace
 
 Result<std::uint64_t> unsettled_record_count(const SegmentMetadataSnapshot& snapshot) {
@@ -227,17 +249,35 @@ void SegmentMetadata::observe_usage(const storage::SegmentUsage& usage) noexcept
     state_->facts.has_output_data = usage.has_output_data != 0;
 }
 
-void SegmentMetadata::record_current_output(
-    OutputSummary summary, std::uint64_t buffered_bytes) noexcept {
+Result<void> SegmentMetadata::observe_output(
+    OutputSummary summary, std::uint64_t buffered_bytes, StatusCode first_failure) noexcept {
     std::lock_guard<std::mutex> lock(state_->mutex);
+    const auto status = validate_output_observation(state_->facts, summary, first_failure);
+    if (status != StatusCode::Ok) {
+        return Status(status, {});
+    }
+    if (first_failure != StatusCode::Ok && state_->facts.first_failure_status == StatusCode::Ok) {
+        state_->facts.first_failure_status = first_failure;
+    }
     state_->facts.current_output = std::move(summary);
     state_->facts.buffered_bytes = buffered_bytes;
+    return {};
 }
 
-void SegmentMetadata::record_final_output(OutputSummary summary) noexcept {
+Result<void> SegmentMetadata::finalize_output(
+    OutputSummary summary, std::uint64_t buffered_bytes, StatusCode first_failure) noexcept {
     std::lock_guard<std::mutex> lock(state_->mutex);
+    const auto status = validate_output_observation(state_->facts, summary, first_failure);
+    if (status != StatusCode::Ok) {
+        return Status(status, {});
+    }
+    if (first_failure != StatusCode::Ok && state_->facts.first_failure_status == StatusCode::Ok) {
+        state_->facts.first_failure_status = first_failure;
+    }
     state_->facts.final_output = std::move(summary);
     state_->facts.final_output_unknown = false;
+    state_->facts.buffered_bytes = buffered_bytes;
+    return {};
 }
 
 void SegmentMetadata::record_final_output_unknown() noexcept {

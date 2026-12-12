@@ -570,7 +570,11 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
                 aborted.status().code(),
                 std::string("polluted abort failed: ") + std::string(aborted.status().message()));
         }
-        (void)state_->retire_segment(segment);
+        auto retire_status = state_->retire_segment(segment);
+        if (!retire_status.ok()) {
+            output->fail(retire_status.status().code());
+            return retire_status.status();
+        }
         std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
         state_->data_work = 0;
         state_->data_settled = true;
@@ -586,7 +590,11 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
         if (!aborted.ok()) {
             return Status(aborted.status().code(), "empty abort failed");
         }
-        (void)state_->retire_segment(segment);
+        auto retire_status = state_->retire_segment(segment);
+        if (!retire_status.ok()) {
+            output->fail(retire_status.status().code());
+            return retire_status.status();
+        }
         std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
         state_->data_settled = true;
         state_->empty_settled = true;
@@ -600,7 +608,11 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
         if (!aborted.ok()) {
             return Status(aborted.status().code(), "health abort failed");
         }
-        (void)state_->retire_segment(segment);
+        auto retire_status = state_->retire_segment(segment);
+        if (!retire_status.ok()) {
+            output->fail(retire_status.status().code());
+            return retire_status.status();
+        }
         std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
         state_->data_work = 0;
         state_->data_settled = true;
@@ -630,7 +642,11 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
         if (!aborted.ok()) {
             return Status(aborted.status().code(), "seal abort failed");
         }
-        (void)state_->retire_segment(segment);
+        auto retire_status = state_->retire_segment(segment);
+        if (!retire_status.ok()) {
+            output->fail(retire_status.status().code());
+            return retire_status.status();
+        }
         std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
         state_->data_work = 0;
         state_->data_settled = true;
@@ -646,7 +662,11 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
         if (!settled.ok()) {
             return settled.status();
         }
-        (void)state_->retire_segment(segment);
+        auto retire_status = state_->retire_segment(segment);
+        if (!retire_status.ok()) {
+            output->fail(retire_status.status().code());
+            return retire_status.status();
+        }
         std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
         state_->data_work = 0;
         state_->data_settled = true;
@@ -663,7 +683,11 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
     if (!handoff.ok()) {
         return handoff.status();
     }
-    (void)state_->retire_segment(segment);
+    auto retire_status = state_->retire_segment(segment);
+    if (!retire_status.ok()) {
+        output->fail(retire_status.status().code());
+        return retire_status.status();
+    }
     state_->current_finalized = true;
     state_->data_handed_off = true;
     return std::optional<data::SealedSegment>(std::move(handoff.value()));

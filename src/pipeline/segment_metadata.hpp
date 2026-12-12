@@ -68,8 +68,17 @@ public:
         const time::ClockSample& received, std::uint64_t recording_offset_ns,
         RecordSettlementKind kind, std::uint64_t logical_bytes);
     void observe_usage(const storage::SegmentUsage& usage) noexcept;
-    void record_current_output(OutputSummary summary, std::uint64_t buffered_bytes) noexcept;
-    void record_final_output(OutputSummary summary) noexcept;
+    // Validates and records the latest trusted current Storage output facts.
+    // A violation of the owner cross-snapshot contract (unit drift, decreasing
+    // output_failures, mutable first failure) returns DataLoss without mutating
+    // the trusted snapshot.
+    Result<void> observe_output(
+        OutputSummary summary, std::uint64_t buffered_bytes, StatusCode first_failure) noexcept;
+    // Validates and records the single final Storage output fact set after a
+    // real Seal/Abort. Same cross-snapshot checks; an invalid final fact set is
+    // never stored and the caller must treat the final output as unknown.
+    Result<void> finalize_output(
+        OutputSummary summary, std::uint64_t buffered_bytes, StatusCode first_failure) noexcept;
     void record_final_output_unknown() noexcept;
     void record_first_failure(StatusCode status) noexcept;
     void close_admission();
