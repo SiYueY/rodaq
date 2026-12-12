@@ -1332,6 +1332,12 @@ TEST_F(PipelineControllerTest, TwoPipelineControllersRetainIndependentImmutableP
         options.definition.segment_policy.targets =
             index == 0 ? rodaq::LimitTargets::duration(100ms).value()
                        : rodaq::LimitTargets::physical_bytes(1).value();
+        if (index == 1) {
+            for (std::size_t stream = 0; stream < options.streams.size(); ++stream) {
+                options.streams[stream].stream_id += 2;
+                options.definition.streams[stream].stream_id += 2;
+            }
+        }
         auto created = pipeline::PipelineController::create(options);
         ASSERT_TRUE(created.ok());
         // The caller's mutable draft is no longer the running definition owner.
