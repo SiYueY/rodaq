@@ -414,9 +414,14 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::advance_fu
 
 Result<void> PipelineController::State::reject_closed_segment(
     const std::shared_ptr<RecordingSegment>& segment) {
-    auto discarded = output->execute(output, [owner = output, segment] {
-        return owner->writer->discard_closed_staging(segment);
-    });
+    // execute waits for actual return; this State remains owned by the caller.
+    return output->execute(
+        output, [this, segment] { return reject_closed_segment_on_writer(segment); });
+}
+
+Result<void> PipelineController::State::reject_closed_segment_on_writer(
+    const std::shared_ptr<RecordingSegment>& segment) {
+    auto discarded = output->writer->discard_closed_staging(segment);
     if (!discarded.ok()) {
         return discarded;
     }
@@ -610,7 +615,10 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
             std::lock_guard<std::mutex> serial(output->mutex);
             const bool forced = output->writer && (output->writer->hard_envelope_reached() ||
                                                    output->writer->has_pending_tail());
-            if (trigger == RotationTrigger::Scheduled && !forced) {
+            // A preceding ordered Boundary may have retired this owner while
+            // successor preparation waited on the Writer lane.
+            defer_soft = std::atomic_load(&output->segment) != old;
+            if (!defer_soft && trigger == RotationTrigger::Scheduled && !forced) {
                 // Under Gate + Writer scheduling locks, no new Record can be
                 // admitted or native mutation scheduled before this cut.
                 // If any input remains, defer rather than force a soft seal.

@@ -143,7 +143,7 @@ export default {
     stopped: '已停止', running: '运行中', paused: '已暂停', idle: '空闲', preparing: '准备中',
     active: '活动', degraded: '降级', draining: '排空中', protected: '保护中', failed: '失败',
     configure: '配置', start: '启动', pause: '暂停', resume: '恢复', stop: '停止',
-    reset: '重置', retire: '退役', accepted: '已接纳', in_progress: '进行中',
+    reset: '重置', retire: '退役', trigger_boundary: '边界操作', accepted: '已接纳', in_progress: '进行中',
     succeeded: '成功', partially_succeeded: '部分成功', superseded: '已被取代',
     starting: '启动中', ready: '就绪', fresh: '新鲜', stale: '过期', unknown: '未知',
     normal: '正常', low: '偏低', critical: '严重', acquisition: '采集',

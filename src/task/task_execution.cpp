@@ -16,6 +16,8 @@
 
 #include "../data/data_catalog.hpp"
 #include "../data/volume_capacity.hpp"
+#include "../uuid.hpp"
+#include "identity.hpp"
 
 namespace rodaq {
 namespace {
@@ -169,7 +171,7 @@ bool RunExecution::resources_settled(bool own_close) {
     std::vector<RunPipeline> snapshot;
     {
         std::lock_guard<std::mutex> lock(mutex);
-        if (!preparation_returned || (closing && !own_close) || rotating) {
+        if (!preparation_returned || (closing && !own_close) || rotating || boundary_jobs != 0) {
             return false;
         }
         snapshot = pipelines;
@@ -617,7 +619,7 @@ void TaskService::State::start_close(
                 std::unique_lock<std::mutex> elock(execution->mutex);
                 const auto ready = [&] {
                     return !execution->closing && execution->preparation_returned &&
-                           !execution->rotating;
+                           !execution->rotating && execution->boundary_jobs == 0;
                 };
                 if (!ready() && (!operation_id || !execution->changed.wait_for(
                                                       elock, exec_opts.native_timeout, ready))) {
@@ -1183,6 +1185,259 @@ Result<void> TaskService::refresh_execution_facts(
     return {};
 }
 
+Result<OperationId> TaskService::trigger_boundary(
+    TaskId task_id, const BoundaryRequest& boundary, const RequestIdentity& request,
+    const ControlPrecondition& precondition) {
+    auto slot = state_->enter_request();
+    if (!slot.ok()) {
+        return slot.status();
+    }
+    auto valid = task::validate_request_identity(request);
+    if (!valid.ok()) {
+        return valid.status();
+    }
+    if (!uuid::nonzero(task_id.value) || boundary.pipeline_id == 0) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+    constexpr std::size_t kMaxBoundaryMetadataBytes = 64U * 1024U;
+    if (boundary.metadata_json.size() > kMaxBoundaryMetadataBytes ||
+        boundary.metadata_format.size() > kMaxBoundaryMetadataBytes) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+    storage::BoundaryAction action = 0;
+    switch (boundary.action) {
+        case BoundaryAction::BeginUnit:
+            action = RODAQ_BOUNDARY_BEGIN_UNIT;
+            break;
+        case BoundaryAction::FinishUnit:
+            action = RODAQ_BOUNDARY_FINISH_UNIT;
+            break;
+        case BoundaryAction::DiscardUnit:
+            action = RODAQ_BOUNDARY_DISCARD_UNIT;
+            break;
+        default:
+            return Status(StatusCode::InvalidArgument, {});
+    }
+    auto metadata = data::normalize_descriptor_metadata(
+        boundary.metadata_format, boundary.metadata_json, kMaxBoundaryMetadataBytes);
+    if (!metadata.ok()) {
+        return metadata.status();
+    }
+    auto entry = state_->find(task_id);
+    if (!entry) {
+        return Status(StatusCode::NotFound, {});
+    }
+    if (!state_->options->execution || !state_->options->execution->cleanup_lane) {
+        return Status(StatusCode::Unavailable, {});
+    }
+    struct BoundaryJob final : Work {
+        std::shared_ptr<State> owner;
+        std::shared_ptr<task::TaskEntry> entry;
+        std::shared_ptr<task::RunExecution> execution;
+        std::shared_ptr<pipeline::ControlReply<pipeline::BoundaryControlOutcome>> reply;
+        std::shared_ptr<pipeline::PipelineController> controller;
+        OperationSnapshot operation;
+        plugin::Deadline deadline{plugin::Deadline::infinite()};
+
+        void finish(const Result<pipeline::BoundaryControlOutcome>& result) noexcept {
+            std::lock_guard<std::mutex> lock(entry->control_mutex);
+            operation.state = result.ok() ? OperationState::Succeeded : OperationState::Failed;
+            operation.terminal_at = task::control_wall_now();
+            operation.status_code = result.ok() ? StatusCode::Ok : result.status().code();
+            if (!result.ok()) {
+                operation.failure_domain = FailureDomain::Storage;
+                operation.retryability = Retryability::AfterConditionChange;
+                if (!reply->dispatched()) {
+                    operation.failure_domain = FailureDomain::TaskControl;
+                } else if (
+                    operation.status_code != StatusCode::InvalidState &&
+                    operation.status_code != StatusCode::NotFound) {
+                    operation.data_impact = DataImpact::PersistenceUnknown;
+                    operation.retryability = Retryability::ManualRecoveryRequired;
+                }
+            }
+            if (!entry->operations.update_if_pending(operation)) {
+                return;
+            }
+            if (entry->control_generation == operation.control_generation &&
+                entry->current_operation &&
+                entry->current_operation->operation_id == operation.operation_id) {
+                entry->current_operation = std::move(operation);
+                owner->publish_locked(*entry);
+            }
+        }
+
+        void run() noexcept override {
+            struct ActualOwner {
+                BoundaryJob& job;
+                ~ActualOwner() noexcept {
+                    {
+                        std::lock_guard<std::mutex> lock(job.execution->mutex);
+                        --job.execution->boundary_jobs;
+                        job.execution->changed.notify_all();
+                    }
+                    job.owner->active_jobs.fetch_sub(1, std::memory_order_release);
+                }
+            } actual{*this};
+            try {
+                auto result = reply->wait(deadline);
+                if (!result.ok() && result.status().code() == StatusCode::DeadlineExceeded &&
+                    !reply->cancel_undispatched(Status(StatusCode::DeadlineExceeded, {})) &&
+                    !reply->settled()) {
+                    (void)controller->establish_control_fence();
+                    std::lock_guard<std::mutex> lock(execution->mutex);
+                    if (execution->failure == StatusCode::Ok) {
+                        execution->failure = StatusCode::DeadlineExceeded;
+                    }
+                }
+                finish(result);
+                // Observer expiry does not return native execution capacity or
+                // the admitted command's owner. Actual completion alone does.
+                if (!reply->settled()) {
+                    (void)reply->wait(plugin::Deadline::infinite());
+                }
+            } catch (...) {
+                finish(Status(StatusCode::Internal, {}));
+                (void)reply->wait(plugin::Deadline::infinite());
+            }
+        }
+    };
+    try {
+        BoundaryRequest normalized = boundary;
+        normalized.metadata_json = std::move(metadata.value());
+        task::RequestSignature signature{
+            OperationKind::TriggerBoundary, precondition, {}, normalized};
+        const auto now = task::control_wall_now();
+        std::lock_guard<std::mutex> lock(entry->control_mutex);
+        auto replay = entry->operations.find_request(request.request_key, signature, now);
+        if (replay.ok() || replay.status().code() != StatusCode::NotFound) {
+            return replay;
+        }
+        if (entry->retired) {
+            return Status(StatusCode::NotFound, {});
+        }
+        if (precondition.has_expected_control_generation &&
+            precondition.expected_control_generation != entry->control_generation) {
+            return Status(StatusCode::Conflict, "Stale control_generation");
+        }
+        if (entry->configuring || entry->resetting || entry->retiring ||
+            entry->config_authority != task::ConfigAuthority::Known ||
+            entry->desired_state != DesiredState::Running || !entry->execution) {
+            return Status(StatusCode::InvalidState, {});
+        }
+        auto execution = entry->execution;
+        const auto condition = execution->condition(entry->desired_state);
+        if (condition != ExecutionCondition::Active && condition != ExecutionCondition::Degraded) {
+            return Status(StatusCode::InvalidState, {});
+        }
+        std::unique_lock<std::mutex> execution_lock(execution->mutex);
+        if (!execution->opened || execution->fenced || execution->closing || execution->rotating ||
+            execution->failure != StatusCode::Ok) {
+            return Status(StatusCode::InvalidState, {});
+        }
+        std::shared_ptr<pipeline::PipelineController> target;
+        for (const auto& pipe : execution->pipelines) {
+            if (pipe.active && pipe.controller) {
+                auto snapshot = pipe.controller->snapshot();
+                if (!snapshot.ok()) {
+                    return snapshot.status();
+                }
+                if (snapshot->identity.pipeline_id == normalized.pipeline_id) {
+                    if (target ||
+                        snapshot->identity.control_generation != execution->control_generation) {
+                        return Status(StatusCode::Conflict, {});
+                    }
+                    if (!snapshot->gate.open || snapshot->failure != StatusCode::Ok) {
+                        return Status(StatusCode::InvalidState, {});
+                    }
+                    target = pipe.controller;
+                }
+            }
+        }
+        if (!target) {
+            return Status(StatusCode::NotFound, "Boundary target is not active");
+        }
+        auto reservation = target->reserve_boundary_control();
+        if (!reservation.ok()) {
+            return reservation.status();
+        }
+        auto deadline = plugin::Deadline::after(state_->options->execution->native_timeout);
+        auto id = task::new_operation_id();
+        if (!deadline.ok() || !id.ok()) {
+            return deadline.ok() ? id.status() : deadline.status();
+        }
+        OperationSnapshot op;
+        op.operation_id = id.value();
+        op.kind = OperationKind::TriggerBoundary;
+        op.state = OperationState::InProgress;
+        op.control_generation = entry->control_generation;
+        op.accepted_at = now;
+        op.boundary_target = BoundaryTarget{normalized.pipeline_id, normalized.action};
+        auto history = entry->operations;
+        auto recorded = history.record(request.request_key, signature, op, now);
+        if (!recorded.ok()) {
+            return recorded.status();
+        }
+        auto job = std::make_shared<BoundaryJob>();
+        job->owner = state_;
+        job->entry = entry;
+        job->execution = execution;
+        job->controller = target;
+        job->operation = op;
+        job->deadline = deadline.value();
+        job->reply = std::make_shared<pipeline::ControlReply<pipeline::BoundaryControlOutcome>>();
+        pipeline::BoundaryControlItem command{
+            action,
+            std::move(normalized.metadata_format),
+            std::move(normalized.metadata_json),
+            deadline.value(),
+            execution->control_generation,
+            job->reply,
+            {}};
+        command.publish = [options = state_->options->execution, entry,
+                           target](data::SealedSegment work) -> Result<DataId> {
+            const auto segment_id = work.segment_id;
+            std::optional<data::SealedSegment> sealed(std::move(work));
+            StatusCode failure = StatusCode::Ok;
+            DataImpact impact = DataImpact::None;
+            commit_sealed_segment(*options, entry, target, sealed, failure, impact);
+            if (failure != StatusCode::Ok) {
+                return Status(failure, {});
+            }
+            auto observed = target->snapshot();
+            if (!observed.ok()) {
+                return observed.status();
+            }
+            if (!observed->last_committed_data ||
+                observed->last_committed_data->value != segment_id) {
+                return Status(StatusCode::Internal, "Missing Boundary Publication fact");
+            }
+            return *observed->last_committed_data;
+        };
+        ++execution->boundary_jobs;
+        state_->active_jobs.fetch_add(1, std::memory_order_release);
+        auto submitted = state_->options->execution->cleanup_lane->submit(job);
+        if (!submitted.ok()) {
+            --execution->boundary_jobs;
+            state_->active_jobs.fetch_sub(1, std::memory_order_release);
+            return submitted.status();
+        }
+        auto published =
+            target->publish_boundary(std::move(reservation.value()), std::move(command));
+        if (!published.ok()) {
+            job->reply->complete(published.status());
+            return published.status();
+        }
+        entry->operations.swap(history);
+        entry->current_operation = op;
+        execution_lock.unlock();
+        state_->publish_locked(*entry);
+        return id.value();
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+}
+
 Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
     if (!state_->options->execution || !state_->options->execution->allocate_segment_id) {
         return {};
@@ -1213,7 +1468,8 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
                 }
                 (void)pipe.controller->maintenance();
                 auto check = pipe.controller->rotation_due(now_monotonic);
-                if (check.ok() && check.value()) {
+                if (check.ok() && check.value() &&
+                    (exec->boundary_jobs == 0 || pipe.controller->input_cut_required())) {
                     due = true;
                     break;
                 }

@@ -353,6 +353,7 @@ struct PipelineController::State {
     std::array<std::pair<std::uint64_t, std::uint64_t>, 2> acknowledged{};
     std::size_t acknowledged_next{0};
 
+    Result<BoundaryControlOutcome> dispatch_boundary(const BoundaryControlItem& command);
     Result<std::optional<data::SealedSegment>> finish_rotation(plugin::Deadline deadline);
     // Close-path hard-envelope cut: admission is already closed, so no Gate
     // watermark is required. Installs a fresh successor Segment.
@@ -364,6 +365,7 @@ struct PipelineController::State {
         plugin::Deadline deadline, storage::SealReason reason);
     // Reject a native-closed Segment before moving its reservation to Commit.
     Result<void> reject_closed_segment(const std::shared_ptr<RecordingSegment>& segment);
+    Result<void> reject_closed_segment_on_writer(const std::shared_ptr<RecordingSegment>& segment);
     // Adds one final Segment fact set to the Instance aggregate exactly once.
     Result<void> retire_segment(const std::shared_ptr<RecordingSegment>& segment);
     // Records admitted inputs that terminated before any Segment existed.

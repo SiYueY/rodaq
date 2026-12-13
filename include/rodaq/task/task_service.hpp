@@ -83,6 +83,10 @@ public:
     RODAQ_API Result<OperationId> retire(
         TaskId task_id, const RequestIdentity& request, const ControlPrecondition& precondition);
 
+    RODAQ_API Result<OperationId> trigger_boundary(
+        TaskId task_id, const BoundaryRequest& boundary, const RequestIdentity& request,
+        const ControlPrecondition& precondition);
+
     RODAQ_API Result<TaskSnapshot> get_task(TaskId task_id) const;
     RODAQ_API Result<TaskRuntimeSnapshot> get_runtime_snapshot(TaskId task_id) const;
     RODAQ_API Result<TaskConfig> get_active_config(TaskId task_id) const;

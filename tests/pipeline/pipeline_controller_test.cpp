@@ -27,6 +27,14 @@
 namespace rodaq {
 
 struct TaskServiceContractAccess {
+    static Result<void> close_admission(TaskService& service) { return service.close_admission(); }
+    static Result<void> drain_shutdown(TaskService& service) { return service.drain_shutdown(); }
+    static bool shutdown_settled(TaskService& service) { return service.shutdown_settled(); }
+
+    static Result<void> schedule_rotation(TaskService& service, std::uint64_t now) {
+        return service.schedule_rotation(now);
+    }
+
     static Result<void> apply_retention(TaskService& service, data::DataCatalog& catalog) {
         return service.apply_retention(catalog);
     }
@@ -422,6 +430,794 @@ protected:
     std::shared_ptr<rodaq::ExecutionLane> lane_;
 };
 
+class OrderedBoundaryTest : public PipelineControllerTest {
+protected:
+    void TearDown() override {
+        std::ofstream(root_ / "boundary-release").put('1');
+        std::ofstream(root_ / "write-release").put('1');
+        std::ofstream(root_ / "source-release").put('1');
+        if (service_) {
+            auto snapshot = service_->get_task(task_);
+            if (snapshot.ok() && snapshot->desired_state != rodaq::DesiredState::Stopped) {
+                auto stop = service_->stop(task_, {"teardown-stop"}, {});
+                if (stop.ok()) {
+                    (void)terminal(stop.value());
+                }
+            }
+        }
+        if (control_) {
+            EXPECT_TRUE(control_->wait_idle(std::chrono::steady_clock::now() + 3s).ok());
+        }
+        if (controller_) {
+            (void)controller_->establish_control_fence();
+            (void)controller_->close_admission(2);
+            auto drained = controller_->drain(soon());
+            if (drained.ok() && drained.value()) {
+                auto& sealed = *drained.value();
+                const auto work = sealed.work_id;
+                const auto segment = sealed.segment_id;
+                EXPECT_TRUE(catalog_->abort(sealed).ok());
+                EXPECT_TRUE(controller_->acknowledge_data(work, segment).ok());
+            }
+            EXPECT_TRUE(controller_->cleanup(soon()).ok());
+        }
+        service_.reset();
+        controller_.reset();
+        if (control_) {
+            EXPECT_TRUE(control_->shutdown(std::chrono::steady_clock::now() + 3s).ok());
+        }
+        control_.reset();
+        PipelineControllerTest::TearDown();
+    }
+
+    void start(
+        std::string mode, bool latch = false, std::chrono::nanoseconds timeout = 2s,
+        unsigned record_limit = 4, bool per_record = false, std::string extra_storage = {}) {
+        control_ = rodaq::ExecutionLane::create(2, 32).value();
+        auto opened = open_test_task_service(control_, controller_, &execution_);
+        ASSERT_TRUE(opened.ok());
+        service_ = std::move(opened.value());
+        execution_->native_timeout = timeout;
+        const auto json_path = [&](const char* name) { return (root_ / name).string(); };
+        std::string storage =
+            "{\"boundary_mode\":\"" + mode + "\",\"event_log\":\"" + json_path("events") + "\"";
+        if (latch) {
+            storage += ",\"boundary_entered_path\":\"" + json_path("boundary-entered") +
+                       "\",\"boundary_release_path\":\"" + json_path("boundary-release") + "\"";
+            std::ofstream(root_ / "boundary-release").put('1');
+        }
+        if (!extra_storage.empty()) {
+            storage += "," + extra_storage;
+        }
+        storage += "}";
+        const auto source =
+            "{\"streams\":[\"first\",\"second\"],\"mode\":\"scripted\",\"record_limit\":" +
+            std::to_string(record_limit) +
+            ",\"script_per_record\":" + (per_record ? "true" : "false") +
+            ","
+            "\"payload_bytes\":4,\"period_us\":1000,\"script_release_path\":\"" +
+            json_path("source-release") + "\"}";
+        rodaq::TaskConfig config;
+        config.pipelines = {make_options(7, 1, storage, source).definition};
+        config.pipelines[0].pipeline_id = 0;
+        for (auto& stream : config.pipelines[0].streams) {
+            stream.stream_id = 0;
+        }
+        auto created = service_->create_task(config, {"create"});
+        ASSERT_TRUE(created.ok()) << created.status().message();
+        task_ = created.value();
+        pipeline_ = service_->get_active_config(task_).value().pipelines[0].pipeline_id;
+        auto running = service_->start(task_, {"start"}, {true, 1});
+        ASSERT_TRUE(running.ok());
+        ASSERT_EQ(terminal(running.value()).state, rodaq::OperationState::Succeeded);
+    }
+
+    rodaq::OperationSnapshot terminal(rodaq::OperationId operation) {
+        rodaq::OperationSnapshot result;
+        const auto until = std::chrono::steady_clock::now() + 3s;
+        do {
+            result = service_->get_operation(task_, operation).value();
+            if (rodaq::task::is_terminal(result.state)) {
+                break;
+            }
+            std::this_thread::sleep_for(1ms);
+        } while (std::chrono::steady_clock::now() < until);
+        return result;
+    }
+
+    template <typename Predicate>
+    bool wait(Predicate predicate) {
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        while (!predicate() && std::chrono::steady_clock::now() < until) {
+            std::this_thread::sleep_for(1ms);
+        }
+        return predicate();
+    }
+
+    rodaq::Result<rodaq::OperationId> boundary(
+        rodaq::BoundaryAction action, std::string key, rodaq::ControlPrecondition generation = {}) {
+        return service_->trigger_boundary(task_, {pipeline_, action, {}, {}}, {key}, generation);
+    }
+
+    void emit_four() {
+        std::ofstream(root_ / "source-release").put('1');
+        ASSERT_TRUE(wait([&] { return controller_->snapshot().value().records.consumed == 4; }));
+    }
+
+    std::string events() {
+        const auto bytes = read_file_bytes(root_ / "events");
+        return {bytes.begin(), bytes.end()};
+    }
+
+    std::shared_ptr<rodaq::ExecutionLane> control_;
+    std::shared_ptr<pipeline::PipelineController> controller_;
+    std::shared_ptr<rodaq::task::RunExecutionOptions> execution_;
+    std::unique_ptr<rodaq::TaskService> service_;
+    rodaq::TaskId task_;
+    rodaq::PipelineId pipeline_{0};
+};
+
+TEST_F(OrderedBoundaryTest, TypedReplayAndInvalidCommandsPreserveActualOutput) {
+    start("continued");
+    auto idle = boundary(rodaq::BoundaryAction::FinishUnit, "idle");
+    ASSERT_TRUE(idle.ok());
+    EXPECT_EQ(terminal(idle.value()).status_code, StatusCode::InvalidState);
+    EXPECT_TRUE(events().empty());
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+
+    rodaq::BoundaryRequest request{
+        pipeline_, rodaq::BoundaryAction::BeginUnit, "test/1.0", "{\"b\":2, \"a\":1}"};
+    auto begin = service_->trigger_boundary(task_, request, {"begin"}, {true, 2});
+    ASSERT_TRUE(begin.ok());
+    const auto began = terminal(begin.value());
+    ASSERT_EQ(began.state, rodaq::OperationState::Succeeded);
+    ASSERT_TRUE(began.boundary_target);
+    EXPECT_EQ(began.boundary_target->pipeline_id, pipeline_);
+    EXPECT_EQ(began.boundary_target->action, rodaq::BoundaryAction::BeginUnit);
+    request.metadata_json = "{\"a\":1,\"b\":2}";
+    EXPECT_EQ(
+        service_->trigger_boundary(task_, request, {"begin"}, {true, 2}).value(), begin.value());
+    request.action = rodaq::BoundaryAction::FinishUnit;
+    EXPECT_EQ(
+        service_->trigger_boundary(task_, request, {"begin"}, {true, 2}).status().code(),
+        StatusCode::Conflict);
+    EXPECT_EQ(
+        boundary(rodaq::BoundaryAction::FinishUnit, "stale", {true, 1}).status().code(),
+        StatusCode::Conflict);
+    emit_four();
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    EXPECT_EQ(terminal(finish.value()).state, rodaq::OperationState::Succeeded);
+    const auto path = volume_->data_directory() / "7.tmp/records.fake";
+    const auto before = read_file_bytes(path);
+    auto invalid = boundary(rodaq::BoundaryAction::DiscardUnit, "invalid-discard");
+    ASSERT_TRUE(invalid.ok());
+    EXPECT_EQ(terminal(invalid.value()).status_code, StatusCode::InvalidState);
+    EXPECT_EQ(read_file_bytes(path), before);
+    EXPECT_EQ(
+        events(),
+        "boundary enter 3\nboundary return 1\nboundary enter 1\n"
+        "boundary return 1\nboundary enter 2\nboundary return error 2\n");
+    EXPECT_EQ(service_->get_task(task_).value().control_generation, 2U);
+    auto stop = service_->stop(task_, {"stop"}, {true, 2});
+    ASSERT_TRUE(stop.ok());
+    EXPECT_EQ(terminal(stop.value()).state, rodaq::OperationState::Succeeded);
+    EXPECT_EQ(
+        service_
+            ->trigger_boundary(
+                task_,
+                {pipeline_, rodaq::BoundaryAction::BeginUnit, "test/1.0", "{\"a\":1,\"b\":2}"},
+                {"begin"}, {true, 2})
+            .value(),
+        begin.value());
+    EXPECT_EQ(read_fake_records(volume_->data_directory() / "7/records.fake").size(), 4U);
+}
+
+TEST_F(OrderedBoundaryTest, SealSuccessWaitsForActualCatalogPublication) {
+    start("seal");
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_four();
+    auto entered = std::make_shared<std::promise<void>>();
+    auto entered_future = entered->get_future();
+    auto release = std::make_shared<std::promise<void>>();
+    auto released = release->get_future().share();
+    const auto commit = execution_->commit_with_ack;
+    execution_->commit_with_ack = [commit, entered, released](auto& work, auto ack) {
+        entered->set_value();
+        released.wait();
+        return commit(work, std::move(ack));
+    };
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    const auto arrived = entered_future.wait_for(2s);
+    EXPECT_EQ(arrived, std::future_status::ready);
+    EXPECT_EQ(
+        service_->get_operation(task_, finish.value()).value().state,
+        rodaq::OperationState::InProgress);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    EXPECT_TRUE(fs::exists(volume_->data_directory() / "7.tmp/records.fake"));
+    release->set_value();
+    EXPECT_EQ(terminal(finish.value()).state, rodaq::OperationState::Succeeded);
+    EXPECT_EQ(catalog_->snapshot().visible, 1U);
+    EXPECT_TRUE(fs::exists(volume_->data_directory() / "7/manifest.json"));
+    const auto records = read_fake_records(volume_->data_directory() / "7/records.fake");
+    ASSERT_EQ(records.size(), 4U);
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        EXPECT_EQ(
+            records[i].payload,
+            (std::vector<std::uint8_t>{
+                static_cast<std::uint8_t>(i + 1), static_cast<std::uint8_t>(i + 2),
+                static_cast<std::uint8_t>(i + 3), static_cast<std::uint8_t>(i + 4)}));
+    }
+    EXPECT_EQ(controller_->snapshot().value().data_work_id, 0U);
+    EXPECT_EQ(controller_->snapshot().value().segment_id, 0U);
+    EXPECT_EQ(
+        events(), "boundary enter 3\nboundary return 1\nboundary enter 1\nboundary return 2\n");
+}
+
+TEST_F(OrderedBoundaryTest, AbortCompletesPhysicalCleanupAndReturnsReservation) {
+    start("abort");
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_four();
+    auto discard = boundary(rodaq::BoundaryAction::DiscardUnit, "discard");
+    ASSERT_TRUE(discard.ok());
+    EXPECT_EQ(terminal(discard.value()).state, rodaq::OperationState::Succeeded);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7"));
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+    EXPECT_EQ(controller_->snapshot().value().records.consumed, 4U);
+    auto next_begin = boundary(rodaq::BoundaryAction::BeginUnit, "next-begin");
+    ASSERT_TRUE(next_begin.ok());
+    EXPECT_EQ(terminal(next_begin.value()).state, rodaq::OperationState::Succeeded);
+    EXPECT_NE(controller_->snapshot().value().segment_id, 7U);
+    auto next_discard = boundary(rodaq::BoundaryAction::DiscardUnit, "next-discard");
+    ASSERT_TRUE(next_discard.ok());
+    EXPECT_EQ(terminal(next_discard.value()).state, rodaq::OperationState::Succeeded);
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+}
+
+TEST_F(OrderedBoundaryTest, NativeTimeoutRetainsActualWorkerAndLateReturnCannotWin) {
+    start("continued", true, 100ms);
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_four();
+    fs::remove(root_ / "boundary-entered");
+    fs::remove(root_ / "boundary-release");
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    ASSERT_TRUE(wait([&] { return fs::exists(root_ / "boundary-entered"); }));
+    const auto timed_out = terminal(finish.value());
+    EXPECT_EQ(timed_out.state, rodaq::OperationState::Failed);
+    EXPECT_EQ(timed_out.status_code, StatusCode::DeadlineExceeded);
+    EXPECT_EQ(events(), "boundary enter 3\nboundary return 1\nboundary enter 1\n");
+    EXPECT_GE(control_->snapshot().running, 1U);
+    EXPECT_GE(controller_->snapshot().value().quiescence.writer_inflight, 1U);
+    EXPECT_GE(capacity_->snapshot().segment_slots, 1U);
+    auto stop = service_->stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    const auto stop_timeout = terminal(stop.value());
+    EXPECT_EQ(stop_timeout.status_code, StatusCode::DeadlineExceeded);
+    std::ofstream(root_ / "boundary-release").put('1');
+    EXPECT_TRUE(control_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    EXPECT_EQ(
+        service_->get_operation(task_, finish.value()).value().state,
+        rodaq::OperationState::Failed);
+    EXPECT_EQ(
+        service_->get_operation(task_, finish.value()).value().status_code,
+        StatusCode::DeadlineExceeded);
+    EXPECT_EQ(service_->get_task(task_).value().current_operation->operation_id, stop.value());
+    EXPECT_EQ(
+        events(), "boundary enter 3\nboundary return 1\nboundary enter 1\nboundary return 1\n");
+    auto retry_stop = service_->stop(task_, {"retry-stop"}, {});
+    ASSERT_TRUE(retry_stop.ok());
+    EXPECT_TRUE(rodaq::task::is_terminal(terminal(retry_stop.value()).state));
+}
+
+TEST_F(OrderedBoundaryTest, FullOrdinarySlotsDoNotPreventStopAndOnlyNativeOwnerReturnsLate) {
+    start("continued", true);
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_four();
+    fs::remove(root_ / "boundary-entered");
+    fs::remove(root_ / "boundary-release");
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    ASSERT_TRUE(wait([&] { return fs::exists(root_ / "boundary-entered"); }));
+    std::vector<rodaq::OperationId> queued;
+    for (unsigned i = 0; i < 16; ++i) {
+        auto operation = boundary(rodaq::BoundaryAction::BeginUnit, "queued-" + std::to_string(i));
+        ASSERT_TRUE(operation.ok()) << i << ": " << operation.status().message();
+        queued.push_back(operation.value());
+    }
+    EXPECT_EQ(controller_->snapshot().value().queue.queued_controls, 16U);
+    EXPECT_EQ(
+        boundary(rodaq::BoundaryAction::BeginUnit, "overflow").status().code(),
+        StatusCode::ResourceExhausted);
+    auto stop = service_->stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    EXPECT_TRUE(wait([&] { return controller_->snapshot().value().queue.queued_controls == 0; }));
+    EXPECT_EQ(
+        service_->get_operation(task_, stop.value()).value().state,
+        rodaq::OperationState::InProgress);
+    EXPECT_EQ(events(), "boundary enter 3\nboundary return 1\nboundary enter 1\n");
+    std::ofstream(root_ / "boundary-release").put('1');
+    EXPECT_EQ(terminal(stop.value()).state, rodaq::OperationState::Succeeded);
+    for (const auto id : queued) {
+        const auto result = terminal(id);
+        EXPECT_TRUE(
+            result.state == rodaq::OperationState::Superseded ||
+            (result.state == rodaq::OperationState::Failed &&
+             result.status_code == StatusCode::InvalidState));
+    }
+    EXPECT_EQ(
+        events(), "boundary enter 3\nboundary return 1\nboundary enter 1\nboundary return 1\n");
+    EXPECT_EQ(read_fake_records(volume_->data_directory() / "7/records.fake").size(), 4U);
+}
+
+TEST_F(OrderedBoundaryTest, ExpiredUndispatchedBoundaryCannotEnterNativeAfterActualReturn) {
+    start("continued", true);
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_four();
+    fs::remove(root_ / "boundary-entered");
+    fs::remove(root_ / "boundary-release");
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    ASSERT_TRUE(wait([&] { return fs::exists(root_ / "boundary-entered"); }));
+    // The admitted first command already owns its 2s deadline. This later
+    // command gets a shorter observer/native dispatch deadline.
+    execution_->native_timeout = 50ms;
+    auto expired = boundary(rodaq::BoundaryAction::BeginUnit, "expired");
+    ASSERT_TRUE(expired.ok());
+    const auto canceled = terminal(expired.value());
+    EXPECT_EQ(canceled.state, rodaq::OperationState::Failed);
+    EXPECT_EQ(canceled.status_code, StatusCode::DeadlineExceeded);
+    EXPECT_EQ(canceled.data_impact, rodaq::DataImpact::None);
+    EXPECT_EQ(events(), "boundary enter 3\nboundary return 1\nboundary enter 1\n");
+    std::ofstream(root_ / "boundary-release").put('1');
+    EXPECT_EQ(terminal(finish.value()).state, rodaq::OperationState::Succeeded);
+    EXPECT_TRUE(control_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    EXPECT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    EXPECT_EQ(
+        events(), "boundary enter 3\nboundary return 1\nboundary enter 1\nboundary return 1\n");
+    EXPECT_EQ(
+        service_->get_operation(task_, expired.value()).value().state,
+        rodaq::OperationState::Failed);
+    EXPECT_TRUE(controller_->snapshot().value().gate.open);
+    execution_->native_timeout = 2s;
+}
+
+TEST_F(OrderedBoundaryTest, UnsupportedTargetMetadataAndRejectedBeginHaveNoPublishedEffects) {
+    start("reject_begin");
+    EXPECT_EQ(
+        service_
+            ->trigger_boundary(task_, {0, rodaq::BoundaryAction::BeginUnit, {}, {}}, {"zero"}, {})
+            .status()
+            .code(),
+        StatusCode::InvalidArgument);
+    EXPECT_EQ(
+        service_
+            ->trigger_boundary(
+                task_, {pipeline_ + 1, rodaq::BoundaryAction::BeginUnit, {}, {}}, {"foreign"}, {})
+            .status()
+            .code(),
+        StatusCode::NotFound);
+    EXPECT_EQ(
+        service_
+            ->trigger_boundary(
+                task_, {pipeline_, rodaq::BoundaryAction::BeginUnit, "test/1", "{"}, {"bad-json"},
+                {})
+            .status()
+            .code(),
+        StatusCode::InvalidArgument);
+    EXPECT_TRUE(events().empty());
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    auto rejected = boundary(rodaq::BoundaryAction::BeginUnit, "rejected");
+    ASSERT_TRUE(rejected.ok());
+    EXPECT_EQ(terminal(rejected.value()).status_code, StatusCode::InvalidState);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    EXPECT_TRUE(controller_->snapshot().value().gate.open);
+    EXPECT_EQ(controller_->snapshot().value().failure, StatusCode::Ok);
+}
+
+TEST_F(OrderedBoundaryTest, IdleAndDiscardedInputsSettleWithoutInventingOutputOrEmptyData) {
+    start("unit_policy", false, 2s, 10, true);
+    const auto emit_to = [&](unsigned count) {
+        std::ofstream(root_ / "source-release").put('1');
+        for (unsigned i = 1; i <= count; ++i) {
+            std::ofstream(root_ / ("source-release." + std::to_string(i))).put('1');
+        }
+        EXPECT_TRUE(
+            wait([&] { return controller_->snapshot().value().records.consumed == count; }));
+    };
+    emit_to(2);  // Idle, before BEGIN.
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_to(4);
+    auto discard = boundary(rodaq::BoundaryAction::DiscardUnit, "discard");
+    ASSERT_TRUE(discard.ok());
+    ASSERT_EQ(terminal(discard.value()).state, rodaq::OperationState::Succeeded);
+    emit_to(6);  // Idle after DISCARD.
+    auto again = boundary(rodaq::BoundaryAction::BeginUnit, "again");
+    ASSERT_TRUE(again.ok());
+    ASSERT_EQ(terminal(again.value()).state, rodaq::OperationState::Succeeded);
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "empty-finish");
+    ASSERT_TRUE(finish.ok());
+    ASSERT_EQ(terminal(finish.value()).state, rodaq::OperationState::Succeeded);
+    emit_to(10);  // Idle after FINISH.
+    auto stop = service_->stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    EXPECT_EQ(terminal(stop.value()).state, rodaq::OperationState::Succeeded);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7"));
+    const auto final = controller_->snapshot().value();
+    EXPECT_EQ(final.records.consumed, 10U);
+    ASSERT_TRUE(final.ended_output);
+    EXPECT_EQ(final.ended_output->output_units, 0U);
+    EXPECT_EQ(final.ended_output->policy_unused, 10U);
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+}
+
+TEST_F(OrderedBoundaryTest, StorageExplicitlyRejectsOldUnitSamplesAndPreservesCompletedPrefix) {
+    start("unit_policy", false, 2s, 10, true);
+    const auto emit_to = [&](unsigned count) {
+        std::ofstream(root_ / "source-release").put('1');
+        for (unsigned i = 1; i <= count; ++i) {
+            std::ofstream(root_ / ("source-release." + std::to_string(i))).put('1');
+        }
+        EXPECT_TRUE(
+            wait([&] { return controller_->snapshot().value().records.consumed == count; }));
+    };
+    emit_to(2);
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_to(4);
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    ASSERT_EQ(terminal(finish.value()).state, rodaq::OperationState::Succeeded);
+    emit_to(6);
+    // This test Storage profile defines sample tag as its explicit domain
+    // ordering fact. Core transports the metadata and records without parsing it.
+    auto reset = service_->trigger_boundary(
+        task_,
+        {pipeline_, rodaq::BoundaryAction::BeginUnit, "fake-unit/1.0", "{\"minimum_sample\":9}"},
+        {"reset-unit"}, {});
+    ASSERT_TRUE(reset.ok());
+    ASSERT_EQ(terminal(reset.value()).state, rodaq::OperationState::Succeeded);
+    emit_to(10);  // Tags 7/8 are explicitly rejected by Storage; 9/10 are current.
+    auto finish2 = boundary(rodaq::BoundaryAction::FinishUnit, "finish2");
+    ASSERT_TRUE(finish2.ok());
+    ASSERT_EQ(terminal(finish2.value()).state, rodaq::OperationState::Succeeded);
+    auto stop = service_->stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    EXPECT_EQ(terminal(stop.value()).state, rodaq::OperationState::Succeeded);
+    const auto records = read_fake_records(volume_->data_directory() / "7/records.fake");
+    ASSERT_EQ(records.size(), 4U);
+    constexpr std::uint8_t expected[]{3, 4, 9, 10};
+    for (std::size_t i = 0; i < records.size(); ++i) {
+        EXPECT_EQ(
+            records[i].payload, (std::vector<std::uint8_t>{
+                                    expected[i], static_cast<std::uint8_t>(expected[i] + 1),
+                                    static_cast<std::uint8_t>(expected[i] + 2),
+                                    static_cast<std::uint8_t>(expected[i] + 3)}));
+    }
+    const auto final = controller_->snapshot().value();
+    ASSERT_TRUE(final.ended_output);
+    EXPECT_EQ(final.records.consumed, 10U);
+    EXPECT_EQ(final.ended_output->output_units, 4U);
+    EXPECT_EQ(final.ended_output->policy_unused, 6U);
+}
+
+TEST_F(OrderedBoundaryTest, PendingOriginalTailPrecedesBoundaryAndDoesNotDeadlockRequiredRotation) {
+    const auto extra =
+        "\"mode\":\"legal_partial_once\",\"prefix\":1,\"trace_native\":true,"
+        "\"write_entered_path\":\"" +
+        (root_ / "write-entered").string() + "\",\"write_release_path\":\"" +
+        (root_ / "write-release").string() + "\"";
+    start("continued", false, 2s, 4, true, extra);
+    std::ofstream(root_ / "source-release").put('1');
+    std::ofstream(root_ / "source-release.1").put('1');
+    ASSERT_TRUE(wait([&] { return fs::exists(root_ / "write-entered"); }));
+    for (unsigned i = 2; i <= 4; ++i) {
+        std::ofstream(root_ / ("source-release." + std::to_string(i))).put('1');
+    }
+    ASSERT_TRUE(wait([&] { return controller_->snapshot().value().gate.accepted_records == 4; }));
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "after-tail");
+    ASSERT_TRUE(begin.ok());
+    std::ofstream(root_ / "write-release").put('1');
+    ASSERT_TRUE(wait([&] { return controller_->input_cut_required(); }));
+    const auto pending = controller_->snapshot().value();
+    EXPECT_EQ(pending.records.consumed, 2U);
+    EXPECT_EQ(pending.gate.accepted_records, 4U);
+    EXPECT_EQ(pending.queue.queued_controls, 1U);
+    EXPECT_EQ(events().find("boundary enter"), std::string::npos);
+    ASSERT_TRUE(
+        rodaq::TaskServiceContractAccess::schedule_rotation(*service_, mono_clock.load()).ok());
+    EXPECT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    const auto log = events();
+    const auto first = log.find("consume enter 1\n");
+    const auto partial = log.find("consume enter 2 3 4\n");
+    const auto tail = log.find("consume enter 3 4\n");
+    const auto boundary_enter = log.find("boundary enter 3\n");
+    ASSERT_NE(first, std::string::npos);
+    ASSERT_NE(partial, std::string::npos);
+    ASSERT_NE(tail, std::string::npos);
+    ASSERT_NE(boundary_enter, std::string::npos);
+    EXPECT_LT(first, partial);
+    EXPECT_LT(partial, tail);
+    EXPECT_LT(tail, boundary_enter);
+    EXPECT_LT(log.find("consume return 2\n", tail), boundary_enter);
+    EXPECT_TRUE(control_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    // The fake independently compares the retained payload backing addresses
+    // before reading the tail in the successor. Real reader checks all bytes.
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    EXPECT_EQ(terminal(finish.value()).state, rodaq::OperationState::Succeeded);
+    auto stop = service_->stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    EXPECT_EQ(terminal(stop.value()).state, rodaq::OperationState::Succeeded);
+    const auto old = read_fake_records(volume_->data_directory() / "7/records.fake");
+    const auto next = read_fake_records(volume_->data_directory() / "8/records.fake");
+    ASSERT_EQ(old.size(), 2U);
+    ASSERT_EQ(next.size(), 2U);
+    std::vector<FakeRecordView> all = old;
+    all.insert(all.end(), next.begin(), next.end());
+    for (std::size_t i = 0; i < all.size(); ++i) {
+        EXPECT_EQ(
+            all[i].payload,
+            (std::vector<std::uint8_t>{
+                static_cast<std::uint8_t>(i + 1), static_cast<std::uint8_t>(i + 2),
+                static_cast<std::uint8_t>(i + 3), static_cast<std::uint8_t>(i + 4)}));
+    }
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+}
+
+TEST_F(OrderedBoundaryTest, GateCommitOrderDefinesMultistreamBarrierWithoutBatchCrossing) {
+    const auto extra = "\"trace_native\":true,\"write_entered_path\":\"" +
+                       (root_ / "write-entered").string() + "\",\"write_release_path\":\"" +
+                       (root_ / "write-release").string() + "\"";
+    start("continued", false, 2s, 4, true, extra);
+    std::ofstream(root_ / "source-release").put('1');
+    std::ofstream(root_ / "source-release.1").put('1');
+    ASSERT_TRUE(wait([&] { return fs::exists(root_ / "write-entered"); }));
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "barrier");
+    ASSERT_TRUE(begin.ok());
+    // The control has committed while native consume #1 is blocked. Only now
+    // release subsequent external inputs, across both streams.
+    for (unsigned i = 2; i <= 4; ++i) {
+        std::ofstream(root_ / ("source-release." + std::to_string(i))).put('1');
+    }
+    ASSERT_TRUE(wait([&] { return controller_->snapshot().value().gate.accepted_records == 4; }));
+    std::ofstream(root_ / "write-release").put('1');
+    EXPECT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    ASSERT_TRUE(wait([&] { return controller_->snapshot().value().records.consumed == 4; }));
+    const auto log = events();
+    const auto before = log.find("consume return 1\n");
+    const auto command = log.find("boundary enter 3\n");
+    const auto after = log.find("consume enter 2 3 4\n");
+    ASSERT_NE(before, std::string::npos);
+    ASSERT_NE(command, std::string::npos);
+    ASSERT_NE(after, std::string::npos);
+    EXPECT_LT(before, command);
+    EXPECT_LT(log.find("boundary return 1\n", command), after);
+    EXPECT_EQ(log.find("consume enter 1 2"), std::string::npos);
+}
+
+TEST_F(OrderedBoundaryTest, PauseCancelsQueuedBoundaryAndWaitsForActualNativeReturn) {
+    start("continued", true);
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_four();
+    fs::remove(root_ / "boundary-entered");
+    fs::remove(root_ / "boundary-release");
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    ASSERT_TRUE(wait([&] { return fs::exists(root_ / "boundary-entered"); }));
+    auto queued = boundary(rodaq::BoundaryAction::BeginUnit, "queued");
+    ASSERT_TRUE(queued.ok());
+    auto pause = service_->pause(task_, {"pause"}, {true, 2});
+    ASSERT_TRUE(pause.ok());
+    EXPECT_EQ(
+        service_->get_operation(task_, pause.value()).value().state,
+        rodaq::OperationState::InProgress);
+    EXPECT_EQ(terminal(queued.value()).state, rodaq::OperationState::Superseded);
+    EXPECT_TRUE(fs::exists(volume_->data_directory() / "7.tmp/records.fake"));
+    EXPECT_GE(capacity_->snapshot().segment_slots, 1U);
+    std::ofstream(root_ / "boundary-release").put('1');
+    EXPECT_EQ(terminal(pause.value()).state, rodaq::OperationState::Succeeded);
+    EXPECT_EQ(service_->get_task(task_).value().desired_state, rodaq::DesiredState::Paused);
+    EXPECT_EQ(service_->get_task(task_).value().control_generation, 3U);
+    EXPECT_EQ(
+        events(), "boundary enter 3\nboundary return 1\nboundary enter 1\nboundary return 1\n");
+    EXPECT_EQ(read_fake_records(volume_->data_directory() / "7/records.fake").size(), 4U);
+}
+
+TEST_F(
+    OrderedBoundaryTest,
+    ShutdownFencesBoundaryWithoutInventingStopOperationOrReleasingNativeOwner) {
+    start("continued", true);
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_four();
+    fs::remove(root_ / "boundary-entered");
+    fs::remove(root_ / "boundary-release");
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    ASSERT_TRUE(wait([&] { return fs::exists(root_ / "boundary-entered"); }));
+    const auto history_before = service_->list_operations(task_, {}).value().items.size();
+    ASSERT_TRUE(rodaq::TaskServiceContractAccess::close_admission(*service_).ok());
+    ASSERT_TRUE(rodaq::TaskServiceContractAccess::drain_shutdown(*service_).ok());
+    EXPECT_FALSE(rodaq::TaskServiceContractAccess::shutdown_settled(*service_));
+    EXPECT_EQ(service_->list_operations(task_, {}).value().items.size(), history_before);
+    EXPECT_GE(control_->snapshot().running, 1U);
+    EXPECT_GE(controller_->snapshot().value().quiescence.writer_inflight, 1U);
+    EXPECT_GE(capacity_->snapshot().segment_slots, 1U);
+    std::ofstream(root_ / "boundary-release").put('1');
+    EXPECT_TRUE(control_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    ASSERT_TRUE(rodaq::TaskServiceContractAccess::drain_shutdown(*service_).ok());
+    EXPECT_TRUE(control_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    EXPECT_TRUE(rodaq::TaskServiceContractAccess::shutdown_settled(*service_));
+    EXPECT_EQ(service_->list_operations(task_, {}).value().items.size(), history_before);
+    EXPECT_TRUE(controller_->snapshot().value().quiescence.settled);
+    EXPECT_EQ(
+        events(), "boundary enter 3\nboundary return 1\nboundary enter 1\nboundary return 1\n");
+    EXPECT_EQ(read_fake_records(volume_->data_directory() / "7/records.fake").size(), 4U);
+}
+
+TEST_F(OrderedBoundaryTest, PublicationFailureIsNotReportedAsSuccessfulSeal) {
+    start("seal");
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_four();
+    execution_->commit_with_ack = [](auto&, auto) -> rodaq::Result<void> {
+        return rodaq::Status(StatusCode::Unavailable, "Injected pre-publication refusal");
+    };
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    const auto result = terminal(finish.value());
+    EXPECT_EQ(result.state, rodaq::OperationState::Failed);
+    EXPECT_EQ(result.status_code, StatusCode::Unavailable);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7"));
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+    EXPECT_EQ(
+        events(), "boundary enter 3\nboundary return 1\nboundary enter 1\nboundary return 2\n");
+}
+
+TEST_F(OrderedBoundaryTest, UnsupportedCapabilityIsRejectedBeforeOperationOrStaging) {
+    start("");
+    const auto history = service_->list_operations(task_, {}).value().items.size();
+    EXPECT_EQ(
+        boundary(rodaq::BoundaryAction::BeginUnit, "unsupported").status().code(),
+        StatusCode::NotFound);
+    EXPECT_EQ(service_->list_operations(task_, {}).value().items.size(), history);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_TRUE(events().empty());
+    rodaq::BoundaryRequest oversize{
+        pipeline_, rodaq::BoundaryAction::BeginUnit, "fake-unit/1.0", std::string(65537, ' ')};
+    EXPECT_EQ(
+        service_->trigger_boundary(task_, oversize, {"oversize"}, {}).status().code(),
+        StatusCode::ResourceExhausted);
+}
+
+TEST_F(OrderedBoundaryTest, EmptySealEffectCannotSucceedAndDoesNotIssueSecondNativeAbort) {
+    start("seal", false, 2s, 4, false, "\"trace_native\":true");
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "invalid-empty-seal");
+    ASSERT_TRUE(finish.ok());
+    const auto result = terminal(finish.value());
+    EXPECT_EQ(result.state, rodaq::OperationState::Failed);
+    EXPECT_NE(result.status_code, StatusCode::Ok);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    auto stop = service_->stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    EXPECT_TRUE(rodaq::task::is_terminal(terminal(stop.value()).state));
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+    const auto log = events();
+    const auto seal = log.find("seal enter 2\n");
+    ASSERT_NE(seal, std::string::npos);
+    EXPECT_EQ(log.find("seal enter", seal + 1), std::string::npos);
+    EXPECT_EQ(log.find("abort enter"), std::string::npos);
+}
+
+TEST_F(OrderedBoundaryTest, FailedActualAbortRetainsStagingAndReservationUntilSafeRetry) {
+    start("abort", false, 2s, 4, false, "\"mode\":\"fail_abort_once\",\"trace_native\":true");
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_four();
+    auto discard = boundary(rodaq::BoundaryAction::DiscardUnit, "discard");
+    ASSERT_TRUE(discard.ok());
+    EXPECT_EQ(terminal(discard.value()).state, rodaq::OperationState::Failed);
+    EXPECT_TRUE(fs::exists(volume_->data_directory() / "7.tmp/records.fake"));
+    EXPECT_GE(capacity_->snapshot().segment_slots, 1U);
+    EXPECT_GE(capacity_->snapshot().commit_slots, 1U);
+    EXPECT_EQ(catalog_->snapshot().visible, 0U);
+    auto stop = service_->stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    EXPECT_TRUE(rodaq::task::is_terminal(terminal(stop.value()).state));
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+    const auto log = events();
+    const auto failed = log.find("abort enter\n");
+    ASSERT_NE(failed, std::string::npos);
+    const auto retry = log.find("abort enter\n", failed + 1);
+    ASSERT_NE(retry, std::string::npos);
+    EXPECT_EQ(log.find("abort enter\n", retry + 1), std::string::npos);
+    EXPECT_LT(retry, log.find("abort return 0\n"));
+}
+
+TEST_F(OrderedBoundaryTest, BoundaryRetirementOverflowSettlesClosedOwnerWithoutWriterSelfWait) {
+    start("seal", false, 2s, 8, true, "\"mode\":\"output_overflow\",\"trace_native\":true");
+    const auto emit_to = [&](unsigned count) {
+        std::ofstream(root_ / "source-release").put('1');
+        for (unsigned i = 1; i <= count; ++i) {
+            std::ofstream(root_ / ("source-release." + std::to_string(i))).put('1');
+        }
+        EXPECT_TRUE(
+            wait([&] { return controller_->snapshot().value().records.consumed == count; }));
+    };
+    auto first = boundary(rodaq::BoundaryAction::BeginUnit, "first");
+    ASSERT_TRUE(first.ok());
+    ASSERT_EQ(terminal(first.value()).state, rodaq::OperationState::Succeeded);
+    emit_to(4);
+    auto seal_first = boundary(rodaq::BoundaryAction::FinishUnit, "seal-first");
+    ASSERT_TRUE(seal_first.ok());
+    ASSERT_EQ(terminal(seal_first.value()).state, rodaq::OperationState::Succeeded);
+    const auto before = read_file_bytes(volume_->data_directory() / "7/records.fake");
+    auto second = boundary(rodaq::BoundaryAction::BeginUnit, "second");
+    ASSERT_TRUE(second.ok());
+    ASSERT_EQ(terminal(second.value()).state, rodaq::OperationState::Succeeded);
+    const auto second_id = controller_->snapshot().value().segment_id;
+    emit_to(8);
+    auto overflow = boundary(rodaq::BoundaryAction::FinishUnit, "overflow");
+    ASSERT_TRUE(overflow.ok());
+    const auto rejected = terminal(overflow.value());
+    EXPECT_EQ(rejected.state, rodaq::OperationState::Failed);
+    EXPECT_EQ(rejected.status_code, StatusCode::ResourceExhausted);
+    EXPECT_EQ(catalog_->snapshot().visible, 1U);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / (std::to_string(second_id) + ".tmp")));
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / std::to_string(second_id)));
+    EXPECT_EQ(read_file_bytes(volume_->data_directory() / "7/records.fake"), before);
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+    const auto facts = controller_->snapshot().value();
+    EXPECT_EQ(facts.records.consumed, 8U);
+    EXPECT_TRUE(facts.ended_output_unknown);
+    EXPECT_FALSE(facts.ended_output);
+    EXPECT_EQ(events().find("abort enter"), std::string::npos);
+}
+
 class WatermarkLifecycleTest : public PipelineControllerTest,
                                public testing::WithParamInterface<bool> {};
 
@@ -476,6 +1272,10 @@ TEST_P(WatermarkLifecycleTest, PublicationDeletionConfigureAndRestartUseCorrectF
     };
     rodaq::TaskConfig config;
     config.pipelines = {make_options(7, 1).definition};
+    const auto release_file = root_ / "watermark-finite.release";
+    config.pipelines.front().acquisition.json =
+        R"({"mode":"scripted","streams":["first","second"],"record_limit":4,"period_us":1000,"payload_bytes":4,"script_release_path":")" +
+        release_file.string() + R"("})";
     config.pipelines.front().pipeline_id = 0;
     for (auto& stream : config.pipelines.front().streams) {
         stream.stream_id = 0;
@@ -490,8 +1290,14 @@ TEST_P(WatermarkLifecycleTest, PublicationDeletionConfigureAndRestartUseCorrectF
             return service->get_operation(created.value(), started.value()).value().state ==
                    rodaq::OperationState::Succeeded;
         }));
+        if (epoch == 1) {
+            // Explicitly establish the pre-Reset timeline gap, independent
+            // of scheduler polling and the number of incidental clock reads.
+            mono_clock.fetch_add(1000000000ULL);
+        }
+        std::ofstream(release_file).put('1');
         ASSERT_TRUE(
-            wait_until([&] { return controller->snapshot().value().records.consumed >= 4; }));
+            wait_until([&] { return controller->snapshot().value().records.consumed == 4; }));
         auto stopped = service->stop(
             created.value(), {"stop-" + std::to_string(epoch)}, {true, 2 + 2 * epoch});
         ASSERT_TRUE(stopped.ok());
@@ -515,6 +1321,7 @@ TEST_P(WatermarkLifecycleTest, PublicationDeletionConfigureAndRestartUseCorrectF
         ASSERT_EQ(
             service->get_operation(created.value(), stopped.value()).value().state,
             rodaq::OperationState::Succeeded);
+        ASSERT_TRUE(fs::remove(release_file));
     }
     const auto older = catalog_->get({50});
     const auto newest = catalog_->get({51});
@@ -564,8 +1371,9 @@ TEST_P(WatermarkLifecycleTest, PublicationDeletionConfigureAndRestartUseCorrectF
             return service->get_operation(created.value(), start.value()).value().state ==
                    rodaq::OperationState::Succeeded;
         }));
+        std::ofstream(release_file).put('1');
         ASSERT_TRUE(
-            wait_until([&] { return controller->snapshot().value().records.consumed >= 4; }));
+            wait_until([&] { return controller->snapshot().value().records.consumed == 4; }));
         auto stop =
             service->stop(created.value(), {"post-reset-stop"}, {true, reset_generation + 2});
         ASSERT_TRUE(stop.ok());

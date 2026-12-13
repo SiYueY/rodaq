@@ -84,6 +84,30 @@ TEST(OperationRegistry, BoundaryReplayIncludesTargetActionAndCanonicalMetadata) 
     EXPECT_EQ(saved.value().boundary_target->action, rodaq::BoundaryAction::BeginUnit);
 }
 
+TEST(OperationRegistry, BoundaryCompletionPreservesFirstTerminalWithoutCopyingHistory) {
+    for (const auto first :
+         {OperationState::Succeeded, OperationState::Failed, OperationState::Superseded}) {
+        task::OperationRegistry registry({8, 1h});
+        auto operation = make_op(7, OperationKind::TriggerBoundary);
+        const task::RequestSignature signature{
+            OperationKind::TriggerBoundary,
+            {},
+            {},
+            rodaq::BoundaryRequest{2, rodaq::BoundaryAction::BeginUnit, {}, {}}};
+        ASSERT_TRUE(registry.record("boundary", signature, operation, WallTime{1s}).ok());
+        operation.state = first;
+        operation.terminal_at = WallTime{2s};
+        ASSERT_TRUE(registry.update_if_pending(operation));
+        operation.state = OperationState::Succeeded;
+        operation.terminal_at = WallTime{3s};
+        EXPECT_FALSE(registry.update_if_pending(operation));
+        const auto saved = registry.get(operation.operation_id, WallTime{4s});
+        ASSERT_TRUE(saved.ok());
+        EXPECT_EQ(saved->state, first);
+        EXPECT_EQ(saved->terminal_at, WallTime{2s});
+    }
+}
+
 TEST(OperationRegistry, EvictsOldestTerminalEntriesByCountAndTtlAndPreservesKeysetPagination) {
     task::OperationRegistry reg({2, 10s});
     for (std::uint64_t i = 1; i <= 3; ++i) {

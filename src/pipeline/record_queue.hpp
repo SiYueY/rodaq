@@ -4,6 +4,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -17,6 +18,7 @@
 #include <rodaq/storage/types.hpp>
 #include <rodaq/task/config.hpp>
 
+#include "../data/sealed_segment.hpp"
 #include "record.hpp"
 
 namespace rodaq::pipeline {
@@ -56,6 +58,36 @@ public:
         return *result_;
     }
 
+    // Boundary dispatch and pre-dispatch cancellation share this short domain.
+    // A completed observer never authorizes release of an actual native owner.
+    bool begin_dispatch() noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (result_ || dispatched_) {
+            return false;
+        }
+        dispatched_ = true;
+        return true;
+    }
+
+    bool cancel_undispatched(Status reason) noexcept {
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (dispatched_) {
+                return false;
+            }
+            if (!result_) {
+                result_.emplace(std::move(reason));
+            }
+        }
+        ready_.notify_all();
+        return true;
+    }
+
+    bool dispatched() const noexcept {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return dispatched_;
+    }
+
     bool settled() const noexcept {
         std::lock_guard<std::mutex> lock(mutex_);
         return result_.has_value();
@@ -65,6 +97,7 @@ private:
     mutable std::mutex mutex_;
     std::condition_variable ready_;
     std::optional<Result<T>> result_;
+    bool dispatched_{false};
 };
 
 struct BoundaryControlOutcome {
@@ -86,6 +119,7 @@ struct BoundaryControlItem {
     plugin::Deadline deadline{plugin::Deadline::infinite()};
     ControlGeneration generation{0};
     std::shared_ptr<ControlReply<BoundaryControlOutcome>> reply;
+    std::function<Result<DataId>(data::SealedSegment)> publish{};
 };
 
 struct DrainCutItem {

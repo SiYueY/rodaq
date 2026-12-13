@@ -76,6 +76,8 @@ public:
     Result<void> request_soft_cut(plugin::Deadline deadline);
 
     void install_boundary(storage::BoundaryHandle handle);
+    void install_boundary_dispatch(
+        std::function<Result<BoundaryControlOutcome>(const BoundaryControlItem&)> dispatch);
     bool supports_boundary() const noexcept { return boundary_.has_value(); }
     Result<storage::BoundaryEffect> apply_boundary(
         std::shared_ptr<RecordingSegment> segment, const BoundaryControlItem& command);
@@ -142,6 +144,7 @@ private:
 
     storage::Handle storage_;
     std::optional<storage::BoundaryHandle> boundary_;
+    std::function<Result<BoundaryControlOutcome>(const BoundaryControlItem&)> boundary_dispatch_;
     const storage::PrepareConfig envelope_;
     std::shared_ptr<data::ManagedVolume> volume_;
     AdmissionGate& gate_;

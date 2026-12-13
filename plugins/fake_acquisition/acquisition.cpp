@@ -56,7 +56,8 @@ public:
                     item.key() != "hlc_physical_ms" && item.key() != "hlc_unix_epoch" &&
                     item.key() != "payload_bytes" && item.key() != "period_us" &&
                     item.key() != "record_limit" && item.key() != "schema_change_after" &&
-                    item.key() != "delay_ms" && item.key() != "script_release_path") {
+                    item.key() != "delay_ms" && item.key() != "script_release_path" &&
+                    item.key() != "script_per_record") {
                     return Status(StatusCode::InvalidArgument, {});
                 }
             }
@@ -116,6 +117,7 @@ public:
                 (filter_non_data_every_ && profile_ != "dds_keyed" && profile_ != "zenoh_kv")) {
                 return Status(StatusCode::InvalidArgument, {});
             }
+            script_per_record_ = flag("script_per_record", false);
             script_release_path_ = config.value("script_release_path", std::string{});
             if (mode_ == "scripted" && (script_release_path_.empty() || record_limit_ == 0 ||
                                         deferred_bind_ || profile_ != "raw" || payload != 4)) {
@@ -420,6 +422,20 @@ private:
         }
         for (std::uint64_t event = 1;
              event <= record_limit_ && !stopping_.load(std::memory_order_acquire); ++event) {
+            if (script_per_record_) {
+                const auto ready = script_release_path_ + "." + std::to_string(event);
+                const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!stopping_.load(std::memory_order_acquire) &&
+                       !std::filesystem::exists(ready)) {
+                    if (std::chrono::steady_clock::now() >= until) {
+                        return Status(StatusCode::DeadlineExceeded, {});
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                if (stopping_.load(std::memory_order_acquire)) {
+                    break;
+                }
+            }
             const auto& stream = streams_[(event - 1) % streams_.size()];
             fill_payload(event);
             acquisition::RecordAttempt attempt{};
@@ -517,6 +533,7 @@ private:
     std::vector<std::uint8_t> payload_;
     std::string mode_{"normal"};
     std::string script_release_path_;
+    bool script_per_record_{false};
     plugin::ApplicationLogger logger_;
     std::string profile_{"raw"};
     bool deferred_bind_{false};

@@ -94,6 +94,7 @@ struct RunExecution {
     bool fenced{false};
     bool closing{false};
     bool rotating{false};
+    std::uint32_t boundary_jobs{0};
     bool volume_protected{false};
     StatusCode failure{StatusCode::Ok};
     DataImpact data_impact{DataImpact::None};

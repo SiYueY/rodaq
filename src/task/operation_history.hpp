@@ -57,6 +57,8 @@ public:
         WallTime now, std::optional<OperationId> supersede = {});
 
     bool update(const OperationSnapshot& updated) noexcept;
+    // Async Boundary completion must not replace a prior terminal fact.
+    bool update_if_pending(const OperationSnapshot& updated) noexcept;
     void swap(OperationRegistry& other) noexcept {
         using std::swap;
         swap(policy_, other.policy_);

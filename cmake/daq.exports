@@ -16,6 +16,7 @@
     _ZN5rodaq11TaskService6resumeENS_6TaskIdERKNS_15RequestIdentityERKNS_19ControlPreconditionE; # rodaq::TaskService::resume(rodaq::TaskId, rodaq::RequestIdentity const&, rodaq::ControlPrecondition const&)
     _ZN5rodaq11TaskService6retireENS_6TaskIdERKNS_15RequestIdentityERKNS_19ControlPreconditionE; # rodaq::TaskService::retire(rodaq::TaskId, rodaq::RequestIdentity const&, rodaq::ControlPrecondition const&)
     _ZN5rodaq11TaskService9configureENS_6TaskIdERKNS_10TaskConfigERKNS_15RequestIdentityERKNS_19ControlPreconditionE; # rodaq::TaskService::configure(rodaq::TaskId, rodaq::TaskConfig const&, rodaq::RequestIdentity const&, rodaq::ControlPrecondition const&)
+    _ZN5rodaq11TaskService16trigger_boundaryENS_6TaskIdERKNS_15BoundaryRequestERKNS_15RequestIdentityERKNS_19ControlPreconditionE; # rodaq::TaskService::trigger_boundary
     _ZN5rodaq11TaskServiceD1Ev; # rodaq::TaskService::~TaskService()
     _ZN5rodaq11TaskServiceD2Ev; # rodaq::TaskService::~TaskService()
     _ZN5rodaq13SystemServiceD1Ev; # rodaq::SystemService::~SystemService()

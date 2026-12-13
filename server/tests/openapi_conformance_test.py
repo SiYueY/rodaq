@@ -58,7 +58,7 @@ CLOSED_ENUMS = {
         "protected",
         "failed",
     ],
-    "OperationKind": ["configure", "start", "pause", "resume", "stop", "reset", "retire"],
+    "OperationKind": ["configure", "start", "pause", "resume", "stop", "reset", "retire", "trigger_boundary"],
     "OperationState": [
         "accepted",
         "in_progress",

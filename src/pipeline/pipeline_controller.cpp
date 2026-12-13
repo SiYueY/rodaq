@@ -170,16 +170,38 @@ Result<PreparedPipeline> PipelineController::prepare(plugin::Deadline deadline) 
         if (!handle.ok()) {
             return handle.status();
         }
+        auto boundary = state_->storage_instance->query<storage::BoundaryInterface>();
+        if (!boundary.ok() && boundary.status().code() != StatusCode::NotFound) {
+            return boundary.status();
+        }
+        auto boundary_handle = std::make_shared<std::optional<storage::BoundaryHandle>>();
+        if (boundary.ok()) {
+            boundary_handle->emplace(std::move(boundary.value()));
+        }
+        std::weak_ptr<State> weak_state = state_;
         auto storage_handle = std::make_shared<storage::Handle>(std::move(handle.value()));
         auto prepared = output->execute(
-            output, [output, native = std::move(storage_handle), envelope = options.envelope,
-                     volume = options.volume, identity = options.identity,
-                     catalog = options.max_prepared_descriptors, deadline]() mutable {
+            output,
+            [output, native = std::move(storage_handle), boundary_handle, weak_state,
+             envelope = options.envelope, volume = options.volume, identity = options.identity,
+             catalog = options.max_prepared_descriptors, deadline]() mutable {
                 auto writer = PipelineWriter::prepare(
                     std::move(*native), envelope, volume, output->instance->gate,
                     identity.instance_id, catalog, deadline);
                 if (!writer.ok()) {
                     return Result<void>(writer.status());
+                }
+                if (*boundary_handle) {
+                    writer.value()->install_boundary(std::move(**boundary_handle));
+                    writer.value()->install_boundary_dispatch(
+                        [weak_state](
+                            const BoundaryControlItem& command) -> Result<BoundaryControlOutcome> {
+                            auto owner = weak_state.lock();
+                            if (!owner) {
+                                return Status(StatusCode::InvalidState, {});
+                            }
+                            return owner->dispatch_boundary(command);
+                        });
                 }
                 output->writer = std::move(writer.value());
                 return Result<void>{};
@@ -215,20 +237,57 @@ Result<PreparedPipeline> PipelineController::prepare(plugin::Deadline deadline) 
         // E04-01: Prepare reserves no Volume capacity and creates no physical
         // Segment. The first consumable Record (or BEGIN) acquires the segment
         // reservation + commit credit and opens Storage on demand.
-        output->acquire_segment = [capacity = options.capacity, envelope = options.envelope,
-                                   limits = options.manifest_limits, identity = std::move(identity),
-                                   streams = std::move(streams), clock = options.capacity_clock,
-                                   reservation = effective_segment_reservation(options)]() mutable
-            -> Result<std::shared_ptr<RecordingSegment>> {
-            // Volume space accounting uses the real monotonic clock, not the
-            // Recording-Time projection (which callers/tests may fault inject).
-            auto clock_sample = clock();
+        options.manifest = std::move(identity);
+        output->acquire_segment =
+            [weak_state,
+             streams = std::move(streams)]() -> Result<std::shared_ptr<RecordingSegment>> {
+            auto owner = weak_state.lock();
+            if (!owner) {
+                return Status(StatusCode::InvalidState, {});
+            }
+            auto& opts = owner->options;
+            auto clock_sample = opts.capacity_clock();
             if (!clock_sample.ok()) {
                 return clock_sample.status();
             }
-            return RecordingSegment::prepare(
-                identity, streams, envelope, limits, *capacity, reservation,
-                clock_sample.value().monotonic_ns);
+            data::ManifestIdentity next;
+            bool needs_identity = false;
+            {
+                std::lock_guard<std::mutex> lock(owner->segments);
+                needs_identity = owner->current_finalized;
+                if (owner->data_work.load() != 0 || owner->retained || owner->successor) {
+                    return Status(StatusCode::Unavailable, {});
+                }
+                next = opts.manifest;
+            }
+            if (needs_identity) {
+                if (next.segment_sequence == std::numeric_limits<std::uint64_t>::max()) {
+                    return Status(StatusCode::ResourceExhausted, {});
+                }
+                auto id = opts.volume->allocate_segment_id();
+                if (!id.ok()) {
+                    return id.status();
+                }
+                next.segment_id = id.value();
+                ++next.segment_sequence;
+            }
+            auto created = RecordingSegment::prepare(
+                next, streams, opts.envelope, opts.manifest_limits, *opts.capacity,
+                effective_segment_reservation(opts), clock_sample.value().monotonic_ns);
+            if (!created.ok()) {
+                return created.status();
+            }
+            {
+                std::lock_guard<std::mutex> lock(owner->segments);
+                opts.manifest.segment_id = next.segment_id;
+                opts.manifest.segment_sequence = next.segment_sequence;
+                owner->current_finalized = false;
+                owner->data_handed_off = false;
+                owner->data_settled = false;
+                owner->empty_settled = false;
+                owner->segment_started_at = clock_sample.value().monotonic_ns;
+            }
+            return created;
         };
         auto created_source =
             state_->acquisition_library->create_instance(options.definition.acquisition.json);
@@ -722,6 +781,189 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
     }
     state_->data_handed_off = true;
     return std::optional<data::SealedSegment>(std::move(handoff.value()));
+}
+
+bool PipelineController::input_cut_required() const noexcept {
+    const auto& writer = state_->output->writer;
+    return writer && (writer->has_pending_tail() || writer->hard_envelope_reached());
+}
+
+bool PipelineController::supports_boundary() const noexcept {
+    return state_->prepared.load() && state_->output->writer &&
+           state_->output->writer->supports_boundary();
+}
+
+Result<ControlReservation> PipelineController::reserve_boundary_control() {
+    if (!supports_boundary()) {
+        return Status(StatusCode::NotFound, "Storage Boundary interface unavailable");
+    }
+    return state_->output->instance->queue.reserve_control();
+}
+
+Result<void> PipelineController::publish_boundary(
+    ControlReservation reservation, BoundaryControlItem command) {
+    auto output = state_->output;
+    if (!supports_boundary() || !command.reply || !command.publish) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+    {
+        const auto& identity = output->instance->identity;
+        auto order =
+            output->instance->gate.enter_control_order(identity.instance_id, command.generation);
+        if (!order.ok()) {
+            return order.status();
+        }
+        if (!output->instance->gate.ever_opened()) {
+            return Status(StatusCode::InvalidState, {});
+        }
+        output->instance->queue.publish_control(std::move(reservation), std::move(command));
+    }
+    output->wake();
+    return {};
+}
+
+Result<BoundaryControlOutcome> PipelineController::State::dispatch_boundary(
+    const BoundaryControlItem& command) {
+    // This method runs only on the existing Writer lane, after the FIFO has
+    // settled its pending tail. No Task, Gate or Queue lock covers native I/O.
+    const auto gate = output->instance->gate.snapshot();
+    if (!gate.open || gate.control_fence || gate.authority_generation != command.generation) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    auto remaining = command.deadline.remaining();
+    if (!remaining.ok() || remaining.value() == std::chrono::nanoseconds::zero()) {
+        return remaining.ok() ? Status(StatusCode::DeadlineExceeded, {}) : remaining.status();
+    }
+    auto segment = std::atomic_load(&output->segment);
+    if (!segment) {
+        if (command.action != RODAQ_BOUNDARY_BEGIN_UNIT) {
+            return Status(StatusCode::InvalidState, {});
+        }
+        auto acquired = output->acquire_segment();
+        if (!acquired.ok()) {
+            return acquired.status();
+        }
+        segment = std::move(acquired.value());
+        std::atomic_store(&output->segment, segment);
+    }
+    const bool was_open = output->writer->is_active(*segment);
+    auto applied = output->writer->apply_boundary(segment, command);
+    if (!applied.ok()) {
+        if (!was_open && !segment->effects_possible()) {
+            auto settled = abort_unopened_segment(segment, options.volume);
+            if (!settled.ok()) {
+                output->fail(settled.status().code());
+                return settled.status();
+            }
+            auto retired = retire_segment(segment);
+            if (!retired.ok()) {
+                output->fail(retired.status().code());
+                return retired.status();
+            }
+            std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+            empty_settled = true;
+            data_settled = true;
+        } else if (
+            !was_open && command.action == RODAQ_BOUNDARY_BEGIN_UNIT &&
+            applied.status().code() == StatusCode::InvalidState &&
+            !output->writer->is_active(*segment)) {
+            auto retired = retire_segment(segment);
+            if (!retired.ok()) {
+                output->fail(retired.status().code());
+                return retired.status();
+            }
+            std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+            empty_settled = true;
+            data_settled = true;
+        }
+        return applied.status();
+    }
+    BoundaryControlOutcome outcome{applied.value(), {}};
+    if (applied.value() == RODAQ_BOUNDARY_EFFECT_CONTINUED) {
+        return outcome;
+    }
+    // The native effect authorizes this Segment's terminal action; it does not
+    // itself prove successful cleanup, a legal Seal or Data Publication.
+    segment->close_admission();
+    if (applied.value() == RODAQ_BOUNDARY_EFFECT_ABORT_SEGMENT) {
+        auto aborted = output->writer->abort_segment(segment, command.deadline);
+        if (!aborted.ok()) {
+            output->fail(aborted.status().code());
+            return aborted.status();
+        }
+        auto retired = retire_segment(segment);
+        if (!retired.ok()) {
+            output->fail(retired.status().code());
+            return retired.status();
+        }
+        std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+        data_settled = true;
+        empty_settled = true;
+        return outcome;
+    }
+    auto id = next_work_id();
+    if (!id.ok()) {
+        output->fail(id.status().code());
+        return id.status();
+    }
+    auto sealed = output->writer->seal(segment, command.deadline, RODAQ_SEAL_REASON_USER_BOUNDARY);
+    if (!sealed.ok()) {
+        output->fail(sealed.status().code());
+        return sealed.status();
+    }
+    if (sealed->final_output.output_units == 0) {
+        auto discarded = output->writer->discard_closed_staging(segment);
+        if (!discarded.ok()) {
+            output->fail(discarded.status().code());
+            return discarded.status();
+        }
+        auto retired = retire_segment(segment);
+        if (!retired.ok()) {
+            output->fail(retired.status().code());
+            return retired.status();
+        }
+        std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+        data_settled = true;
+        empty_settled = true;
+        output->fail(StatusCode::DataLoss);
+        return Status(StatusCode::DataLoss, "Boundary SEAL produced no publishable output");
+    }
+    auto retired = retire_segment(segment);
+    if (!retired.ok()) {
+        output->fail(retired.status().code());
+        auto rejected = reject_closed_segment_on_writer(segment);
+        return rejected.ok() ? retired.status() : rejected.status();
+    }
+    auto work = build_sealed_segment(
+        segment, std::move(sealed.value()), options.envelope, options.manifest_limits, id.value());
+    if (!work.ok()) {
+        output->fail(work.status().code());
+        auto rejected = reject_closed_segment_on_writer(segment);
+        return rejected.ok() ? work.status() : rejected.status();
+    }
+    {
+        std::lock_guard<std::mutex> lock(segments);
+        data_work = id.value();
+        data_handed_off = true;
+    }
+    // This callback is the existing bounded Data Commit authority, supplied at
+    // admission. Its return must represent Publication, not enqueue acceptance.
+    if (!command.publish) {
+        output->fail(StatusCode::Internal);
+        return Status(StatusCode::Internal, "Boundary publication owner missing");
+    }
+    auto published = command.publish(std::move(work.value()));
+    if (!published.ok()) {
+        output->fail(published.status().code());
+        return published.status();
+    }
+    if (data_work.load() != 0 || !data_settled.load()) {
+        output->fail(StatusCode::Internal);
+        return Status(StatusCode::Internal, "Boundary publication has not settled its owner");
+    }
+    std::atomic_store(&output->segment, std::shared_ptr<RecordingSegment>{});
+    outcome.committed_data = published.value();
+    return outcome;
 }
 
 Result<void> PipelineController::acknowledge_data(std::uint64_t work_id, std::uint64_t segment_id) {

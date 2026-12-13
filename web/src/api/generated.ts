@@ -57,7 +57,8 @@ export type OperationKind =
   | 'resume'
   | 'stop'
   | 'reset'
-  | 'retire';
+  | 'retire'
+  | 'trigger_boundary';
 
 export type OperationState =
   | 'accepted'
@@ -480,7 +481,7 @@ export const CLOSED_ENUM_VALUES = {
     'protected',
     'failed',
   ] as const,
-  OperationKind: ['configure', 'start', 'pause', 'resume', 'stop', 'reset', 'retire'] as const,
+  OperationKind: ['configure', 'start', 'pause', 'resume', 'stop', 'reset', 'retire', 'trigger_boundary'] as const,
   OperationState: [
     'accepted',
     'in_progress',

@@ -308,8 +308,23 @@ Result<bool> PipelineWriter::process_head_control(RecordQueue& queue) {
         return true;
     }
     if (auto* boundary = std::get_if<BoundaryControlItem>(&*item)) {
+        Result<BoundaryControlOutcome> outcome = Status(StatusCode::NotFound, {});
+        try {
+            if (boundary_dispatch_) {
+                outcome = boundary_dispatch_(*boundary);
+            }
+        } catch (const std::bad_alloc&) {
+            fail(StatusCode::ResourceExhausted);
+            outcome = Status(StatusCode::ResourceExhausted, {});
+        } catch (...) {
+            fail(StatusCode::Internal);
+            outcome = Status(StatusCode::Internal, {});
+        }
         if (boundary->reply) {
-            boundary->reply->complete(Status(StatusCode::InvalidState, {}));
+            boundary->reply->complete(std::move(outcome));
+        }
+        if (failure() != StatusCode::Ok) {
+            return Status(failure(), {});
         }
         return true;
     }
@@ -320,6 +335,11 @@ Result<bool> PipelineWriter::process_head_control(RecordQueue& queue) {
         return true;
     }
     return true;
+}
+
+void PipelineWriter::install_boundary_dispatch(
+    std::function<Result<BoundaryControlOutcome>(const BoundaryControlItem&)> dispatch) {
+    boundary_dispatch_ = std::move(dispatch);
 }
 
 void PipelineWriter::install_boundary(storage::BoundaryHandle handle) {
@@ -358,6 +378,9 @@ Result<storage::BoundaryEffect> PipelineWriter::apply_boundary(
         return Status(StatusCode::InvalidState, {});
     }
     const bool newly_opened = !is_active(*segment);
+    if (command.reply && !command.reply->begin_dispatch()) {
+        return Status(StatusCode::DeadlineExceeded, {});
+    }
     if (newly_opened) {
         auto opened = ensure_opened(segment, command.deadline);
         if (!opened.ok()) {

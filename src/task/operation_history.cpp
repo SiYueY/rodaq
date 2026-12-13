@@ -144,6 +144,15 @@ bool OperationRegistry::update(const OperationSnapshot& updated) noexcept {
     return false;
 }
 
+bool OperationRegistry::update_if_pending(const OperationSnapshot& updated) noexcept {
+    for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+        if (it->snapshot.operation_id == updated.operation_id) {
+            return !is_terminal(it->snapshot.state) && update(updated);
+        }
+    }
+    return false;
+}
+
 Result<OperationSnapshot> OperationRegistry::get(OperationId id, WallTime now) const {
     if (!uuid::nonzero(id.value)) {
         return Status(StatusCode::InvalidArgument, {});

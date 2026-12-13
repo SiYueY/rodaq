@@ -59,17 +59,18 @@ public:
                     item.key() != "write_release_path" && item.key() != "fail_on_non_ok" &&
                     item.key() != "boundary_mode" && item.key() != "event_log" &&
                     item.key() != "boundary_entered_path" &&
-                    item.key() != "boundary_release_path") {
+                    item.key() != "boundary_release_path" && item.key() != "trace_native") {
                     return Status(StatusCode::InvalidArgument, {});
                 }
             }
             boundary_mode_ = config.value("boundary_mode", std::string{});
             event_log_ = config.value("event_log", std::string{});
+            trace_native_ = config.value("trace_native", false);
             boundary_entered_path_ = config.value("boundary_entered_path", std::string{});
             boundary_release_path_ = config.value("boundary_release_path", std::string{});
             if ((!boundary_mode_.empty() && boundary_mode_ != "continued" &&
                  boundary_mode_ != "seal" && boundary_mode_ != "abort" &&
-                 boundary_mode_ != "reject_begin") ||
+                 boundary_mode_ != "reject_begin" && boundary_mode_ != "unit_policy") ||
                 event_log_.size() > 4096) {
                 return Status(StatusCode::InvalidArgument, {});
             }
@@ -230,7 +231,20 @@ public:
         return {};
     }
 
-    Result<void> open_segment(const storage::SegmentSpec& segment, Deadline) {
+    Result<void> open_segment(const storage::SegmentSpec& segment, Deadline deadline) {
+        if (trace_native_) {
+            trace("open enter " + std::to_string(segment.segment_id));
+        }
+        auto actual = open_segment_impl(segment, deadline);
+        if (trace_native_) {
+            trace(
+                "open return " +
+                std::to_string(actual.ok() ? 0 : static_cast<unsigned>(actual.status().code())));
+        }
+        return actual;
+    }
+
+    Result<void> open_segment_impl(const storage::SegmentSpec& segment, Deadline) {
         if (!prepared_ || stopped_ || file_ >= 0 || poisoned_ || mode_ == "fail_open") {
             return Status(StatusCode::InvalidState, {});
         }
@@ -263,6 +277,9 @@ public:
             return Status(StatusCode::Unavailable, {});
         }
         file_created_ = true;
+        staging_path_ = path;
+        unit_active_ = false;
+        boundary_unused_ = 0;
         physical_ = 0;
         records_ = 0;
         input_bytes_ = 0;
@@ -289,7 +306,25 @@ public:
         return write_buffer();
     }
 
-    storage::ConsumeOutcome consume_batch(storage::Batch batch, Deadline) {
+    storage::ConsumeOutcome consume_batch(storage::Batch batch, Deadline deadline) {
+        if (trace_native_) {
+            std::string input = "consume enter";
+            for (std::uint32_t i = 0; i < batch.count; ++i) {
+                input +=
+                    " " +
+                    std::to_string(
+                        batch.records[i].payload.size == 0 ? 0 : batch.records[i].payload.data[0]);
+            }
+            trace(input);
+        }
+        auto actual = consume_batch_impl(batch, deadline);
+        if (trace_native_) {
+            trace("consume return " + std::to_string(actual.batch_result.consumed_prefix));
+        }
+        return actual;
+    }
+
+    storage::ConsumeOutcome consume_batch_impl(storage::Batch batch, Deadline) {
         if ((file_ < 0 && mode_ != "buffered_empty" && mode_ != "discard_all") || poisoned_ ||
             stopped_) {
             return Status(StatusCode::InvalidState, {});
@@ -351,6 +386,12 @@ public:
         }
         auto write_one = [&](std::uint32_t index) -> Result<void> {
             if (mode_ == "discard_all") {
+                return {};
+            }
+            if (boundary_mode_ == "unit_policy" &&
+                (!unit_active_ || batch.records[index].payload.size == 0 ||
+                 batch.records[index].payload.data[0] < minimum_sample_)) {
+                ++boundary_unused_;
                 return {};
             }
             if (mode_ == "output_failure_after" && records_ >= output_cap_) {
@@ -470,10 +511,12 @@ public:
         usage.dir_count = 0;
         const bool no_file_close = mode_ == "buffered_empty" || mode_ == "discard_all";
         usage.seal_ready = (no_file_close || file_ >= 0) && !poisoned_ && output_failures_ == 0 &&
-                                   mode_ != "buffered"
+                                   mode_ != "buffered" &&
+                                   (boundary_mode_ != "unit_policy" || !unit_active_)
                                ? 1u
                                : 0u;
-        usage.has_output_data = records_ > policy_unused_ ? 1u : 0u;
+        usage.has_output_data =
+            records_ > (boundary_mode_ == "unit_policy" ? 0 : policy_unused_) ? 1u : 0u;
         return usage;
     }
 
@@ -496,18 +539,33 @@ public:
         std::memcpy(facts.unit_name, unit, std::strlen(unit) + 1);
         const auto unused = (mode_ == "buffered_empty" || mode_ == "discard_all") ? consumed_total_
                                                                                   : policy_unused_;
-        facts.output_units = records_ > unused ? records_ - unused : 0;
+        facts.output_units = boundary_mode_ == "unit_policy"
+                                 ? records_
+                                 : (records_ > unused ? records_ - unused : 0);
         if (mode_ == "output_overflow" && open_count_ == 1 && facts.output_units != 0) {
             facts.output_units = std::numeric_limits<std::uint64_t>::max();
         }
-        facts.policy_unused = unused;
+        facts.policy_unused = boundary_mode_ == "unit_policy" ? boundary_unused_ : unused;
         facts.output_failures = output_failures_;
         facts.first_failure_status = first_failure_;
         facts.buffered_bytes = buffered_bytes_;
         return facts;
     }
 
-    Result<storage::SegmentSealResult> seal_segment(storage::SealReason, Deadline) {
+    Result<storage::SegmentSealResult> seal_segment(storage::SealReason reason, Deadline deadline) {
+        if (trace_native_) {
+            trace("seal enter " + std::to_string(reason));
+        }
+        auto actual = seal_segment_impl(reason, deadline);
+        if (trace_native_) {
+            trace(
+                "seal return " +
+                std::to_string(actual.ok() ? 0 : static_cast<unsigned>(actual.status().code())));
+        }
+        return actual;
+    }
+
+    Result<storage::SegmentSealResult> seal_segment_impl(storage::SealReason, Deadline) {
         if (mode_ == "buffered_empty" || mode_ == "discard_all") {
             if (poisoned_ || stopped_ || output_failures_ != 0 || mode_ == "fail_seal") {
                 return Status(StatusCode::InvalidState, {});
@@ -523,6 +581,17 @@ public:
         }
         if (file_ < 0 || poisoned_ || stopped_ || output_failures_ != 0 || mode_ == "fail_seal") {
             return Status(StatusCode::InvalidState, {});
+        }
+        if (boundary_mode_ == "unit_policy" && records_ == 0) {
+            if (close(std::exchange(file_, -1)) != 0 ||
+                unlink((staging_path_ + "/records.fake").c_str()) != 0) {
+                return Status(StatusCode::Unavailable, {});
+            }
+            physical_ = 0;
+            file_created_ = false;
+            storage::SegmentSealResult empty;
+            empty.final_output = output_facts().value();
+            return empty;
         }
         if (mode_ == "buffered") {
             for (const auto& entry : buffered_records_) {
@@ -583,7 +652,18 @@ public:
         return result;
     }
 
-    Result<void> abort_segment(Deadline) {
+    Result<void> abort_segment(Deadline deadline) {
+        trace("abort enter");
+        auto actual = abort_segment_impl(deadline);
+        if (trace_native_) {
+            trace(
+                "abort return " +
+                std::to_string(actual.ok() ? 0 : static_cast<unsigned>(actual.status().code())));
+        }
+        return actual;
+    }
+
+    Result<void> abort_segment_impl(Deadline) {
         if (!prepared_) {
             return Status(StatusCode::InvalidState, {});
         }
@@ -654,18 +734,48 @@ public:
             if (unit_active_ || boundary_mode_ == "reject_begin") {
                 return reject();
             }
+            if (boundary_mode_ == "unit_policy") {
+                minimum_sample_ = 0;
+                if (command.metadata.json.size != 0) {
+                    const auto metadata = nlohmann::json::parse(
+                        std::string(command.metadata.json.data, command.metadata.json.size));
+                    if (!metadata.is_object() || !metadata.contains("minimum_sample") ||
+                        !metadata["minimum_sample"].is_number_unsigned() ||
+                        metadata["minimum_sample"].get<std::uint64_t>() > 255) {
+                        return reject();
+                    }
+                    minimum_sample_ = metadata["minimum_sample"].get<std::uint8_t>();
+                }
+                unit_start_records_ = records_;
+                unit_start_physical_ = physical_;
+                for (auto& entry : catalog_) {
+                    entry.emitted_at_begin = entry.emitted;
+                }
+            }
             unit_active_ = true;
         } else {
             if (!unit_active_) {
                 return reject();
             }
+            if (boundary_mode_ == "unit_policy" && command.action == RODAQ_BOUNDARY_DISCARD_UNIT) {
+                if (ftruncate(file_, static_cast<off_t>(unit_start_physical_)) != 0 ||
+                    lseek(file_, static_cast<off_t>(unit_start_physical_), SEEK_SET) < 0) {
+                    return Status(StatusCode::Unavailable, {});
+                }
+                boundary_unused_ += records_ - unit_start_records_;
+                records_ = unit_start_records_;
+                physical_ = unit_start_physical_;
+                for (auto& entry : catalog_) {
+                    entry.emitted = entry.emitted_at_begin;
+                }
+            }
             unit_active_ = false;
         }
-        const auto effect =
-            command.action == RODAQ_BOUNDARY_BEGIN_UNIT || boundary_mode_ == "continued"
-                ? RODAQ_BOUNDARY_EFFECT_CONTINUED
-            : boundary_mode_ == "seal" ? RODAQ_BOUNDARY_EFFECT_SEAL_SEGMENT
-                                       : RODAQ_BOUNDARY_EFFECT_ABORT_SEGMENT;
+        const auto effect = command.action == RODAQ_BOUNDARY_BEGIN_UNIT ||
+                                    boundary_mode_ == "continued" || boundary_mode_ == "unit_policy"
+                                ? RODAQ_BOUNDARY_EFFECT_CONTINUED
+                            : boundary_mode_ == "seal" ? RODAQ_BOUNDARY_EFFECT_SEAL_SEGMENT
+                                                       : RODAQ_BOUNDARY_EFFECT_ABORT_SEGMENT;
         if (!event_log_.empty()) {
             std::ofstream(event_log_, std::ios::app) << "boundary return " << effect << "\n";
         }
@@ -675,11 +785,18 @@ public:
     bool mode(std::string_view value) const noexcept { return mode_ == value; }
 
 private:
+    void trace(const std::string& event) const {
+        if (trace_native_ && !event_log_.empty()) {
+            std::ofstream(event_log_, std::ios::app) << event << "\n";
+        }
+    }
+
     struct DescriptorEntry {
         std::uint64_t id{0};
         std::uint64_t stream{0};
         std::vector<std::uint8_t> encoded;
         bool emitted{false};
+        bool emitted_at_begin{false};
     };
 
     struct BufferedRecord {
@@ -783,6 +900,12 @@ private:
     std::string boundary_entered_path_;
     std::string boundary_release_path_;
     bool unit_active_{false};
+    bool trace_native_{false};
+    std::string staging_path_;
+    std::uint8_t minimum_sample_{0};
+    std::uint64_t boundary_unused_{0};
+    std::uint64_t unit_start_records_{0};
+    std::uint64_t unit_start_physical_{0};
     std::string abort_entered_path_;
     std::string abort_release_path_;
     std::string write_entered_path_;

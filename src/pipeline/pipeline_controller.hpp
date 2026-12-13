@@ -138,6 +138,10 @@ public:
     // Bounded idle opportunity: posts at most one output-facts health check to
     // the Writer lane. Never blocks observation and never waits on I/O.
     Result<void> maintenance();
+    bool supports_boundary() const noexcept;
+    bool input_cut_required() const noexcept;
+    Result<ControlReservation> reserve_boundary_control();
+    Result<void> publish_boundary(ControlReservation reservation, BoundaryControlItem command);
     Result<bool> rotation_due(std::uint64_t now_monotonic) const;
     Result<void> acknowledge_data(std::uint64_t work_id, std::uint64_t segment_id);
     Result<void> quiesce(plugin::Deadline deadline);
