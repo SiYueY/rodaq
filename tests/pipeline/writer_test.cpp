@@ -630,3 +630,80 @@ TEST_F(PipelineWriterTest, ConsumeLatchRetainsOwnerUntilRealNativeReturn) {
     EXPECT_EQ(budget_->snapshot().records, 0U);
     EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
 }
+
+TEST_F(PipelineWriterTest, FullLegalPrefixRetainsCutAndBlocksEveryQueuedControlUntilRealSeal) {
+    prepare(R"({"mode":"legal_full_once"})");
+    submit(*first_, 4);
+    auto step = writer_->write_available(*queue_, segment_, soon());
+    ASSERT_TRUE(step.ok());
+    ASSERT_TRUE(step.value().legal_boundary);
+    EXPECT_EQ(step.value().consumed, 1U);
+    EXPECT_FALSE(writer_->has_pending_tail());
+    EXPECT_EQ(writer_->legal_cut_records(), 1U);
+    EXPECT_EQ(budget_->snapshot().records, 0U);
+    auto descriptor_reply = std::make_shared<pipeline::ControlReply<void>>();
+    auto descriptor_slot = queue_->reserve_control();
+    ASSERT_TRUE(descriptor_slot.ok());
+    queue_->publish_control(
+        std::move(descriptor_slot.value()),
+        pipeline::DescriptorControlItem{first_->active_descriptor, soon(), 7, descriptor_reply});
+    auto boundary_reply =
+        std::make_shared<pipeline::ControlReply<pipeline::BoundaryControlOutcome>>();
+    auto boundary_slot = queue_->reserve_control();
+    ASSERT_TRUE(boundary_slot.ok());
+    pipeline::BoundaryControlItem boundary;
+    boundary.reply = boundary_reply;
+    unsigned effects = 0;
+    writer_->install_boundary_dispatch(
+        [&](const auto&) -> rodaq::Result<pipeline::BoundaryControlOutcome> {
+            ++effects;
+            return pipeline::BoundaryControlOutcome{};
+        });
+    queue_->publish_control(std::move(boundary_slot.value()), std::move(boundary));
+    submit(*second_, 4);
+    auto terminal_reply = std::make_shared<pipeline::ControlReply<void>>();
+    auto terminal = queue_->reserve_terminal_cut();
+    ASSERT_TRUE(terminal.ok());
+    queue_->publish_terminal_cut(
+        std::move(terminal.value()),
+        pipeline::DrainCutItem{RODAQ_SEAL_REASON_STOP, 7, 2, terminal_reply});
+    for (unsigned i = 0; i < 3; ++i) {
+        EXPECT_FALSE(writer_->process_head_control(*queue_).value());
+        const auto repeated = writer_->write_available(*queue_, segment_, soon());
+        ASSERT_TRUE(repeated.ok());
+        EXPECT_TRUE(repeated.value().legal_boundary);
+        EXPECT_EQ(repeated.value().consumed, 0U);
+    }
+    EXPECT_FALSE(descriptor_reply->settled());
+    EXPECT_FALSE(boundary_reply->dispatched());
+    EXPECT_FALSE(terminal_reply->settled());
+    EXPECT_EQ(effects, 0U);
+    EXPECT_EQ(queue_->snapshot().queued_records, 1U);
+    EXPECT_EQ(budget_->snapshot().records, 1U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 1U);
+    close_segment();
+    auto sealed = writer_->seal(segment_, soon());
+    ASSERT_TRUE(sealed.ok()) << sealed.status().message();
+    EXPECT_EQ(writer_->legal_cut_records(), 0U);
+    EXPECT_TRUE(writer_->process_head_control(*queue_).value());
+    // The terminal close fenced this generation. Its queued descriptor is
+    // cancelled only after the old native cut has actually been sealed.
+    EXPECT_EQ(descriptor_reply->wait(soon()).status().code(), StatusCode::InvalidState);
+    EXPECT_TRUE(writer_->process_head_control(*queue_).value());
+    EXPECT_EQ(effects, 1U);
+    EXPECT_FALSE(writer_->process_head_control(*queue_).value());
+    EXPECT_FALSE(terminal_reply->settled());
+    auto next = new_segment(8);
+    ASSERT_TRUE(next.ok());
+    ASSERT_TRUE(writer_->prepare_descriptor(next.value(), second_->active_descriptor, soon()).ok());
+    auto consumed = writer_->write_available(*queue_, next.value(), soon());
+    ASSERT_TRUE(consumed.ok());
+    EXPECT_EQ(consumed.value().consumed, 1U);
+    EXPECT_FALSE(consumed.value().legal_boundary);
+    EXPECT_TRUE(writer_->process_head_control(*queue_).value());
+    EXPECT_TRUE(terminal_reply->wait(soon()).ok());
+    EXPECT_EQ(budget_->snapshot().records, 0U);
+    EXPECT_EQ(pool_->snapshot().live_buffers, 0U);
+    next.value()->close_admission();
+    ASSERT_TRUE(writer_->seal(next.value(), soon()).ok());
+}

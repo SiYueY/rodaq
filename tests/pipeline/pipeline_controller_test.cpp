@@ -4757,3 +4757,259 @@ TEST_F(LifecycleProfileTest, BackgroundCloseRetryPreservesAcceptedPauseReasonAnd
     ASSERT_EQ(directories.size(), 1U);
     ASSERT_EQ(read_fake_records(directories[0] / "records.fake").size(), 4U);
 }
+
+// Native legal prefix is a mandatory Segment cut even with no retained suffix.
+// Matrix input and expected physical placement do not depend on runtime counters.
+class NativeLegalCutTest
+: public PipelineControllerTest,
+  public testing::WithParamInterface<std::tuple<unsigned, bool, unsigned>> {
+protected:
+    void TearDown() override {
+        if (controller_) {
+            (void)controller_->close_admission(7);
+            for (unsigned i = 0; i < 8; ++i) {
+                auto drained = controller_->drain(
+                    soon(), RODAQ_SEAL_REASON_STOP,
+                    [&]() -> rodaq::Result<std::uint64_t> { return next_id_++; });
+                if (!drained.ok() || !drained.value()) {
+                    break;
+                }
+                const auto work = drained.value()->work_id;
+                const auto id = drained.value()->segment_id;
+                (void)catalog_->commit(std::move(*drained.value()));
+                (void)controller_->acknowledge_data(work, id);
+            }
+            EXPECT_TRUE(controller_->cleanup(soon()).ok());
+        }
+        controller_.reset();
+        if (const auto* archive = std::getenv("RODAQ_LEGAL_CUT_ARTIFACT_ROOT")) {
+            const auto [shape, automatic, ending] = GetParam();
+            const auto name = std::to_string(shape) + "_" + std::to_string(automatic) + "_" +
+                              std::to_string(ending);
+            const auto destination = fs::path(archive) / name;
+            fs::create_directories(destination);
+            fs::copy(root_ / "volume", destination / "volume", fs::copy_options::recursive);
+            if (fs::exists(root_ / "events")) {
+                fs::copy_file(root_ / "events", destination / "events");
+            }
+        }
+        PipelineControllerTest::TearDown();
+    }
+
+    void commit(rodaq::Result<std::optional<data::SealedSegment>>& handoff) {
+        ASSERT_TRUE(handoff.ok()) << handoff.status().message();
+        ASSERT_TRUE(handoff.value());
+        const auto work = handoff.value()->work_id;
+        const auto id = handoff.value()->segment_id;
+        ASSERT_TRUE(catalog_->commit(std::move(*handoff.value())).ok());
+        ASSERT_TRUE(controller_->acknowledge_data(work, id).ok());
+    }
+
+    void touch(unsigned count) {
+        std::ofstream(root_ / "source-release").put('1');
+        for (unsigned i = 1; i <= count; ++i) {
+            std::ofstream(root_ / ("source-release." + std::to_string(i))).put('1');
+        }
+    }
+
+    void wait_accepted(unsigned count) {
+        ASSERT_TRUE(wait_until([&] {
+            auto snap = controller_->snapshot();
+            return snap.ok() && snap.value().gate.accepted_records == count &&
+                   snap.value().quiescence.callbacks == 0;
+        }));
+    }
+
+    std::shared_ptr<pipeline::PipelineController> controller_;
+    std::uint64_t next_id_{72};
+};
+
+TEST_P(NativeLegalCutTest, PrefixCutCannotBeCrossedByFreshWakeControlOrTerminalDrain) {
+    const auto [shape, automatic, ending] = GetParam();
+    // shape: K=0 after one real record; K=1/N=3; K=N=1; K=N=3.
+    const unsigned initial = shape == 2 ? 1 : 3;
+    const unsigned old_records = shape == 3 ? 3 : 1;
+    const bool no_later_input = ending >= 6;
+    const unsigned total = initial + (no_later_input ? 0 : 1);
+    const bool limited = ending == 4 || ending == 5;
+    const auto mode =
+        shape == 0 ? "legal_k0_once" : (shape == 1 ? "legal_partial_once" : "legal_full_once");
+    const auto storage = "{\"mode\":\"" + std::string(mode) +
+                         "\",\"prefix\":1,\"boundary_mode\":\"continued\",\"trace_native\":true,"
+                         "\"event_log\":\"" +
+                         (root_ / "events").string() + "\"}";
+    const auto source =
+        "{\"mode\":\"scripted\",\"streams\":[\"first\",\"second\"],"
+        "\"record_limit\":" +
+        std::to_string(total) +
+        ",\"script_per_record\":true,\"payload_bytes\":4,\"period_us\":1000,"
+        "\"script_release_path\":\"" +
+        (root_ / "source-release").string() + "\"}";
+    auto options = make_options(71, 1, storage, source);
+    options.envelope.max_batch_records = 3;
+    if (!automatic) {
+        options.definition.segment_policy.mode = rodaq::SegmentMode::BoundaryOnly;
+        options.definition.segment_policy.targets = {};
+    }
+    if (limited) {
+        auto policy = capacity_->policy().value();
+        policy.max_segments = 1;
+        policy.max_commit_slots = 1;
+        capacity_ =
+            std::make_shared<data::VolumeCapacity>(data::VolumeCapacity::create(policy).value());
+        auto probe = capacity_->begin_space_sample(100).value();
+        ASSERT_TRUE(capacity_->finish_space_sample(probe, 10000000, 100).ok());
+        options.capacity = capacity_;
+        // Catalog must account for the same actual capacity owner.
+        data::CatalogOptions catalog_options;
+        catalog_options.volume = volume_;
+        catalog_options.capacity = capacity_;
+        catalog_options.max_data = 32;
+        catalog_ = data::DataCatalog::create(catalog_options).value();
+        ASSERT_TRUE(catalog_->startup_scan().ok());
+    }
+    auto made = pipeline::PipelineController::create(std::move(options));
+    ASSERT_TRUE(made.ok());
+    controller_ = std::move(made.value());
+    auto prepared = controller_->prepare(soon());
+    ASSERT_TRUE(prepared.ok());
+    pipeline::OpenAuthorization auth{
+        rodaq::test::manifest_identity().task_id,
+        1,
+        prepared.value().instance_id,
+        7,
+        prepared.value().prepared_monotonic,
+        prepared.value().prepared_monotonic,
+        0};
+    ASSERT_EQ(controller_->open_admission(auth), pipeline::GateOpenResult::Opened);
+    if (shape == 0) {
+        touch(1);
+        ASSERT_TRUE(
+            wait_until([&] { return controller_->snapshot().value().records.consumed == 1; }));
+    }
+    // Hold the real Writer lane so the finite initial prefix reaches one batch.
+    std::promise<void> unblock;
+    auto blocker = std::make_shared<Blocker>();
+    blocker->release = unblock.get_future().share();
+    auto entered = blocker->entered.get_future();
+    struct ReleaseGuard {
+        std::promise<void>& unblock;
+        bool done{false};
+        ~ReleaseGuard() {
+            if (!done) {
+                unblock.set_value();
+            }
+        }
+    } release_guard{unblock};
+    ASSERT_TRUE(lane_->submit(blocker).ok());
+    ASSERT_EQ(entered.wait_for(1s), std::future_status::ready);
+    touch(initial);
+    wait_accepted(initial);
+    unblock.set_value();
+    release_guard.done = true;
+    ASSERT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    ASSERT_TRUE(controller_->input_cut_required());
+    ASSERT_TRUE(controller_->rotation_due(0).value());
+    EXPECT_EQ(controller_->snapshot().value().records.consumed, old_records);
+
+    if (!no_later_input) {
+        auto reply = std::make_shared<pipeline::ControlReply<pipeline::BoundaryControlOutcome>>();
+        pipeline::BoundaryControlItem control;
+        control.action = RODAQ_BOUNDARY_BEGIN_UNIT;
+        control.deadline = plugin::Deadline::infinite();
+        control.generation = 7;
+        control.reply = reply;
+        control.publish = [](data::SealedSegment) -> rodaq::Result<rodaq::DataId> {
+            return rodaq::Status(StatusCode::Internal, "CONTINUED cannot publish");
+        };
+        auto slot = controller_->reserve_boundary_control();
+        ASSERT_TRUE(slot.ok());
+        ASSERT_TRUE(
+            controller_->publish_boundary(std::move(slot.value()), std::move(control)).ok());
+        touch(total);
+        wait_accepted(total);
+        ASSERT_TRUE(lane_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+        EXPECT_FALSE(reply->dispatched());
+        EXPECT_FALSE(reply->settled());
+        EXPECT_EQ(controller_->snapshot().value().records.consumed, old_records);
+        EXPECT_TRUE(controller_->input_cut_required());
+        const auto event_bytes = read_file_bytes(root_ / "events");
+        EXPECT_EQ(
+            std::string(event_bytes.begin(), event_bytes.end()).find("boundary enter"),
+            std::string::npos);
+    }
+    if (ending == 0 || ending == 4) {
+        auto rotated = controller_->rotate(
+            next_id_++, soon(), pipeline::PipelineController::RotationTrigger::Scheduled);
+        commit(rotated);
+    }
+    const auto reason =
+        (ending == 1 || ending == 6)
+            ? RODAQ_SEAL_REASON_PAUSE
+            : ((ending == 3 || ending == 8) ? RODAQ_SEAL_REASON_SHUTDOWN : RODAQ_SEAL_REASON_STOP);
+    ASSERT_TRUE(controller_->close_admission(7, reason).ok());
+    unsigned allocations = 0;
+    for (unsigned i = 0; i < 8; ++i) {
+        auto drained = controller_->drain(soon(), reason, [&]() -> rodaq::Result<std::uint64_t> {
+            ++allocations;
+            return next_id_++;
+        });
+        if (!drained.ok()) {
+            ASSERT_TRUE(limited) << drained.status().message();
+            EXPECT_EQ(drained.status().code(), StatusCode::ResourceExhausted);
+            break;
+        }
+        if (!drained.value()) {
+            break;
+        }
+        commit(drained);
+    }
+    ASSERT_TRUE(controller_->cleanup(soon()).ok());
+    const auto first = read_fake_records(volume_->data_directory() / "71/records.fake");
+    ASSERT_EQ(first.size(), old_records);
+    for (unsigned i = 0; i < old_records; ++i) {
+        EXPECT_EQ(first[i].payload[0], i + 1);
+    }
+    const auto snap = controller_->snapshot().value();
+    EXPECT_TRUE(snap.quiescence.settled);
+    EXPECT_EQ(snap.records.unknown, 0U);
+    EXPECT_EQ(snap.records.consumed, limited ? old_records : total);
+    EXPECT_EQ(snap.records.known_unconsumed, limited ? total - old_records : 0U);
+    EXPECT_EQ(capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+    const bool single_segment = no_later_input && shape >= 2;
+    EXPECT_EQ(
+        capacity_->snapshot().data_slots,
+        limited || single_segment ? 1U : (shape == 0 && !no_later_input ? 3U : 2U));
+    if (single_segment) {
+        EXPECT_EQ(allocations, 0U);
+    }
+    if (!limited && !single_segment) {
+        const auto rest = read_fake_records(volume_->data_directory() / "72/records.fake");
+        // legal_k0_once is once per Segment: after the retained 2/3 prefix,
+        // Record 4 establishes a second real K=0 cut on Segment 72.
+        ASSERT_EQ(rest.size(), shape == 0 && !no_later_input ? 2U : total - old_records);
+        for (unsigned i = 0; i < rest.size(); ++i) {
+            EXPECT_EQ(rest[i].payload[0], old_records + i + 1);
+        }
+        if (shape == 0 && !no_later_input) {
+            const auto last = read_fake_records(volume_->data_directory() / "73/records.fake");
+            ASSERT_EQ(last.size(), 1U);
+            EXPECT_EQ(last[0].payload[0], 4U);
+        }
+    }
+    const auto final_bytes = read_file_bytes(root_ / "events");
+    const auto events = std::string(final_bytes.begin(), final_bytes.end());
+    const auto seal = events.find("seal return 0\n");
+    const auto boundary = events.find("boundary enter");
+    if (boundary != std::string::npos) {
+        EXPECT_LT(seal, boundary);
+    }
+    EXPECT_EQ(events.find("abort enter"), std::string::npos);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    LegalPrefix, NativeLegalCutTest,
+    testing::Combine(
+        testing::Values(0U, 1U, 2U, 3U), testing::Bool(),
+        testing::Values(0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U, 8U)));

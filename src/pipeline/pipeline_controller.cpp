@@ -574,6 +574,12 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
     for (;;) {
         const auto snap = output->instance->queue.snapshot();
         const bool pending_tail = output->writer && output->writer->has_pending_tail();
+        if (!pending_tail && output->writer && output->writer->legal_cut_records() != 0 &&
+            snap.queued_records == 0) {
+            // A terminal/control-only suffix needs no new physical Segment.
+            // Seal the native prefix first; the no-Segment path settles it later.
+            break;
+        }
         if (snap.queued_records == 0 && snap.queued_controls == 0 && !snap.terminal_cut_queued &&
             !pending_tail) {
             break;
@@ -597,11 +603,15 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
         }
         if (step->segment_full || step->legal_boundary) {
             if (!allocate_segment_id) {
-                return Status(StatusCode::ResourceExhausted, "Segment envelope reached");
+                auto sealed = state_->seal_without_successor(deadline, reason);
+                output->fail(StatusCode::ResourceExhausted);
+                return sealed;
             }
             auto next = allocate_segment_id();
             if (!next.ok()) {
-                return next.status();
+                auto sealed = state_->seal_without_successor(deadline, reason);
+                output->fail(next.status().code());
+                return sealed;
             }
             auto advanced = state_->advance_full_segment(next.value(), deadline, reason);
             if (!advanced.ok()) {
@@ -800,7 +810,8 @@ Result<std::optional<data::SealedSegment>> PipelineController::drain(
 
 bool PipelineController::input_cut_required() const noexcept {
     const auto& writer = state_->output->writer;
-    return writer && (writer->has_pending_tail() || writer->hard_envelope_reached());
+    return writer && (writer->has_pending_tail() || writer->hard_envelope_reached() ||
+                      writer->legal_cut_records() != 0);
 }
 
 bool PipelineController::supports_boundary() const noexcept {
@@ -1369,7 +1380,7 @@ Result<void> PipelineController::maintenance(std::optional<std::uint64_t> now_mo
         // A queued Record may have established a forced cut since admission.
         // That finite cut takes precedence over a soft advisory.
         if (request_cut && !output->writer->has_pending_tail() &&
-            !output->writer->hard_envelope_reached()) {
+            !output->writer->hard_envelope_reached() && output->writer->legal_cut_records() == 0) {
             auto deadline = plugin::Deadline::after(output->timeout);
             if (!deadline.ok()) {
                 return deadline.status();

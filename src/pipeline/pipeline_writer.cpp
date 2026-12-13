@@ -280,7 +280,7 @@ Result<void> PipelineWriter::prepare_descriptor(
 }
 
 Result<bool> PipelineWriter::process_head_control(RecordQueue& queue) {
-    if (pending_tail_.load(std::memory_order_acquire)) {
+    if (pending_tail_.load(std::memory_order_acquire) || legal_cut_records() != 0) {
         return false;
     }
     const auto kind = queue.peek_kind();
@@ -359,7 +359,8 @@ Result<storage::BoundaryEffect> PipelineWriter::apply_boundary(
     }
     const auto authority = gate_.snapshot();
     if (quiescent_ || failure() != StatusCode::Ok || authority.control_fence ||
-        authority.authority_generation != command.generation || has_pending_tail()) {
+        authority.authority_generation != command.generation || has_pending_tail() ||
+        legal_cut_records() != 0) {
         return Status(StatusCode::InvalidState, {});
     }
     const auto remaining = command.deadline.remaining();
@@ -581,9 +582,9 @@ Result<WriterStep> PipelineWriter::write_available(
         step.failure = failure();
         return step;
     }
-    // The unconsumed suffix belongs to the successor, not the Segment
-    // which returned LegalBoundary. A new wake cannot replay it there.
-    if (has_tail && active_ == segment) {
+    // The native prefix ends this Segment even when there is no suffix.
+    // Neither retained nor newly queued work may cross it on a later wake.
+    if ((has_tail || legal_cut_records() != 0) && active_ == segment) {
         step.legal_boundary = true;
         return step;
     }
@@ -751,6 +752,9 @@ Result<WriterStep> PipelineWriter::write_available(
         batch_.clear();
     }
     set_pending_tail();
+    if (step.legal_boundary) {
+        legal_cut_records_.store(segment->capacity_snapshot().records, std::memory_order_release);
+    }
     if (!step.legal_boundary) {
         hard_envelope_.store(false, std::memory_order_release);
     }
@@ -807,6 +811,7 @@ Result<void> PipelineWriter::abort_segment(
             }
         }
     }
+    legal_cut_records_.store(0, std::memory_order_release);
     active_.reset();
     seal_phase_ = SealPhase::NotAttempted;
     return discard_closed_staging(std::move(segment));
@@ -942,6 +947,7 @@ Result<storage::SegmentSealResult> PipelineWriter::seal(
         return Status(StatusCode::DataLoss, {});
     }
     observe_physical_progress(segment->metadata.segment_id(), sealed.value().total_physical_bytes);
+    legal_cut_records_.store(0, std::memory_order_release);
     active_.reset();
     seal_phase_ = SealPhase::NotAttempted;
     return sealed;
@@ -1048,6 +1054,7 @@ Result<void> PipelineWriter::quiesce(plugin::Deadline deadline) {
     auto result = storage_.quiesce(deadline);
     if (result.ok()) {
         quiescent_ = true;
+        legal_cut_records_.store(0, std::memory_order_release);
         active_.reset();
     } else {
         fail(result.status().code());

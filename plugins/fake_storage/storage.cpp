@@ -106,6 +106,7 @@ public:
                 "late_descriptor",
                 "legal_partial",
                 "legal_partial_once",
+                "legal_full_once",
                 "legal_k0_once",
                 "legal_k0_empty",
                 "output_failure_after",
@@ -313,7 +314,7 @@ public:
         first_failure_ = force_failures_ ? RODAQ_STATUS_UNAVAILABLE : RODAQ_STATUS_OK;
         // The "once" partial fixture emits one boundary in the Instance;
         // legal_k0_once retains its existing per-Segment semantics.
-        if (mode_ != "legal_partial_once") {
+        if (mode_ != "legal_partial_once" && mode_ != "legal_full_once") {
             boundary_once_ = false;
         }
         async_failure_armed_ = false;
@@ -516,6 +517,17 @@ public:
                  0}};
         }
         consumed_total_ += batch.count;
+        if (mode_ == "legal_full_once" && !boundary_once_) {
+            boundary_once_ = true;
+            trace("full legal boundary");
+            return {
+                Status{},
+                {{sizeof(storage::BatchResult)},
+                 batch.count,
+                 RODAQ_STORAGE_TAIL_NONE,
+                 RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY,
+                 0}};
+        }
         if (mode_ == "output_failure_after" && consumed_total_ >= fail_after_records_) {
             output_failures_ = 1;
             first_failure_ = RODAQ_STATUS_UNAVAILABLE;

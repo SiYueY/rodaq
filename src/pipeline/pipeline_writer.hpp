@@ -91,6 +91,12 @@ public:
 
     bool has_pending_tail() const noexcept { return pending_tail_.load(std::memory_order_acquire); }
 
+    // Segment-local consumed-prefix cut, independent of an unconsumed suffix.
+    // Zero means no native legal cut; valid legal boundaries always retain output.
+    std::uint64_t legal_cut_records() const noexcept {
+        return legal_cut_records_.load(std::memory_order_acquire);
+    }
+
     // Set when queued input exceeds the remaining Segment input envelope, so a
     // rotation is required before the next Record can be consumed. Reset on a
     // successful non-boundary consumption step and at Segment open.
@@ -165,6 +171,7 @@ private:
     SealPhase seal_phase_{SealPhase::NotAttempted};
     bool quiescent_{false};
     std::atomic<bool> pending_tail_{false};
+    std::atomic<std::uint64_t> legal_cut_records_{0};
     std::atomic<std::uint64_t> soft_cut_segment_{0};
     std::atomic<bool> hard_envelope_{false};
     mutable std::mutex progress_mutex_;

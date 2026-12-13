@@ -73,7 +73,8 @@ Result<bool> PipelineController::rotation_due(std::uint64_t now_monotonic) const
     // Hard input envelope, terminal cut and a retained pending tail always drive
     // a rotation regardless of the configured soft targets.
     if (state_->output->writer && (state_->output->writer->has_pending_tail() ||
-                                   state_->output->writer->hard_envelope_reached())) {
+                                   state_->output->writer->hard_envelope_reached() ||
+                                   state_->output->writer->legal_cut_records() != 0)) {
         return true;
     }
     const auto observed = current->metadata.snapshot();
@@ -563,6 +564,17 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
             state_->options.manifest_limits, *state_->options.capacity,
             effective_segment_reservation(state_->options), sample.value().monotonic_ns);
         if (!next.ok()) {
+            if (output->writer && output->writer->legal_cut_records() != 0) {
+                // Preserve the already legal predecessor even when no successor
+                // can be reserved. Later input remains outside its native cut.
+                auto closed = close_admission(state_->options.identity.control_generation);
+                if (!closed.ok()) {
+                    return closed.status();
+                }
+                auto sealed = state_->seal_without_successor(deadline, RODAQ_SEAL_REASON_ROTATION);
+                output->fail(next.status().code());
+                return sealed;
+            }
             return next.status();
         }
         auto successor = std::move(next.value());
@@ -599,7 +611,8 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
         {
             std::lock_guard<std::mutex> serial(output->mutex);
             const bool forced = output->writer && (output->writer->hard_envelope_reached() ||
-                                                   output->writer->has_pending_tail());
+                                                   output->writer->has_pending_tail() ||
+                                                   output->writer->legal_cut_records() != 0);
             // A preceding ordered Boundary may have retired this owner while
             // successor preparation waited on the Writer lane.
             defer_soft = std::atomic_load(&output->segment) != old;
@@ -672,11 +685,14 @@ Result<std::optional<data::SealedSegment>> PipelineController::State::finish_rot
             output->execute(output, [owner = output, old, target_old_accepted, deadline] {
                 for (;;) {
                     const auto current_old = old->metadata.snapshot().accepted;
-                    if (current_old >= target_old_accepted) {
+                    const auto legal_cut = owner->writer->legal_cut_records();
+                    const auto target =
+                        legal_cut != 0 ? std::min<std::uint64_t>(target_old_accepted, legal_cut)
+                                       : target_old_accepted;
+                    if (current_old >= target) {
                         break;
                     }
-                    const auto remaining =
-                        static_cast<std::size_t>(target_old_accepted - current_old);
+                    const auto remaining = static_cast<std::size_t>(target - current_old);
                     const auto snap = owner->instance->queue.snapshot();
                     if (snap.queued_records == 0 && snap.queued_controls == 0) {
                         break;

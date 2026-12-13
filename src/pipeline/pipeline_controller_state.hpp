@@ -182,6 +182,10 @@ struct PipelineController::WriterDomain {
                 } else if (owner->writer) {
                     const auto head = owner->instance->queue.peek_kind();
                     const bool tail = owner->writer->has_pending_tail();
+                    if (owner->writer->legal_cut_records() != 0) {
+                        // No Record or queued control may cross a native cut.
+                        continue_draining = false;
+                    }
                     if (owner->failure.load() != StatusCode::Ok) {
                         // Controller settles the faulted FIFO after native return.
                         continue_draining = false;
