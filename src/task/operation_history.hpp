@@ -25,6 +25,7 @@ struct RequestSignature {
     OperationKind kind{OperationKind::Stop};
     ControlPrecondition precondition;
     std::optional<TaskConfig> config;
+    std::optional<BoundaryRequest> boundary{};
 
     bool matches(const RequestSignature& other) const noexcept;
 };

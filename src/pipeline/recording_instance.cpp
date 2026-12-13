@@ -571,7 +571,7 @@ Result<void> RecordingInstance::establish_control_fence(
             fenced_monotonic_ = monotonic_ns;
         }
     }
-    queue.fence_descriptors();
+    queue.fence_pending_controls();
     std::lock_guard<std::mutex> lock(facts_mutex_);
     readiness_changed_.notify_all();
     return result;

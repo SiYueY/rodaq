@@ -675,6 +675,7 @@ struct ServerApp::Impl {
                                 op = ctx->services.tasks->retire(tid, req_id_obj, precondition);
                                 break;
                             case OperationKind::Configure:
+                            case OperationKind::TriggerBoundary:
                                 break;
                         }
                         if (!op.ok()) {

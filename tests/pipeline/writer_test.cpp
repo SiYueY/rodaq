@@ -169,6 +169,12 @@ protected:
             std::move(handle.value()), cfg, volume_, *gate_, id_, catalog_capacity, soon());
         ASSERT_TRUE(writer.ok()) << writer.status().message();
         writer_ = std::move(writer.value());
+        auto boundary = instance_->query<rodaq::storage::BoundaryInterface>();
+        if (boundary.ok()) {
+            writer_->install_boundary(std::move(boundary.value()));
+        } else {
+            ASSERT_EQ(boundary.status().code(), StatusCode::NotFound);
+        }
         auto segment = new_segment_with(7, cfg);
         ASSERT_TRUE(segment.ok());
         segment_ = std::move(segment.value());
@@ -218,6 +224,54 @@ protected:
     std::unique_ptr<pipeline::PipelineWriter> writer_;
     std::shared_ptr<pipeline::RecordingSegment> segment_;
 };
+
+TEST_F(PipelineWriterTest, BoundaryLazyBeginAndInvalidExistingCommandsPreserveNativeOutput) {
+    const auto log = root_ / "boundary.log";
+    prepare(std::string(R"({"boundary_mode":"continued","event_log":")") + log.string() + R"("})");
+    ASSERT_TRUE(writer_->supports_boundary());
+    const auto command = [&](rodaq_boundary_action_t action) {
+        return writer_->apply_boundary(
+            segment_, pipeline::BoundaryControlItem{action, "", "", soon(), 7, {}});
+    };
+    EXPECT_EQ(command(RODAQ_BOUNDARY_FINISH_UNIT).status().code(), StatusCode::InvalidState);
+    EXPECT_FALSE(fs::exists(log));
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    ASSERT_TRUE(command(RODAQ_BOUNDARY_BEGIN_UNIT).ok());
+    EXPECT_TRUE(fs::exists(volume_->data_directory() / "7.tmp/records.fake"));
+    EXPECT_EQ(command(RODAQ_BOUNDARY_BEGIN_UNIT).status().code(), StatusCode::InvalidState);
+    EXPECT_TRUE(writer_->is_active(*segment_));
+    submit(*first_);
+    ASSERT_TRUE(writer_->write_available(*queue_, segment_, soon()).ok());
+    const auto file = volume_->data_directory() / "7.tmp/records.fake";
+    const auto before = fs::file_size(file);
+    ASSERT_TRUE(command(RODAQ_BOUNDARY_FINISH_UNIT).ok());
+    EXPECT_EQ(command(RODAQ_BOUNDARY_DISCARD_UNIT).status().code(), StatusCode::InvalidState);
+    EXPECT_EQ(fs::file_size(file), before);
+    EXPECT_TRUE(writer_->is_active(*segment_));
+    std::ifstream input(log);
+    const std::string events(std::istreambuf_iterator<char>(input), {});
+    EXPECT_EQ(
+        events,
+        "boundary enter 3\nboundary return 1\nboundary enter 3\n"
+        "boundary return error 2\nboundary enter 1\nboundary return 1\n"
+        "boundary enter 2\nboundary return error 2\n");
+    segment_->close_admission();
+    auto sealed = writer_->seal(segment_, soon(), RODAQ_SEAL_REASON_USER_BOUNDARY);
+    ASSERT_TRUE(sealed.ok());
+}
+
+TEST_F(PipelineWriterTest, RejectedBeginActuallyAbortsOnlyItsNewEmptyStaging) {
+    prepare(R"({"boundary_mode":"reject_begin"})");
+    const auto before = capacity_->snapshot();
+    const auto applied = writer_->apply_boundary(
+        segment_, pipeline::BoundaryControlItem{RODAQ_BOUNDARY_BEGIN_UNIT, "", "", soon(), 7, {}});
+    EXPECT_EQ(applied.status().code(), StatusCode::InvalidState);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    EXPECT_FALSE(writer_->is_active(*segment_));
+    EXPECT_EQ(capacity_->snapshot().segment_slots + 1, before.segment_slots);
+    EXPECT_EQ(capacity_->snapshot().commit_slots + 1, before.commit_slots);
+    EXPECT_EQ(writer_->failure(), StatusCode::Ok);
+}
 
 TEST_F(PipelineWriterTest, WritesDrainsSealsAndCommitsCleanSegment) {
     prepare();

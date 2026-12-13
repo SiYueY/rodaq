@@ -197,9 +197,13 @@ public:
     // Permanently cancel queued and not-yet-published descriptor prepares.
     // Already dispatched work, ordered Boundaries and terminal cuts retain their owners.
     void fence_descriptors() noexcept;
+    // Lifecycle fencing cancels only undispatched ordinary controls. Records,
+    // terminal cuts and already-popped native work keep their original owners.
+    void fence_pending_controls() noexcept;
     RecordQueueSnapshot snapshot() const;
 
 private:
+    void fence_controls(bool include_boundaries) noexcept;
     explicit RecordQueue(std::shared_ptr<RecordQueueState> state) noexcept;
     std::shared_ptr<RecordQueueState> state_;
 };

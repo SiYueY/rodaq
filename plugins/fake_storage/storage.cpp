@@ -56,9 +56,22 @@ public:
                     item.key() != "force_output_failures" && item.key() != "abort_facts_unknown" &&
                     item.key() != "unit_drift_call" && item.key() != "abort_entered_path" &&
                     item.key() != "abort_release_path" && item.key() != "write_entered_path" &&
-                    item.key() != "write_release_path" && item.key() != "fail_on_non_ok") {
+                    item.key() != "write_release_path" && item.key() != "fail_on_non_ok" &&
+                    item.key() != "boundary_mode" && item.key() != "event_log" &&
+                    item.key() != "boundary_entered_path" &&
+                    item.key() != "boundary_release_path") {
                     return Status(StatusCode::InvalidArgument, {});
                 }
+            }
+            boundary_mode_ = config.value("boundary_mode", std::string{});
+            event_log_ = config.value("event_log", std::string{});
+            boundary_entered_path_ = config.value("boundary_entered_path", std::string{});
+            boundary_release_path_ = config.value("boundary_release_path", std::string{});
+            if ((!boundary_mode_.empty() && boundary_mode_ != "continued" &&
+                 boundary_mode_ != "seal" && boundary_mode_ != "abort" &&
+                 boundary_mode_ != "reject_begin") ||
+                event_log_.size() > 4096) {
+                return Status(StatusCode::InvalidArgument, {});
             }
             mode_ = config.value("mode", std::string("normal"));
             constexpr std::string_view modes[]{
@@ -613,6 +626,52 @@ public:
         return {};
     }
 
+    bool boundary_enabled() const noexcept { return !boundary_mode_.empty(); }
+
+    Result<storage::BoundaryResult> apply_boundary(
+        const storage::BoundaryCommand& command, Deadline) {
+        if (!event_log_.empty()) {
+            std::ofstream(event_log_, std::ios::app) << "boundary enter " << command.action << "\n";
+        }
+        if (!boundary_entered_path_.empty()) {
+            std::ofstream(boundary_entered_path_).put('1');
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+            while (!std::filesystem::exists(boundary_release_path_) &&
+                   std::chrono::steady_clock::now() < until) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+        }
+        const auto reject = [&]() -> Result<storage::BoundaryResult> {
+            if (!event_log_.empty()) {
+                std::ofstream(event_log_, std::ios::app) << "boundary return error 2\n";
+            }
+            return Status(StatusCode::InvalidState, {});
+        };
+        if (file_ < 0 || !boundary_enabled()) {
+            return reject();
+        }
+        if (command.action == RODAQ_BOUNDARY_BEGIN_UNIT) {
+            if (unit_active_ || boundary_mode_ == "reject_begin") {
+                return reject();
+            }
+            unit_active_ = true;
+        } else {
+            if (!unit_active_) {
+                return reject();
+            }
+            unit_active_ = false;
+        }
+        const auto effect =
+            command.action == RODAQ_BOUNDARY_BEGIN_UNIT || boundary_mode_ == "continued"
+                ? RODAQ_BOUNDARY_EFFECT_CONTINUED
+            : boundary_mode_ == "seal" ? RODAQ_BOUNDARY_EFFECT_SEAL_SEGMENT
+                                       : RODAQ_BOUNDARY_EFFECT_ABORT_SEGMENT;
+        if (!event_log_.empty()) {
+            std::ofstream(event_log_, std::ios::app) << "boundary return " << effect << "\n";
+        }
+        return storage::BoundaryResult{{sizeof(storage::BoundaryResult)}, effect, 0};
+    }
+
     bool mode(std::string_view value) const noexcept { return mode_ == value; }
 
 private:
@@ -719,6 +778,11 @@ private:
     }
 
     std::string mode_{"normal"};
+    std::string boundary_mode_;
+    std::string event_log_;
+    std::string boundary_entered_path_;
+    std::string boundary_release_path_;
+    bool unit_active_{false};
     std::string abort_entered_path_;
     std::string abort_release_path_;
     std::string write_entered_path_;
@@ -799,7 +863,12 @@ public:
         if (!configured.ok()) {
             return configured.status();
         }
-        return setup.provide<FakeInterface>(backend_);
+        auto provided = setup.provide<FakeInterface>(backend_);
+        if (!provided.ok()) {
+            return provided.status();
+        }
+        return backend_.boundary_enabled() ? setup.provide<storage::BoundaryInterface>(backend_)
+                                           : Result<void>{};
     }
 
     Result<void> shutdown(Deadline deadline) override {

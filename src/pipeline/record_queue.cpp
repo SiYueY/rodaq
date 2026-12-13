@@ -34,6 +34,7 @@ struct RecordQueueState {
     std::size_t queued_total{0};
     bool terminal_cut_consumed{false};
     bool descriptors_fenced{false};
+    bool boundaries_fenced{false};
     RecordQueueSnapshot counters;
 };
 
@@ -243,6 +244,13 @@ void RecordQueue::publish_control(
         assert(
             counters.reserved_controls != 0 &&
             counters.queued_controls < counters.control_capacity);
+        if (state_->boundaries_fenced) {
+            --counters.reserved_controls;
+            if (item.reply) {
+                item.reply->complete(Status(StatusCode::InvalidState, {}));
+            }
+            return;
+        }
         assert(state_->queued_total < state_->ring_capacity);
         auto& slot = state_->slots[state_->write_position];
         assert(!slot);
@@ -404,15 +412,20 @@ void RecordQueue::stop_reservations() {
     }
 }
 
-void RecordQueue::fence_descriptors() noexcept {
+void RecordQueue::fence_descriptors() noexcept { fence_controls(false); }
+
+void RecordQueue::fence_pending_controls() noexcept { fence_controls(true); }
+
+void RecordQueue::fence_controls(bool include_boundaries) noexcept {
     if (!state_) {
         return;
     }
     std::lock_guard<std::mutex> lock(state_->mutex);
-    if (state_->descriptors_fenced) {
+    if (state_->descriptors_fenced && (!include_boundaries || state_->boundaries_fenced)) {
         return;
     }
     state_->descriptors_fenced = true;
+    state_->boundaries_fenced = state_->boundaries_fenced || include_boundaries;
 
     // Compact in FIFO order without allocating during shutdown. The reply is
     // a leaf lock: completion only stores a result and signals the waiter.
@@ -422,10 +435,18 @@ void RecordQueue::fence_descriptors() noexcept {
     for (std::size_t i = 0; i < count; ++i) {
         auto& slot = state_->slots[read];
         assert(slot);
-        if (slot->kind == QueueItemKind::DescriptorPrepare) {
-            const auto& item = std::get<DescriptorControlItem>(*slot->control);
-            if (item.reply) {
-                item.reply->complete(Status(StatusCode::InvalidState, {}));
+        if (slot->kind == QueueItemKind::DescriptorPrepare ||
+            (include_boundaries && slot->kind == QueueItemKind::Boundary)) {
+            if (slot->kind == QueueItemKind::DescriptorPrepare) {
+                const auto& item = std::get<DescriptorControlItem>(*slot->control);
+                if (item.reply) {
+                    item.reply->complete(Status(StatusCode::InvalidState, {}));
+                }
+            } else {
+                const auto& item = std::get<BoundaryControlItem>(*slot->control);
+                if (item.reply) {
+                    item.reply->complete(Status(StatusCode::InvalidState, {}));
+                }
             }
             slot.reset();
             --state_->counters.queued_controls;

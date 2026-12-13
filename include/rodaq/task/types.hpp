@@ -54,7 +54,21 @@ RODAQ_API std::string to_string(OperationId operation_id);
 
 enum class DesiredState { Stopped, Running, Paused };
 enum class ExecutionCondition { Idle, Preparing, Active, Degraded, Draining, Protected, Failed };
-enum class OperationKind { Configure, Start, Pause, Resume, Stop, Reset, Retire };
+enum class BoundaryAction { BeginUnit, FinishUnit, DiscardUnit };
+
+struct BoundaryRequest {
+    PipelineId pipeline_id{0};
+    BoundaryAction action{BoundaryAction::BeginUnit};
+    std::string metadata_format;
+    std::string metadata_json;
+};
+
+struct BoundaryTarget {
+    PipelineId pipeline_id{0};
+    BoundaryAction action{BoundaryAction::BeginUnit};
+};
+
+enum class OperationKind { Configure, Start, Pause, Resume, Stop, Reset, Retire, TriggerBoundary };
 enum class OperationState {
     Accepted,
     InProgress,
@@ -112,6 +126,7 @@ struct OperationSnapshot {
     DataImpact data_impact{DataImpact::None};
     StatusCode status_code{StatusCode::Ok};
     std::string diagnostic;
+    std::optional<BoundaryTarget> boundary_target;
 };
 
 struct PageRequest {

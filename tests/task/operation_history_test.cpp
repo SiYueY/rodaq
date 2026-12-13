@@ -44,6 +44,46 @@ TEST(OperationRegistry, TypedDuplicateSuppressionAndConflictOnChangedSignature) 
     EXPECT_EQ(reg.find_request("unknown", sig, WallTime{2s}).status().code(), StatusCode::NotFound);
 }
 
+TEST(OperationRegistry, BoundaryReplayIncludesTargetActionAndCanonicalMetadata) {
+    task::OperationRegistry registry({8, 1h});
+    task::RequestSignature signature{
+        OperationKind::TriggerBoundary,
+        {true, 7},
+        std::nullopt,
+        rodaq::BoundaryRequest{
+            2, rodaq::BoundaryAction::BeginUnit, "fixture/1.0", R"({"seed":3})"}};
+    auto operation = make_op(7, OperationKind::TriggerBoundary);
+    operation.boundary_target = rodaq::BoundaryTarget{2, rodaq::BoundaryAction::BeginUnit};
+    ASSERT_TRUE(registry.record("boundary", signature, operation, WallTime{1s}).ok());
+    EXPECT_EQ(
+        registry.find_request("boundary", signature, WallTime{2s}).value(), operation.operation_id);
+    for (unsigned change = 0; change < 4; ++change) {
+        auto different = signature;
+        switch (change) {
+            case 0:
+                different.boundary->pipeline_id = 3;
+                break;
+            case 1:
+                different.boundary->action = rodaq::BoundaryAction::DiscardUnit;
+                break;
+            case 2:
+                different.boundary->metadata_format = "fixture/2.0";
+                break;
+            case 3:
+                different.boundary->metadata_json = R"({"seed":4})";
+                break;
+        }
+        EXPECT_EQ(
+            registry.find_request("boundary", different, WallTime{2s}).status().code(),
+            StatusCode::Conflict);
+    }
+    const auto saved = registry.get(operation.operation_id, WallTime{2s});
+    ASSERT_TRUE(saved.ok());
+    ASSERT_TRUE(saved.value().boundary_target);
+    EXPECT_EQ(saved.value().boundary_target->pipeline_id, 2U);
+    EXPECT_EQ(saved.value().boundary_target->action, rodaq::BoundaryAction::BeginUnit);
+}
+
 TEST(OperationRegistry, EvictsOldestTerminalEntriesByCountAndTtlAndPreservesKeysetPagination) {
     task::OperationRegistry reg({2, 10s});
     for (std::uint64_t i = 1; i <= 3; ++i) {

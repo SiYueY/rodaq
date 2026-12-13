@@ -745,6 +745,7 @@ Result<OperationId> TaskService::lifecycle(
                 }
                 break;
             case OperationKind::Configure:
+            case OperationKind::TriggerBoundary:
                 return Status(StatusCode::InvalidArgument, {});
         }
 

@@ -322,6 +322,75 @@ Result<bool> PipelineWriter::process_head_control(RecordQueue& queue) {
     return true;
 }
 
+void PipelineWriter::install_boundary(storage::BoundaryHandle handle) {
+    boundary_.emplace(std::move(handle));
+}
+
+Result<storage::BoundaryEffect> PipelineWriter::apply_boundary(
+    std::shared_ptr<RecordingSegment> segment, const BoundaryControlItem& command) {
+    if (!boundary_) {
+        return Status(StatusCode::NotFound, "Storage Boundary interface unavailable");
+    }
+    const auto authority = gate_.snapshot();
+    if (quiescent_ || failure() != StatusCode::Ok || authority.control_fence ||
+        authority.authority_generation != command.generation || has_pending_tail()) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    const auto remaining = command.deadline.remaining();
+    if (!remaining.ok()) {
+        return remaining.status();
+    }
+    if (remaining.value() == std::chrono::nanoseconds::zero()) {
+        return Status(StatusCode::DeadlineExceeded, {});
+    }
+    const auto text = [](const std::string& value) -> rodaq_string_t {
+        return {value.empty() ? nullptr : value.data(), static_cast<std::uint32_t>(value.size())};
+    };
+    const storage::BoundaryCommand native{
+        {sizeof(native)},
+        command.action,
+        0,
+        {text(command.metadata_format), text(command.metadata_json)}};
+    if (!storage::abi::valid_boundary_command(&native)) {
+        return Status(StatusCode::InvalidArgument, {});
+    }
+    if (!segment || (command.action != RODAQ_BOUNDARY_BEGIN_UNIT && !is_active(*segment))) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    const bool newly_opened = !is_active(*segment);
+    if (newly_opened) {
+        auto opened = ensure_opened(segment, command.deadline);
+        if (!opened.ok()) {
+            return opened.status();
+        }
+    }
+    auto applied = boundary_->apply_boundary(native, command.deadline);
+    if (!applied.ok()) {
+        // Only this newly opened, input-free BEGIN has no preceding output to
+        // preserve. Existing segments retain their native owner on InvalidState.
+        if (newly_opened && applied.status().code() == StatusCode::InvalidState) {
+            segment->close_admission();
+            auto aborted = abort_segment(segment, command.deadline);
+            if (!aborted.ok()) {
+                return aborted.status();
+            }
+        } else if (applied.status().code() != StatusCode::InvalidState) {
+            fail(applied.status().code());
+        }
+        return applied.status();
+    }
+    const auto after = command.deadline.remaining();
+    if (!after.ok() || after.value() == std::chrono::nanoseconds::zero()) {
+        fail(after.ok() ? StatusCode::DeadlineExceeded : after.status().code());
+        return Status(failure(), {});
+    }
+    auto observed = check_output_health(*segment);
+    if (!observed.ok()) {
+        return observed.status();
+    }
+    return applied.value().effect;
+}
+
 Result<void> PipelineWriter::request_soft_cut(plugin::Deadline deadline) {
     (void)deadline;
     if (!active_) {

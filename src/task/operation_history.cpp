@@ -26,7 +26,14 @@ bool RequestSignature::matches(const RequestSignature& other) const noexcept {
         (precondition.has_expected_control_generation &&
          precondition.expected_control_generation !=
              other.precondition.expected_control_generation) ||
-        config.has_value() != other.config.has_value()) {
+        config.has_value() != other.config.has_value() ||
+        boundary.has_value() != other.boundary.has_value()) {
+        return false;
+    }
+    if (boundary && (boundary->pipeline_id != other.boundary->pipeline_id ||
+                     boundary->action != other.boundary->action ||
+                     boundary->metadata_format != other.boundary->metadata_format ||
+                     boundary->metadata_json != other.boundary->metadata_json)) {
         return false;
     }
     return !config || equal_task_config(*config, *other.config);
@@ -125,6 +132,7 @@ bool OperationRegistry::update(const OperationSnapshot& updated) noexcept {
             snapshot.failure_domain = updated.failure_domain;
             snapshot.data_impact = updated.data_impact;
             snapshot.status_code = updated.status_code;
+            snapshot.boundary_target = updated.boundary_target;
             try {
                 snapshot.diagnostic = updated.diagnostic;
             } catch (const std::bad_alloc&) {

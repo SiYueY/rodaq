@@ -75,6 +75,11 @@ public:
         std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
     Result<void> request_soft_cut(plugin::Deadline deadline);
 
+    void install_boundary(storage::BoundaryHandle handle);
+    bool supports_boundary() const noexcept { return boundary_.has_value(); }
+    Result<storage::BoundaryEffect> apply_boundary(
+        std::shared_ptr<RecordingSegment> segment, const BoundaryControlItem& command);
+
     bool is_active(const RecordingSegment& segment) const noexcept {
         return active_ != nullptr && active_.get() == &segment;
     }
@@ -136,6 +141,7 @@ private:
     void set_pending_tail() noexcept;
 
     storage::Handle storage_;
+    std::optional<storage::BoundaryHandle> boundary_;
     const storage::PrepareConfig envelope_;
     std::shared_ptr<data::ManagedVolume> volume_;
     AdmissionGate& gate_;
