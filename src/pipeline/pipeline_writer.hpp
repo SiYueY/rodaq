@@ -74,6 +74,9 @@ public:
     Result<void> ensure_opened(
         std::shared_ptr<RecordingSegment> segment, plugin::Deadline deadline);
     Result<void> request_soft_cut(plugin::Deadline deadline);
+    bool soft_cut_requested(std::uint64_t segment_id) const noexcept {
+        return soft_cut_segment_.load(std::memory_order_acquire) == segment_id;
+    }
 
     void install_boundary(storage::BoundaryHandle handle);
     void install_boundary_dispatch(
@@ -162,6 +165,7 @@ private:
     SealPhase seal_phase_{SealPhase::NotAttempted};
     bool quiescent_{false};
     std::atomic<bool> pending_tail_{false};
+    std::atomic<std::uint64_t> soft_cut_segment_{0};
     std::atomic<bool> hard_envelope_{false};
     mutable std::mutex progress_mutex_;
     WriterProgress progress_;

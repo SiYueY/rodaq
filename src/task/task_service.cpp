@@ -76,7 +76,7 @@ TaskSummary build_summary(const task::PublishedTask& pub, std::chrono::nanosecon
     for (const auto& pipe : pub.runtime.pipelines) {
         for (const auto& stream : pipe.streams) {
             ++summary.total_streams;
-            if (stream.facts && stream.facts->receiving.value_or(false)) {
+            if (stream.facts && stream.facts->receive_window.state() == ReceivingState::Active) {
                 ++summary.receiving_streams;
             }
         }
@@ -833,7 +833,9 @@ Result<OperationId> TaskService::lifecycle(
     if (to_prepare) {
         state_->start_prepare(entry, to_prepare);
     } else if (to_close) {
-        state_->start_close(entry, to_close, accepted_op_id, accepted_gen);
+        state_->start_close(
+            entry, to_close, accepted_op_id, accepted_gen,
+            kind == OperationKind::Pause ? RODAQ_SEAL_REASON_PAUSE : RODAQ_SEAL_REASON_STOP);
     } else if (launch_reset) {
         state_->start_reset(entry, accepted_op_id, accepted_gen);
     } else if (launch_retire) {

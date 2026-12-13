@@ -71,6 +71,7 @@ WriterProgress PipelineWriter::progress() const {
 }
 
 void PipelineWriter::observe_physical_progress(std::uint64_t id, std::uint64_t bytes) {
+    const bool first_observation = observed_segment_ == 0;
     if (observed_segment_ != id) {
         observed_segment_ = id;
         observed_segment_bytes_ = 0;
@@ -79,14 +80,14 @@ void PipelineWriter::observe_physical_progress(std::uint64_t id, std::uint64_t b
     const auto sample = time::sample_clocks();
     {
         std::lock_guard<std::mutex> lock(progress_mutex_);
-        if (bytes < observed_segment_bytes_ ||
+        if ((!first_observation && !progress_.physical_observed) ||
+            bytes < observed_segment_bytes_ ||
             delta > std::numeric_limits<std::uint64_t>::max() - progress_.physical_bytes) {
-            progress_.available = false;
             progress_.physical_observed = false;
             return;
         }
         progress_.physical_bytes += delta;
-        progress_.physical_observed = progress_.available;
+        progress_.physical_observed = true;
         if (delta != 0 && sample.ok()) {
             progress_.storage_last_progress =
                 WallTime{std::chrono::nanoseconds{sample.value().realtime_ns}};
@@ -102,6 +103,7 @@ Result<void> PipelineWriter::observe_usage(RecordingSegment& segment) {
             std::lock_guard<std::mutex> lock(progress_mutex_);
             progress_.physical_observed = false;
         }
+        segment.metadata.invalidate_current_output(usage.status().code());
         segment.invalidate_usage();
         fail(usage.status().code());
         return usage.status();
@@ -112,6 +114,7 @@ Result<void> PipelineWriter::observe_usage(RecordingSegment& segment) {
             std::lock_guard<std::mutex> lock(progress_mutex_);
             progress_.physical_observed = false;
         }
+        segment.metadata.invalidate_current_output(observed.status().code());
         fail(observed.status().code());
         return observed;
     }
@@ -123,6 +126,7 @@ Result<void> PipelineWriter::record_output(
     RecordingSegment& segment, const storage::OutputFacts& facts) {
     auto unit = validate_instance_unit(facts);
     if (!unit.ok()) {
+        segment.metadata.invalidate_current_output(unit.status().code());
         return unit;
     }
     OutputSummary summary{
@@ -131,6 +135,7 @@ Result<void> PipelineWriter::record_output(
     auto observed = segment.metadata.observe_output(
         summary, facts.buffered_bytes, static_cast<StatusCode>(facts.first_failure_status));
     if (!observed.ok()) {
+        segment.metadata.invalidate_current_output(observed.status().code());
         fail(observed.status().code());
         return observed;
     }
@@ -155,6 +160,7 @@ Result<void> PipelineWriter::validate_instance_unit(const storage::OutputFacts& 
 Result<void> PipelineWriter::sample_current_output(RecordingSegment& segment) {
     auto facts = storage_.output_facts();
     if (!facts.ok()) {
+        segment.metadata.invalidate_current_output(facts.status().code());
         return facts.status();
     }
     return record_output(segment, facts.value());
@@ -168,13 +174,13 @@ Result<void> PipelineWriter::check_output_health(RecordingSegment& segment) {
     if (!facts.ok()) {
         // A health query failure during operation is fault evidence, not a final
         // fact: the terminal result is established only by Seal/Abort.
-        segment.metadata.record_first_failure(facts.status().code());
+        segment.metadata.invalidate_current_output(facts.status().code());
         health_failed_ = true;
         fail(facts.status().code());
         return facts.status();
     }
     if (!storage::abi::valid_output_facts(facts.value())) {
-        segment.metadata.record_first_failure(StatusCode::Internal);
+        segment.metadata.invalidate_current_output(StatusCode::Internal);
         health_failed_ = true;
         fail(StatusCode::Internal);
         return Status(StatusCode::Internal, "Invalid Storage OutputFacts");
@@ -415,15 +421,31 @@ Result<storage::BoundaryEffect> PipelineWriter::apply_boundary(
 }
 
 Result<void> PipelineWriter::request_soft_cut(plugin::Deadline deadline) {
-    (void)deadline;
-    if (!active_) {
+    if (!active_ || soft_cut_requested(active_->metadata.segment_id())) {
         return {};
+    }
+    if (quiescent_ || failure() != StatusCode::Ok || gate_.admission_fenced()) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    auto remaining = deadline.remaining();
+    if (!remaining.ok() || remaining.value() == std::chrono::nanoseconds::zero()) {
+        return remaining.ok() ? Status(StatusCode::DeadlineExceeded, {}) : remaining.status();
     }
     auto requested = storage_.request_soft_cut();
     if (!requested.ok()) {
         fail(requested.status().code());
+        return requested;
     }
-    return requested;
+    // Successful native delivery is a per-Segment fact, not a seal decision.
+    soft_cut_segment_.store(active_->metadata.segment_id(), std::memory_order_release);
+    remaining = deadline.remaining();
+    if (!remaining.ok() || remaining.value() == std::chrono::nanoseconds::zero()) {
+        const auto code = remaining.ok() ? StatusCode::DeadlineExceeded : remaining.status().code();
+        fail(code);
+        return Status(code, {});
+    }
+    auto usage = observe_usage(*active_);
+    return usage.ok() ? check_output_health(*active_) : usage;
 }
 
 Result<void> PipelineWriter::ensure_opened(
@@ -461,6 +483,7 @@ Result<void> PipelineWriter::open(
     }
     segment->protect_reservation();
     hard_envelope_.store(false, std::memory_order_release);
+    soft_cut_segment_.store(0, std::memory_order_release);
     auto staging = volume_->create_staging(identity);
     if (!staging.ok()) {
         return staging.status();

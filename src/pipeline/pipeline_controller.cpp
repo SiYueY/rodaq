@@ -113,6 +113,11 @@ Result<std::shared_ptr<PipelineController>> PipelineController::create(PipelineO
             return instance.status();
         }
         output->instance = std::move(instance.value());
+        auto terminal = output->instance->queue.reserve_terminal_cut();
+        if (!terminal.ok()) {
+            return terminal.status();
+        }
+        state->terminal_cut.emplace(std::move(terminal.value()));
         state->policies.reserve(state->options.definition.streams.size());
         for (const auto& binding : output->instance->streams.bindings()) {
             const auto found = std::find_if(
@@ -388,17 +393,27 @@ Result<std::optional<std::uint64_t>> PipelineController::recording_time_boundary
     return state_->output->instance->recording_time_boundary();
 }
 
-Result<GateSnapshot> PipelineController::close_admission(ControlGeneration generation) {
+Result<GateSnapshot> PipelineController::close_admission(
+    ControlGeneration generation, storage::SealReason reason) {
     auto& instance = *state_->output->instance;
     auto advanced = instance.gate.advance_authority(instance.identity.instance_id, generation);
     if (!advanced.ok()) {
         return advanced.status();
     }
     (void)instance.establish_control_fence();
-    auto closed = instance.gate.close_and_capture(instance.identity.instance_id);
+    auto closed = instance.gate.close_and_lock(instance.identity.instance_id);
     if (!closed.ok()) {
         return closed.status();
     }
+    const auto frozen = closed.value().first;
+    if (state_->terminal_cut) {
+        instance.queue.publish_terminal_cut(
+            std::move(*state_->terminal_cut),
+            DrainCutItem{reason, generation, frozen.accepted_records, {}});
+        state_->terminal_cut.reset();
+    }
+    closed.value().second.unlock();
+    state_->output->wake();
     std::shared_ptr<RecordingSegment> segment;
     std::shared_ptr<RecordingSegment> successor;
     {
@@ -412,7 +427,7 @@ Result<GateSnapshot> PipelineController::close_admission(ControlGeneration gener
     if (successor) {
         successor->close_admission();
     }
-    return closed;
+    return frozen;
 }
 
 Result<data::SealedSegment> build_sealed_segment(
@@ -1208,10 +1223,7 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
         }
         result.records = state_->closed_records;
         result.records.known_unconsumed += state_->segmentless.known_unconsumed;
-        result.ended_output_unknown = state_->ended_output_unknown;
-        if (!result.ended_output_unknown) {
-            result.ended_output = state_->ended_output;
-        }
+        result.ended_output = state_->ended_output;
         result.committed_data_count = state_->committed_data_count;
         result.data_work_id = state_->data_work.load();
         result.committed_bytes = state_->committed_bytes;
@@ -1265,19 +1277,21 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
         result.segment_id = current->metadata.segment_id();
         result.capacity = current->capacity_snapshot();
         const auto facts = current->metadata.snapshot();
-        if (!current_finalized) {
-            result.current_output = facts.current_output;
-            result.current_output_known = facts.current_output.has_value();
-            result.current_file_bytes = facts.file_bytes;
-            result.current_seal_reserve_bytes = facts.seal_reserve_bytes;
-            result.current_buffered_bytes = facts.buffered_bytes;
-            result.current_file_count = facts.file_count;
-            result.current_dir_count = facts.dir_count;
-            result.current_seal_ready = facts.seal_ready;
-            result.current_has_output_data = facts.has_output_data;
-            result.current_first_failure = facts.first_failure_status;
+        if (!current_finalized && current->effects_possible() && !facts.final_output &&
+            !facts.final_output_unknown) {
+            if (facts.current_output) {
+                result.current_output = CurrentSegmentOutput::observed(SegmentOutputSnapshot{
+                    result.segment_id, *facts.current_output, facts.buffered_bytes,
+                    facts.file_bytes, facts.seal_reserve_bytes, facts.file_count, facts.dir_count,
+                    facts.seal_ready, facts.has_output_data, facts.first_failure_status});
+            } else {
+                result.current_output = facts.first_failure_status == StatusCode::Ok
+                                            ? CurrentSegmentOutput::not_observed()
+                                            : CurrentSegmentOutput::unknown();
+            }
         }
     }
+
     result.segment_started_monotonic = state_->segment_started_at.load();
     auto callbacks = state_->output->instance->callback_facts();
     if (!callbacks.ok()) {
@@ -1322,7 +1336,7 @@ Result<PipelineSnapshot> PipelineController::snapshot() const {
     return result;
 }
 
-Result<void> PipelineController::maintenance() {
+Result<void> PipelineController::maintenance(std::optional<std::uint64_t> now_monotonic) {
     auto output = state_->output;
     if (!output || !output->writer) {
         return {};
@@ -1337,8 +1351,9 @@ Result<void> PipelineController::maintenance() {
     if (output->maintenance_inflight.exchange(true)) {
         return {};
     }
-    std::weak_ptr<WriterDomain> weak_output = output;
-    auto posted = output->post(output, [output, segment]() -> Result<void> {
+    const bool request_cut = now_monotonic && !input_cut_required() &&
+                             state_->soft_target_reached(*segment, *now_monotonic);
+    auto posted = output->post(output, [output, segment, request_cut]() -> Result<void> {
         struct ClearInflight {
             std::atomic<bool>& flag;
             ~ClearInflight() { flag.store(false, std::memory_order_release); }
@@ -1347,6 +1362,22 @@ Result<void> PipelineController::maintenance() {
         if (std::atomic_load(&output->segment) != segment || !output->writer ||
             !output->writer->is_active(*segment)) {
             return {};
+        }
+        if (output->instance->gate.admission_fenced()) {
+            return {};
+        }
+        // A queued Record may have established a forced cut since admission.
+        // That finite cut takes precedence over a soft advisory.
+        if (request_cut && !output->writer->has_pending_tail() &&
+            !output->writer->hard_envelope_reached()) {
+            auto deadline = plugin::Deadline::after(output->timeout);
+            if (!deadline.ok()) {
+                return deadline.status();
+            }
+            auto requested = output->writer->request_soft_cut(deadline.value());
+            if (!requested.ok()) {
+                return requested;
+            }
         }
         return output->writer->check_output_health(*segment);
     });

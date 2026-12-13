@@ -85,19 +85,18 @@ void commit_sealed_segment(
 void settle_pipeline_close(
     const task::RunExecutionOptions& exec_opts, const std::shared_ptr<task::TaskEntry>& entry,
     const std::shared_ptr<pipeline::PipelineController>& controller, ControlGeneration generation,
-    plugin::Deadline deadline, StatusCode& failure, DataImpact& impact,
+    plugin::Deadline deadline, storage::SealReason reason, StatusCode& failure, DataImpact& impact,
     std::uint64_t& max_recording_boundary) noexcept {
     try {
-        (void)controller->close_admission(generation);
+        (void)controller->close_admission(generation, reason);
         auto boundary = controller->recording_time_boundary();
         if (boundary.ok() && boundary.value().has_value()) {
             max_recording_boundary = std::max(max_recording_boundary, *boundary.value());
         }
-        // Close owns the fenced pipeline. At most the predecessor and its
-        // successor can require a handoff. Acknowledge each before draining
-        // the next, keeping the original drain deadline and first failure.
-        for (unsigned segment = 0; segment < 2; ++segment) {
-            auto drained = controller->drain(deadline);
+        // The frozen accepted set is finite. Settle every actual handoff under
+        // the original deadline, including more than two hard-limit segments.
+        for (;;) {
+            auto drained = controller->drain(deadline, reason, exec_opts.allocate_segment_id);
             if (!drained.ok()) {
                 if (failure == StatusCode::Ok) {
                     failure = drained.status().code();
@@ -575,7 +574,7 @@ void TaskService::State::start_prepare(
 void TaskService::State::start_close(
     const std::shared_ptr<task::TaskEntry>& entry,
     const std::shared_ptr<task::RunExecution>& execution, std::optional<OperationId> operation_id,
-    ControlGeneration generation) noexcept {
+    ControlGeneration generation, storage::SealReason reason) noexcept {
     struct CloseJob final : Work {
         std::shared_ptr<State> owner;
         std::shared_ptr<task::TaskEntry> entry;
@@ -583,6 +582,7 @@ void TaskService::State::start_close(
         std::optional<OperationId> operation_id;
         ControlGeneration generation{0};
         bool owns_close{false};
+        storage::SealReason reason{RODAQ_SEAL_REASON_SHUTDOWN};
 
         void run() noexcept override {
             struct ActiveGuard {
@@ -664,6 +664,7 @@ void TaskService::State::start_close(
                     std::shared_ptr<pipeline::PipelineController> controller;
                     ControlGeneration generation{0};
                     plugin::Deadline deadline{plugin::Deadline::infinite()};
+                    storage::SealReason reason{RODAQ_SEAL_REASON_SHUTDOWN};
                     std::shared_ptr<Latch> latch;
 
                     void run() noexcept override {
@@ -672,8 +673,8 @@ void TaskService::State::start_close(
                         std::uint64_t local_boundary = 0;
                         if (controller) {
                             settle_pipeline_close(
-                                *exec_opts, entry, controller, generation, deadline, local_fail,
-                                local_impact, local_boundary);
+                                *exec_opts, entry, controller, generation, deadline, reason,
+                                local_fail, local_impact, local_boundary);
                         }
                         std::lock_guard<std::mutex> lock(latch->mutex);
                         if (local_fail != StatusCode::Ok && latch->failure == StatusCode::Ok) {
@@ -696,6 +697,7 @@ void TaskService::State::start_close(
                     sub->entry = entry;
                     sub->controller = pipe.controller;
                     sub->generation = generation;
+                    sub->reason = reason;
                     sub->deadline = deadline.value();
                     sub->latch = latch;
                     children.push_back(std::move(sub));
@@ -707,7 +709,7 @@ void TaskService::State::start_close(
                         if (sub->controller) {
                             settle_pipeline_close(
                                 exec_opts, entry, sub->controller, generation, deadline.value(),
-                                aggregate_failure, aggregate_impact, max_boundary);
+                                reason, aggregate_failure, aggregate_impact, max_boundary);
                         }
                         std::lock_guard<std::mutex> lock(latch->mutex);
                         if (--latch->remaining == 0) {
@@ -741,7 +743,7 @@ void TaskService::State::start_close(
                 for (const auto& pipe : pipes) {
                     if (pipe.controller) {
                         settle_pipeline_close(
-                            exec_opts, entry, pipe.controller, generation, deadline.value(),
+                            exec_opts, entry, pipe.controller, generation, deadline.value(), reason,
                             aggregate_failure, aggregate_impact, max_boundary);
                     }
                 }
@@ -826,6 +828,7 @@ void TaskService::State::start_close(
         job->execution = execution;
         job->operation_id = operation_id;
         job->generation = generation;
+        job->reason = reason;
         auto submitted = options->execution->cleanup_lane->submit(std::move(job));
         if (submitted.ok()) {
             return;
@@ -1110,6 +1113,7 @@ Result<void> TaskService::drain_shutdown(bool pending_only) {
     for (const auto& entry : snapshot) {
         std::shared_ptr<task::RunExecution> exec;
         ControlGeneration gen = 0;
+        storage::SealReason reason = RODAQ_SEAL_REASON_SHUTDOWN;
         {
             std::lock_guard<std::mutex> lock(entry->control_mutex);
             if (!entry->execution) {
@@ -1124,10 +1128,19 @@ Result<void> TaskService::drain_shutdown(bool pending_only) {
             }
             exec = entry->execution;
             gen = entry->control_generation;
+            // Observation may enqueue cleanup before an accepted lifecycle
+            // worker starts. Its retry must preserve that control's real reason.
+            if (entry->current_operation && entry->current_operation->control_generation == gen) {
+                if (entry->current_operation->kind == OperationKind::Pause) {
+                    reason = RODAQ_SEAL_REASON_PAUSE;
+                } else if (entry->current_operation->kind == OperationKind::Stop) {
+                    reason = RODAQ_SEAL_REASON_STOP;
+                }
+            }
         }
         if (exec) {
             exec->fence();
-            state_->start_close(entry, exec, std::nullopt, gen);
+            state_->start_close(entry, exec, std::nullopt, gen, reason);
         }
     }
     return {};
@@ -1494,7 +1507,7 @@ Result<void> TaskService::schedule_rotation(std::uint64_t now_monotonic) {
                 if (!pipe.active || !pipe.controller) {
                     continue;
                 }
-                (void)pipe.controller->maintenance();
+                (void)pipe.controller->maintenance(now_monotonic);
                 auto check = pipe.controller->rotation_due(now_monotonic);
                 if (check.ok() && check.value() &&
                     (exec->boundary_jobs == 0 || pipe.controller->input_cut_required())) {

@@ -81,6 +81,7 @@ public:
         OutputSummary summary, std::uint64_t buffered_bytes, StatusCode first_failure) noexcept;
     void record_final_output_unknown() noexcept;
     void record_first_failure(StatusCode status) noexcept;
+    void invalidate_current_output(StatusCode status) noexcept;
     void close_admission();
     SegmentMetadataSnapshot snapshot() const;
     Result<data::SegmentManifest> capture_manifest(

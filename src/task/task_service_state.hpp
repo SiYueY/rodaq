@@ -189,7 +189,8 @@ struct TaskService::State : std::enable_shared_from_this<TaskService::State> {
     void start_close(
         const std::shared_ptr<task::TaskEntry>& entry,
         const std::shared_ptr<task::RunExecution>& execution,
-        std::optional<OperationId> operation_id, ControlGeneration generation) noexcept;
+        std::optional<OperationId> operation_id, ControlGeneration generation,
+        storage::SealReason reason = RODAQ_SEAL_REASON_SHUTDOWN) noexcept;
     void start_reset(
         const std::shared_ptr<task::TaskEntry>& entry, OperationId operation_id,
         ControlGeneration generation) noexcept;

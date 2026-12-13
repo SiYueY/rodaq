@@ -76,36 +76,32 @@ Result<bool> PipelineController::rotation_due(std::uint64_t now_monotonic) const
                                    state_->output->writer->hard_envelope_reached())) {
         return true;
     }
-    const auto& policy = state_->options.definition.segment_policy;
-    if (policy.mode == SegmentMode::BoundaryOnly) {
-        // No soft target: rotation is driven only by the hard/terminal/pending cut.
-        return false;
-    }
     const auto observed = current->metadata.snapshot();
-    if (!current->effects_possible() || !observed.seal_ready ||
-        observed.first_failure_status != StatusCode::Ok || observed.accepted == 0) {
+    return current->effects_possible() && observed.seal_ready &&
+           observed.first_failure_status == StatusCode::Ok && observed.accepted != 0 &&
+           state_->soft_target_reached(*current, now_monotonic);
+}
+
+bool PipelineController::State::soft_target_reached(
+    const RecordingSegment& segment, std::uint64_t now) const {
+    const auto& policy = options.definition.segment_policy;
+    if (policy.mode == SegmentMode::BoundaryOnly || !segment.effects_possible()) {
         return false;
     }
-    const auto started = state_->segment_started_at.load();
-    if (now_monotonic < started) {
+    const auto started = segment_started_at.load();
+    if (now < started) {
         return false;
     }
     if (policy.targets.duration_enabled()) {
-        const auto limit_ns = static_cast<std::uint64_t>(
+        const auto ns = static_cast<std::uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(policy.targets.duration_value())
                 .count());
-        if (now_monotonic - started >= limit_ns) {
+        if (now - started >= ns) {
             return true;
         }
     }
-    const auto facts = current->capacity_snapshot();
-    if (facts.records == 0) {
-        return false;
-    }
-    if (policy.targets.physical_bytes_enabled()) {
-        return facts.actual_bytes >= policy.targets.physical_bytes_value();
-    }
-    return false;
+    return policy.targets.physical_bytes_enabled() &&
+           segment.capacity_snapshot().actual_bytes >= policy.targets.physical_bytes_value();
 }
 
 Result<void> add_segment_records(
@@ -456,48 +452,37 @@ Result<void> PipelineController::State::retire_segment(
     SegmentMetadataSnapshot next_closed = closed_records;
     auto added = add_segment_records(next_closed, facts, true);
     if (!added.ok()) {
-        ended_output_unknown = true;
-        ended_output.reset();
+        ended_output = EndedSegmentOutput::unknown();
         return added;
     }
 
-    bool next_unknown = ended_output_unknown;
     auto next_ended = ended_output;
     StatusCode output_error = StatusCode::Ok;
     if (opened) {
-        // Ended output is decided by real Open/terminal evidence, never by
-        // consumed != 0. An opened Segment with zero consumed can still own a
-        // trustworthy final fact set (for example a K=0 output failure), and an
-        // unopened Segment with no native side effect owns no ended output.
-        if (facts.final_output_unknown || !facts.final_output.has_value()) {
-            next_unknown = true;
-        } else if (!next_unknown) {
-            if (!next_ended.has_value()) {
-                next_ended = *facts.final_output;
-            } else if (next_ended->unit_name != facts.final_output->unit_name) {
-                next_unknown = true;
+        if (facts.final_output_unknown || !facts.final_output) {
+            next_ended = EndedSegmentOutput::unknown();
+        } else if (next_ended.state() != EndedOutputState::Unknown) {
+            const auto* previous = next_ended.known_summary();
+            if (!previous) {
+                next_ended = EndedSegmentOutput::observed(*facts.final_output);
+            } else if (previous->unit_name != facts.final_output->unit_name) {
+                next_ended = EndedSegmentOutput::unknown();
                 output_error = StatusCode::DataLoss;
             } else {
-                OutputSummary candidate = *next_ended;
+                OutputSummary candidate = *previous;
                 if (!add(candidate.output_units, facts.final_output->output_units) ||
                     !add(candidate.policy_unused, facts.final_output->policy_unused) ||
                     !add(candidate.output_failures, facts.final_output->output_failures)) {
-                    next_unknown = true;
+                    next_ended = EndedSegmentOutput::unknown();
                     output_error = StatusCode::ResourceExhausted;
                 } else {
-                    next_ended = std::move(candidate);
+                    next_ended = EndedSegmentOutput::observed(std::move(candidate));
                 }
             }
         }
     }
-
-    // Unknown is the complete aggregate state, never a stale partial sum.
-    if (next_unknown) {
-        next_ended.reset();
-    }
     closed_records = std::move(next_closed);
     ended_output = std::move(next_ended);
-    ended_output_unknown = next_unknown;
     current_finalized = true;
     if (output_error != StatusCode::Ok) {
         return Status(output_error, "Ended output aggregate is not representable");
@@ -629,6 +614,7 @@ Result<std::optional<data::SealedSegment>> PipelineController::rotate(
                     queue.queued_controls != 0 || queue.reserved_slots != 0 ||
                     queue.reserved_controls != 0 || queue.terminal_cut_queued ||
                     !old->effects_possible() || !observed.seal_ready || observed.accepted == 0 ||
+                    !output->writer->soft_cut_requested(old->metadata.segment_id()) ||
                     observed.first_failure_status != StatusCode::Ok ||
                     state_->options.definition.segment_policy.mode == SegmentMode::BoundaryOnly;
             }

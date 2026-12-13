@@ -16,6 +16,7 @@
 #include <filesystem>
 #include <future>
 #include <memory>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -52,23 +53,157 @@ TEST(RuntimeRatesTest, IndependentCountersUnknownZeroAndInstanceBoundary) {
     facts.storage_physical_bytes += 60;
     facts.committed_physical_bytes += 80;
     rodaq::task::project_runtime_rates(next, &old);
-    EXPECT_EQ(facts.consumed_logical_bytes_per_second, 10.0);
-    EXPECT_EQ(facts.storage_physical_bytes_per_second, 30.0);
-    EXPECT_EQ(facts.durable_bytes_per_second, 40.0);
+    EXPECT_EQ(facts.consumed_logical_bytes_per_second.state(), rodaq::RateState::Known);
+    EXPECT_DOUBLE_EQ(facts.consumed_logical_bytes_per_second.per_second(), 10.0);
+    EXPECT_EQ(facts.storage_physical_bytes_per_second.state(), rodaq::RateState::Known);
+    EXPECT_DOUBLE_EQ(facts.storage_physical_bytes_per_second.per_second(), 30.0);
+    EXPECT_EQ(facts.durable_bytes_per_second.state(), rodaq::RateState::Known);
+    EXPECT_DOUBLE_EQ(facts.durable_bytes_per_second.per_second(), 40.0);
     auto idle = old;
     idle.observed_at += std::chrono::seconds{2};
     rodaq::task::project_runtime_rates(idle, &old);
-    EXPECT_EQ(idle.runtime.pipelines[0].facts->consumed_logical_bytes_per_second, 0.0);
+    EXPECT_EQ(
+        idle.runtime.pipelines[0].facts->consumed_logical_bytes_per_second.state(),
+        rodaq::RateState::Known);
+    EXPECT_DOUBLE_EQ(
+        idle.runtime.pipelines[0].facts->consumed_logical_bytes_per_second.per_second(), 0.0);
     auto fresh_instance = old;
     fresh_instance.observed_at += std::chrono::seconds{2};
     fresh_instance.runtime.pipelines[0].facts->instance_id = "instance-b";
     rodaq::task::project_runtime_rates(fresh_instance, &old);
-    EXPECT_FALSE(fresh_instance.runtime.pipelines[0].facts->consumed_logical_bytes_per_second);
+    EXPECT_EQ(
+        fresh_instance.runtime.pipelines[0].facts->consumed_logical_bytes_per_second.state(),
+        rodaq::RateState::NotObserved);
     auto unknown = old;
     unknown.observed_at += std::chrono::seconds{2};
     unknown.runtime.pipelines[0].facts->storage_physical_observed = false;
     rodaq::task::project_runtime_rates(unknown, &old);
-    EXPECT_FALSE(unknown.runtime.pipelines[0].facts->storage_physical_bytes_per_second);
+    EXPECT_EQ(
+        unknown.runtime.pipelines[0].facts->storage_physical_bytes_per_second.state(),
+        rodaq::RateState::NotObserved);
+}
+
+TEST(RuntimeValueTest, OutputStatesBorrowOnlyKnownPayloadAndPreserveKnownZero) {
+    using namespace rodaq;
+    EXPECT_EQ(CurrentSegmentOutput{}.state(), CurrentOutputState::NoSegment);
+    EXPECT_EQ(CurrentSegmentOutput{}.known_snapshot(), nullptr);
+    EXPECT_EQ(CurrentSegmentOutput::not_observed().state(), CurrentOutputState::NotObserved);
+    EXPECT_EQ(CurrentSegmentOutput::not_observed().known_snapshot(), nullptr);
+    EXPECT_EQ(CurrentSegmentOutput::unknown().state(), CurrentOutputState::Unknown);
+    EXPECT_EQ(CurrentSegmentOutput::unknown().known_snapshot(), nullptr);
+    auto current = CurrentSegmentOutput::observed({9, {"record", 0, 0, 0}});
+    ASSERT_EQ(current.state(), CurrentOutputState::Known);
+    ASSERT_NE(current.known_snapshot(), nullptr);
+    EXPECT_EQ(current.known_snapshot()->segment_id, 9U);
+    EXPECT_EQ(current.known_snapshot()->output.output_units, 0U);
+    const auto copied = current;
+    EXPECT_NE(current.known_snapshot(), copied.known_snapshot());
+    EXPECT_EQ(copied.known_snapshot()->output.unit_name, "record");
+    EXPECT_EQ(EndedSegmentOutput{}.state(), EndedOutputState::NoEndedSegment);
+    EXPECT_EQ(EndedSegmentOutput{}.known_summary(), nullptr);
+    EXPECT_EQ(EndedSegmentOutput::unknown().state(), EndedOutputState::Unknown);
+    EXPECT_EQ(EndedSegmentOutput::unknown().known_summary(), nullptr);
+    auto ended = EndedSegmentOutput::observed({"record", 0, 0, 0});
+    ASSERT_EQ(ended.state(), EndedOutputState::Known);
+    ASSERT_NE(ended.known_summary(), nullptr);
+    EXPECT_EQ(ended.known_summary()->output_units, 0U);
+}
+
+TEST(RuntimeValueTest, ReceiveWindowUsesOneValidDeltaAndTimeForBothRates) {
+    using namespace rodaq;
+    using namespace std::chrono_literals;
+    EXPECT_EQ(StreamReceiveWindow{}.state(), ReceivingState::NotObserved);
+    for (const auto elapsed : {0ns, -1ns}) {
+        EXPECT_EQ(
+            StreamReceiveWindow::from_delta(1, 4, elapsed).state(), ReceivingState::NotObserved);
+    }
+    EXPECT_EQ(StreamReceiveWindow::from_delta(0, 4, 1s).state(), ReceivingState::NotObserved);
+    const auto idle = StreamReceiveWindow::from_delta(0, 0, 2s);
+    ASSERT_EQ(idle.state(), ReceivingState::Inactive);
+    EXPECT_DOUBLE_EQ(idle.records_per_second(), 0);
+    EXPECT_DOUBLE_EQ(idle.logical_bytes_per_second(), 0);
+    const auto active = StreamReceiveWindow::from_delta(3, 12, 2s);
+    ASSERT_EQ(active.state(), ReceivingState::Active);
+    EXPECT_DOUBLE_EQ(active.records_per_second(), 1.5);
+    EXPECT_DOUBLE_EQ(active.logical_bytes_per_second(), 6);
+    const auto empty_payload = StreamReceiveWindow::from_delta(3, 0, 2s);
+    ASSERT_EQ(empty_payload.state(), ReceivingState::Active);
+    EXPECT_DOUBLE_EQ(empty_payload.records_per_second(), 1.5);
+    EXPECT_DOUBLE_EQ(empty_payload.logical_bytes_per_second(), 0);
+    EXPECT_EQ(RateFacts{}.state(), RateState::NotObserved);
+    EXPECT_EQ(RateFacts::unknown().state(), RateState::Unknown);
+    for (const auto bad :
+         {-1.0, std::numeric_limits<double>::infinity(),
+          std::numeric_limits<double>::quiet_NaN()}) {
+        EXPECT_EQ(RateFacts::from_sample(bad).state(), RateState::Unknown);
+    }
+    const auto zero = RateFacts::from_sample(0);
+    ASSERT_EQ(zero.state(), RateState::Known);
+    EXPECT_DOUBLE_EQ(zero.per_second(), 0);
+}
+
+TEST(RuntimeRatesTest, RollbackTrustAndGenerationAreIndependentAndNeverReuseOldRates) {
+    using namespace rodaq;
+    task::PublishedTask old;
+    old.observed_at = std::chrono::steady_clock::now();
+    old.runtime.freshness = SnapshotFreshness::Fresh;
+    old.runtime.control_generation = 7;
+    PipelineRuntimeSnapshot row;
+    row.pipeline_id = 1;
+    row.facts.emplace();
+    row.facts->instance_id = "instance-a";
+    row.facts->control_generation = 7;
+    row.facts->writer_progress_observed = true;
+    row.facts->storage_physical_observed = true;
+    row.facts->consumed_logical_bytes = 100;
+    row.facts->storage_physical_bytes = 100;
+    row.facts->committed_physical_bytes = 100;
+    row.streams.push_back({1, "first", {}, StreamRuntimeFacts{}});
+    row.streams[0].facts->received_records = 5;
+    row.streams[0].facts->received_logical_bytes = 20;
+    old.runtime.pipelines.push_back(row);
+    auto next = old;
+    next.observed_at += std::chrono::seconds{2};
+    auto& facts = *next.runtime.pipelines[0].facts;
+    facts.consumed_logical_bytes = 80;
+    facts.storage_physical_bytes = 140;
+    facts.committed_physical_bytes = 160;
+    auto& stream = *next.runtime.pipelines[0].streams[0].facts;
+    stream.received_records = 7;
+    stream.received_logical_bytes = 28;
+    task::project_runtime_rates(next, &old);
+    EXPECT_EQ(facts.consumed_logical_bytes_per_second.state(), RateState::Unknown);
+    ASSERT_EQ(facts.storage_physical_bytes_per_second.state(), RateState::Known);
+    EXPECT_DOUBLE_EQ(facts.storage_physical_bytes_per_second.per_second(), 20);
+    ASSERT_EQ(facts.durable_bytes_per_second.state(), RateState::Known);
+    EXPECT_DOUBLE_EQ(facts.durable_bytes_per_second.per_second(), 30);
+    ASSERT_EQ(stream.receive_window.state(), ReceivingState::Active);
+    EXPECT_DOUBLE_EQ(stream.receive_window.records_per_second(), 1);
+    EXPECT_DOUBLE_EQ(stream.receive_window.logical_bytes_per_second(), 4);
+    for (unsigned change = 0; change < 4; ++change) {
+        auto changed = next;
+        switch (change) {
+            case 0:
+                ++changed.runtime.control_generation;
+                break;
+            case 1:
+                ++changed.runtime.pipelines[0].facts->control_generation;
+                break;
+            case 2:
+                changed.runtime.pipelines[0].facts->instance_id = "instance-b";
+                break;
+            case 3:
+                changed.observed_at = old.observed_at;
+                break;
+        }
+        task::project_runtime_rates(changed, &old);
+        EXPECT_EQ(
+            changed.runtime.pipelines[0].facts->storage_physical_bytes_per_second.state(),
+            RateState::NotObserved);
+        EXPECT_EQ(
+            changed.runtime.pipelines[0].streams[0].facts->receive_window.state(),
+            ReceivingState::NotObserved);
+    }
 }
 
 namespace fs = std::filesystem;

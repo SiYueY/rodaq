@@ -41,7 +41,7 @@ struct TaskSnapshot {
 
 struct TaskSummary {
     TaskSnapshot task;
-    std::optional<double> accepted_records_per_second;
+    RateFacts accepted_records_per_second;
     std::optional<std::chrono::nanoseconds> commit_lag;
     SnapshotFreshness freshness{SnapshotFreshness::NotObserved};
     DataImpact data_impact{DataImpact::None};

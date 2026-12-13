@@ -306,6 +306,9 @@ struct PipelineController::State {
 
     PipelineOptions options;
     std::shared_ptr<WriterDomain> output;
+    // The single terminal credit is acquired with the Instance and moved once
+    // into its Gate-ordered cut; later close retries cannot publish another cut.
+    std::optional<TerminalCutReservation> terminal_cut;
     std::shared_ptr<Work> pump;
     std::vector<ReadinessPolicy> policies;
     std::optional<plugin::PluginLibrary> acquisition_library;
@@ -340,8 +343,7 @@ struct PipelineController::State {
     std::shared_ptr<RotatedSegment> retained;
     SegmentMetadataSnapshot closed_records;
     SegmentMetadataSnapshot segmentless;
-    std::optional<OutputSummary> ended_output;
-    bool ended_output_unknown{false};
+    EndedSegmentOutput ended_output;
     std::uint64_t committed_data_count{0};
     // The current sealed Segment's facts already entered closed_records and its
     // owner is retained only until Commit acknowledgement.
@@ -353,6 +355,7 @@ struct PipelineController::State {
     std::array<std::pair<std::uint64_t, std::uint64_t>, 2> acknowledged{};
     std::size_t acknowledged_next{0};
 
+    bool soft_target_reached(const RecordingSegment& segment, std::uint64_t now) const;
     Result<BoundaryControlOutcome> dispatch_boundary(const BoundaryControlItem& command);
     Result<std::optional<data::SealedSegment>> finish_rotation(plugin::Deadline deadline);
     // Close-path hard-envelope cut: admission is already closed, so no Gate

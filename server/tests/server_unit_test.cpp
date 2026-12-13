@@ -673,9 +673,9 @@ TEST(RuntimeDtoTest, ProjectsActualStageFactsAndPreservesUnknown) {
     facts.queued_records = 0;
     facts.queue_high_water_records = 12;
     facts.queue_high_water_bytes = 8192;
-    facts.consumed_logical_bytes_per_second = 3.0;
-    facts.storage_physical_bytes_per_second = 5.0;
-    facts.durable_bytes_per_second = 7.0;
+    facts.consumed_logical_bytes_per_second = rodaq::RateFacts::from_sample(3.0);
+    facts.storage_physical_bytes_per_second = rodaq::RateFacts::from_sample(5.0);
+    facts.durable_bytes_per_second = rodaq::RateFacts::from_sample(7.0);
     facts.pending_commit_bytes = 99;
     facts.accepted_records = 10;
     facts.consumed_records = 7;
@@ -709,9 +709,54 @@ TEST(RuntimeDtoTest, ProjectsActualStageFactsAndPreservesUnknown) {
     EXPECT_TRUE(missing["output"]["ended"].is_null());
     EXPECT_TRUE(missing["commit"]["pending_bytes"].is_null());
     runtime.pipelines[0].facts.emplace();
-    runtime.pipelines[0].facts->consumed_logical_bytes_per_second = 0.0;
+    runtime.pipelines[0].facts->consumed_logical_bytes_per_second =
+        rodaq::RateFacts::from_sample(0.0);
     EXPECT_EQ(
         serialize_task_runtime(runtime)["pipelines"][0]["writer"]["logical_bytes_per_second"], 0.0);
+}
+
+TEST(RuntimeDtoTest, DomainStatesKeepNullableWireAndKnownZeroObjects) {
+    rodaq::TaskRuntimeSnapshot runtime;
+    rodaq::PipelineRuntimeSnapshot pipeline;
+    pipeline.facts.emplace();
+    rodaq::StreamRuntimeSnapshot stream;
+    stream.facts.emplace();
+    pipeline.streams.push_back(stream);
+    runtime.pipelines.push_back(pipeline);
+    auto& facts = *runtime.pipelines[0].facts;
+    auto& receive = runtime.pipelines[0].streams[0].facts->receive_window;
+    for (const auto& state :
+         {rodaq::CurrentSegmentOutput{}, rodaq::CurrentSegmentOutput::not_observed(),
+          rodaq::CurrentSegmentOutput::unknown()}) {
+        facts.current_output = state;
+        EXPECT_TRUE(serialize_task_runtime(runtime)["pipelines"][0]["output"]["current"].is_null());
+    }
+    facts.ended_output = rodaq::EndedSegmentOutput::unknown();
+    facts.storage_physical_bytes_per_second = rodaq::RateFacts::unknown();
+    auto dto = serialize_task_runtime(runtime)["pipelines"][0];
+    EXPECT_TRUE(dto["output"]["ended"].is_null());
+    EXPECT_TRUE(dto["storage"]["physical_bytes_per_second"].is_null());
+    EXPECT_FALSE(dto["streams"][0]["receiving"].get<bool>());
+    EXPECT_TRUE(dto["streams"][0]["received"]["records_per_second"].is_null());
+    rodaq::SegmentOutputSnapshot current;
+    current.segment_id = 9;
+    current.output.unit_name = "record";
+    facts.current_output = rodaq::CurrentSegmentOutput::observed(current);
+    facts.ended_output = rodaq::EndedSegmentOutput::observed(current.output);
+    facts.storage_physical_bytes_per_second = rodaq::RateFacts::from_sample(0.0);
+    receive = rodaq::StreamReceiveWindow::from_delta(0, 0, std::chrono::seconds{1});
+    dto = serialize_task_runtime(runtime)["pipelines"][0];
+    EXPECT_EQ(dto["output"]["current"]["segment_id"], "9");
+    EXPECT_EQ(dto["output"]["current"]["output_units"], 0);
+    EXPECT_EQ(dto["output"]["ended"]["output_units"], 0);
+    EXPECT_EQ(dto["storage"]["physical_bytes_per_second"], 0.0);
+    EXPECT_EQ(dto["streams"][0]["received"]["records_per_second"], 0.0);
+    EXPECT_EQ(dto["streams"][0]["received"]["logical_bytes_per_second"], 0.0);
+    receive = rodaq::StreamReceiveWindow::from_delta(1, 0, std::chrono::seconds{1});
+    dto = serialize_task_runtime(runtime)["pipelines"][0];
+    EXPECT_TRUE(dto["streams"][0]["receiving"].get<bool>());
+    EXPECT_EQ(dto["streams"][0]["received"]["records_per_second"], 1.0);
+    EXPECT_EQ(dto["streams"][0]["received"]["logical_bytes_per_second"], 0.0);
 }
 
 }  // namespace

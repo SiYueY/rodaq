@@ -97,7 +97,7 @@ target_sources(rodaq_daq_obj PRIVATE
     src/system/system_service.cpp
     src/task/config.cpp src/task/identity.cpp src/task/operation_history.cpp
     src/task/task_store.cpp src/task/task_service.cpp src/task/task_execution.cpp
-    src/task/task_runtime.cpp
+    src/task/task_runtime.cpp src/task/runtime_facts.cpp
     src/time/clock.cpp
     src/time/wall_time.cpp)
 target_sources(rodaq_daq_obj PRIVATE

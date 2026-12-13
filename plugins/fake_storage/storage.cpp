@@ -59,7 +59,10 @@ public:
                     item.key() != "write_release_path" && item.key() != "fail_on_non_ok" &&
                     item.key() != "boundary_mode" && item.key() != "event_log" &&
                     item.key() != "boundary_entered_path" &&
-                    item.key() != "boundary_release_path" && item.key() != "trace_native") {
+                    item.key() != "boundary_release_path" && item.key() != "trace_native" &&
+                    item.key() != "lifecycle_profile" && item.key() != "unit_end_tag" &&
+                    item.key() != "terminal_tag" && item.key() != "final_observation_tag" &&
+                    item.key() != "soft_entered_path" && item.key() != "soft_release_path") {
                     return Status(StatusCode::InvalidArgument, {});
                 }
             }
@@ -74,6 +77,16 @@ public:
                 event_log_.size() > 4096) {
                 return Status(StatusCode::InvalidArgument, {});
             }
+            lifecycle_profile_ = config.value("lifecycle_profile", std::string{});
+            if (!lifecycle_profile_.empty() && lifecycle_profile_ != "raw" &&
+                lifecycle_profile_ != "units" && lifecycle_profile_ != "steps") {
+                return Status(StatusCode::InvalidArgument, {});
+            }
+            if (lifecycle_profile_ == "units" || lifecycle_profile_ == "steps") {
+                boundary_mode_ = "unit_policy";
+            }
+            soft_entered_path_ = config.value("soft_entered_path", std::string{});
+            soft_release_path_ = config.value("soft_release_path", std::string{});
             mode_ = config.value("mode", std::string("normal"));
             constexpr std::string_view modes[]{
                 "normal",
@@ -131,6 +144,9 @@ public:
             write_release_path_ = config.value("write_release_path", std::string{});
             unit_drift_call_ = integer("unit_drift_call", 0, 1000000);
             fail_on_non_ok_ = integer("fail_on_non_ok", 0, 1) != 0;
+            unit_end_tag_ = integer("unit_end_tag", 0, 255);
+            terminal_tag_ = integer("terminal_tag", 3, 255);
+            final_observation_tag_ = integer("final_observation_tag", 4, 255);
             prefix_ = static_cast<std::uint32_t>(integer("prefix", 1, 1024));
             delay_ms_ = static_cast<std::uint32_t>(integer("delay_ms", 100, 5000));
             descriptor_bytes_ = integer("descriptor_bytes", 65536, 1024 * 1024);
@@ -166,7 +182,10 @@ public:
         if (config.max_record_bytes > 1024 * 1024 || config.max_batch_bytes > 4 * 1024 * 1024 ||
             config.max_batch_records > 1024 ||
             config.max_descriptors_per_segment > catalog_slots_ || config.max_files < 1 ||
-            config.max_relative_path_bytes < 12 || config.max_segment_file_bytes < 80) {
+            config.max_relative_path_bytes < 12 || config.max_segment_file_bytes < 80 ||
+            ((!lifecycle_profile_.empty() && lifecycle_profile_ != "raw") &&
+             (config.max_files < 2 || config.max_relative_path_bytes < 15 ||
+              config.max_segment_file_bytes < kLifecycleSealReserve))) {
             return Status(StatusCode::ResourceExhausted, {});
         }
         limits_ = config;
@@ -280,6 +299,11 @@ public:
         staging_path_ = path;
         unit_active_ = false;
         boundary_unused_ = 0;
+        completed_units_ = 0;
+        terminal_units_ = 0;
+        truncated_units_ = 0;
+        discarded_units_ = 0;
+        final_observation_ = false;
         physical_ = 0;
         records_ = 0;
         input_bytes_ = 0;
@@ -397,7 +421,25 @@ public:
             if (mode_ == "output_failure_after" && records_ >= output_cap_) {
                 return {};
             }
-            return write_record(batch.records[index]);
+            auto written = write_record(batch.records[index]);
+            if (written.ok() && unit_active_ && !lifecycle_profile_.empty() &&
+                lifecycle_profile_ != "raw" && batch.records[index].payload.size != 0) {
+                const auto tag = batch.records[index].payload.data[0];
+                final_observation_ = lifecycle_profile_ == "steps" && tag == final_observation_tag_;
+                if ((lifecycle_profile_ == "steps" && terminal_tag_ != 0 && tag == terminal_tag_) ||
+                    (lifecycle_profile_ == "units" && unit_end_tag_ != 0 && tag == unit_end_tag_)) {
+                    unit_active_ = false;
+                    ++completed_units_;
+                    if (lifecycle_profile_ == "steps") {
+                        ++terminal_units_;
+                        final_observation_ = true;
+                        trace("domain terminal");
+                    } else {
+                        trace("domain complete");
+                    }
+                }
+            }
+            return written;
         };
         if (mode_ == "legal_k0_empty" ||
             (mode_ == "legal_k0_once" && !boundary_once_ && records_ != 0)) {
@@ -493,9 +535,19 @@ public:
     }
 
     Result<void> request_soft_cut() {
+        trace("soft enter");
+        if (!soft_entered_path_.empty()) {
+            std::ofstream(soft_entered_path_).put('1');
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds{20};
+            while (!std::filesystem::exists(soft_release_path_) &&
+                   std::chrono::steady_clock::now() < until) {
+                std::this_thread::sleep_for(std::chrono::milliseconds{1});
+            }
+        }
         if (!prepared_ || stopped_) {
             return Status(StatusCode::InvalidState, {});
         }
+        trace("soft return");
         return {};
     }
 
@@ -506,15 +558,17 @@ public:
         storage::SegmentUsage usage{};
         usage.header.struct_size = sizeof(usage);
         usage.file_bytes = physical_;
-        usage.seal_reserve_bytes = 9;
+        usage.seal_reserve_bytes =
+            lifecycle_profile_.empty() || lifecycle_profile_ == "raw" ? 9 : kLifecycleSealReserve;
         usage.file_count = file_created_ ? 1u : 0u;
         usage.dir_count = 0;
         const bool no_file_close = mode_ == "buffered_empty" || mode_ == "discard_all";
-        usage.seal_ready = (no_file_close || file_ >= 0) && !poisoned_ && output_failures_ == 0 &&
-                                   mode_ != "buffered" &&
-                                   (boundary_mode_ != "unit_policy" || !unit_active_)
-                               ? 1u
-                               : 0u;
+        usage.seal_ready =
+            (no_file_close || file_ >= 0) && !poisoned_ && output_failures_ == 0 &&
+                    mode_ != "buffered" && (boundary_mode_ != "unit_policy" || !unit_active_) &&
+                    (lifecycle_profile_.empty() || lifecycle_profile_ == "raw" || records_ != 0)
+                ? 1u
+                : 0u;
         usage.has_output_data =
             records_ > (boundary_mode_ == "unit_policy" ? 0 : policy_unused_) ? 1u : 0u;
         return usage;
@@ -565,7 +619,7 @@ public:
         return actual;
     }
 
-    Result<storage::SegmentSealResult> seal_segment_impl(storage::SealReason, Deadline) {
+    Result<storage::SegmentSealResult> seal_segment_impl(storage::SealReason reason, Deadline) {
         if (mode_ == "buffered_empty" || mode_ == "discard_all") {
             if (poisoned_ || stopped_ || output_failures_ != 0 || mode_ == "fail_seal") {
                 return Status(StatusCode::InvalidState, {});
@@ -581,6 +635,20 @@ public:
         }
         if (file_ < 0 || poisoned_ || stopped_ || output_failures_ != 0 || mode_ == "fail_seal") {
             return Status(StatusCode::InvalidState, {});
+        }
+        if (!lifecycle_profile_.empty() && lifecycle_profile_ != "raw" && unit_active_) {
+            if (lifecycle_profile_ == "steps" && final_observation_ &&
+                reason != RODAQ_SEAL_REASON_PAUSE) {
+                trace("domain truncated");
+                ++truncated_units_;
+                ++completed_units_;
+                unit_active_ = false;
+            } else {
+                auto discarded = discard_active_unit();
+                if (!discarded.ok()) {
+                    return discarded.status();
+                }
+            }
         }
         if (boundary_mode_ == "unit_policy" && records_ == 0) {
             if (close(std::exchange(file_, -1)) != 0 ||
@@ -630,6 +698,26 @@ public:
         storage::SegmentSealResult result;
         result.files = {{"records.fake", physical_}};
         result.total_physical_bytes = physical_;
+        if (!lifecycle_profile_.empty() && lifecycle_profile_ != "raw") {
+            const auto text = nlohmann::json{{"format_version", "fake-domain/1.0"},
+                                             {"completed_units", completed_units_},
+                                             {"terminal_units", terminal_units_},
+                                             {"truncated_units", truncated_units_},
+                                             {"discarded_units", discarded_units_},
+                                             {"final_observation", final_observation_}}
+                                  .dump();
+            if (text.size() + 9 > kLifecycleSealReserve) {
+                return Status(StatusCode::ResourceExhausted, {});
+            }
+            std::ofstream metadata(staging_path_ + "/unit-facts.json", std::ios::binary);
+            metadata.write(text.data(), static_cast<std::streamsize>(text.size()));
+            metadata.close();
+            if (!metadata) {
+                return Status(StatusCode::Unavailable, {});
+            }
+            result.files.push_back({"unit-facts.json", text.size()});
+            result.total_physical_bytes += text.size();
+        }
         auto facts = output_facts();
         if (facts.ok()) {
             result.final_output = facts.value();
@@ -753,21 +841,18 @@ public:
                 }
             }
             unit_active_ = true;
+            final_observation_ = false;
         } else {
             if (!unit_active_) {
                 return reject();
             }
             if (boundary_mode_ == "unit_policy" && command.action == RODAQ_BOUNDARY_DISCARD_UNIT) {
-                if (ftruncate(file_, static_cast<off_t>(unit_start_physical_)) != 0 ||
-                    lseek(file_, static_cast<off_t>(unit_start_physical_), SEEK_SET) < 0) {
-                    return Status(StatusCode::Unavailable, {});
+                auto discarded = discard_active_unit();
+                if (!discarded.ok()) {
+                    return discarded.status();
                 }
-                boundary_unused_ += records_ - unit_start_records_;
-                records_ = unit_start_records_;
-                physical_ = unit_start_physical_;
-                for (auto& entry : catalog_) {
-                    entry.emitted = entry.emitted_at_begin;
-                }
+            } else if (!lifecycle_profile_.empty() && lifecycle_profile_ != "raw") {
+                ++completed_units_;
             }
             unit_active_ = false;
         }
@@ -785,6 +870,27 @@ public:
     bool mode(std::string_view value) const noexcept { return mode_ == value; }
 
 private:
+    // Fixed-size domain facts JSON is bounded by five uint64 values and field
+    // names; the declared reserve covers that file and the nine-byte footer.
+    static constexpr std::uint64_t kLifecycleSealReserve = 512;
+
+    Result<void> discard_active_unit() {
+        if (ftruncate(file_, static_cast<off_t>(unit_start_physical_)) != 0 ||
+            lseek(file_, static_cast<off_t>(unit_start_physical_), SEEK_SET) < 0) {
+            return Status(StatusCode::Unavailable, {});
+        }
+        boundary_unused_ += records_ - unit_start_records_;
+        records_ = unit_start_records_;
+        physical_ = unit_start_physical_;
+        for (auto& entry : catalog_) {
+            entry.emitted = entry.emitted_at_begin;
+        }
+        unit_active_ = false;
+        ++discarded_units_;
+        trace("domain discard");
+        return {};
+    }
+
     void trace(const std::string& event) const {
         if (trace_native_ && !event_log_.empty()) {
             std::ofstream(event_log_, std::ios::app) << event << "\n";
@@ -899,6 +1005,17 @@ private:
     std::string event_log_;
     std::string boundary_entered_path_;
     std::string boundary_release_path_;
+    std::string lifecycle_profile_;
+    std::string soft_entered_path_;
+    std::string soft_release_path_;
+    std::uint64_t unit_end_tag_{0};
+    std::uint64_t terminal_tag_{3};
+    std::uint64_t final_observation_tag_{4};
+    std::uint64_t completed_units_{0};
+    std::uint64_t terminal_units_{0};
+    std::uint64_t truncated_units_{0};
+    std::uint64_t discarded_units_{0};
+    bool final_observation_{false};
     bool unit_active_{false};
     bool trace_native_{false};
     std::string staging_path_;

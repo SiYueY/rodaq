@@ -9,6 +9,7 @@
 #include <string_view>
 #include <vector>
 
+#include <rodaq/task/runtime.hpp>
 #include <rodaq/plugin/instance.hpp>
 #include <rodaq/plugin/library.hpp>
 #include <rodaq/plugin/manager.hpp>
@@ -98,18 +99,8 @@ struct PipelineSnapshot {
     std::optional<std::chrono::nanoseconds> commit_lag;
     std::optional<std::chrono::nanoseconds> queue_oldest_age;
     // Storage output facts remain a separate fact family from input settlement.
-    std::optional<OutputSummary> current_output;
-    StatusCode current_first_failure{StatusCode::Ok};
-    bool current_output_known{false};
-    std::uint64_t current_file_bytes{0};
-    std::uint64_t current_seal_reserve_bytes{0};
-    std::uint64_t current_buffered_bytes{0};
-    std::uint32_t current_file_count{0};
-    std::uint32_t current_dir_count{0};
-    bool current_seal_ready{false};
-    bool current_has_output_data{false};
-    std::optional<OutputSummary> ended_output;
-    bool ended_output_unknown{false};
+    CurrentSegmentOutput current_output;
+    EndedSegmentOutput ended_output;
     std::uint64_t committed_data_count{0};
 };
 
@@ -124,7 +115,8 @@ public:
     GateOpenResult open_admission(const OpenAuthorization& authorization);
     Result<void> establish_control_fence(std::optional<std::uint64_t> monotonic_ns = {}) noexcept;
     Result<std::optional<std::uint64_t>> recording_time_boundary() const;
-    Result<GateSnapshot> close_admission(ControlGeneration generation);
+    Result<GateSnapshot> close_admission(
+        ControlGeneration generation, storage::SealReason reason = RODAQ_SEAL_REASON_STOP);
     Result<std::optional<data::SealedSegment>> drain(plugin::Deadline deadline);
     // Close-path drain may have to cut a hard-full Segment before all accepted
     // input is settled. allocate_segment_id supplies the successor identity.
@@ -137,7 +129,7 @@ public:
         RotationTrigger trigger = RotationTrigger::Explicit);
     // Bounded idle opportunity: posts at most one output-facts health check to
     // the Writer lane. Never blocks observation and never waits on I/O.
-    Result<void> maintenance();
+    Result<void> maintenance(std::optional<std::uint64_t> now_monotonic = {});
     bool supports_boundary() const noexcept;
     bool input_cut_required() const noexcept;
     Result<ControlReservation> reserve_boundary_control();

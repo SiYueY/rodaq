@@ -28,6 +28,84 @@ struct RecordRejectionCount {
     std::uint64_t records{0};
 };
 
+struct SegmentOutputSnapshot {
+    std::uint64_t segment_id{0};
+    OutputSummary output;
+    std::uint64_t buffered_bytes{0};
+    std::uint64_t file_bytes{0};
+    std::uint64_t seal_reserve_bytes{0};
+    std::uint32_t file_count{0};
+    std::uint32_t dir_count{0};
+    bool seal_ready{false};
+    bool has_output_data{false};
+    StatusCode first_failure_status{StatusCode::Ok};
+};
+
+enum class CurrentOutputState { NoSegment, NotObserved, Unknown, Known };
+enum class EndedOutputState { NoEndedSegment, Unknown, Known };
+
+class CurrentSegmentOutput {
+public:
+    CurrentSegmentOutput() noexcept = default;
+    RODAQ_API static CurrentSegmentOutput not_observed() noexcept;
+    RODAQ_API static CurrentSegmentOutput unknown() noexcept;
+    RODAQ_API static CurrentSegmentOutput observed(SegmentOutputSnapshot value);
+    RODAQ_API CurrentOutputState state() const noexcept;
+    RODAQ_API const SegmentOutputSnapshot* known_snapshot() const noexcept;
+
+private:
+    CurrentOutputState state_{CurrentOutputState::NoSegment};
+    SegmentOutputSnapshot snapshot_;
+};
+
+class EndedSegmentOutput {
+public:
+    EndedSegmentOutput() noexcept = default;
+    RODAQ_API static EndedSegmentOutput unknown() noexcept;
+    RODAQ_API static EndedSegmentOutput observed(OutputSummary value);
+    RODAQ_API EndedOutputState state() const noexcept;
+    RODAQ_API const OutputSummary* known_summary() const noexcept;
+
+private:
+    EndedOutputState state_{EndedOutputState::NoEndedSegment};
+    OutputSummary summary_;
+};
+
+enum class ReceivingState { NotObserved, Inactive, Active };
+
+class StreamReceiveWindow {
+public:
+    StreamReceiveWindow() noexcept = default;
+    RODAQ_API static StreamReceiveWindow from_delta(
+        std::uint64_t records, std::uint64_t bytes, std::chrono::nanoseconds elapsed) noexcept;
+    RODAQ_API ReceivingState state() const noexcept;
+    // Preconditions: state() != ReceivingState::NotObserved.
+    RODAQ_API double records_per_second() const noexcept;
+    // Preconditions: state() != ReceivingState::NotObserved.
+    RODAQ_API double logical_bytes_per_second() const noexcept;
+
+private:
+    ReceivingState state_{ReceivingState::NotObserved};
+    double records_per_second_{0.0};
+    double logical_bytes_per_second_{0.0};
+};
+
+enum class RateState { NotObserved, Unknown, Known };
+
+class RateFacts {
+public:
+    RateFacts() noexcept = default;
+    RODAQ_API static RateFacts unknown() noexcept;
+    RODAQ_API static RateFacts from_sample(double per_second) noexcept;
+    RODAQ_API RateState state() const noexcept;
+    // Preconditions: state() == RateState::Known.
+    RODAQ_API double per_second() const noexcept;
+
+private:
+    RateState state_{RateState::NotObserved};
+    double per_second_{0.0};
+};
+
 struct StreamRuntimeFacts {
     bool entry_ready{false};
     bool source_ready{false};
@@ -37,9 +115,7 @@ struct StreamRuntimeFacts {
     std::uint64_t received_records{0};
     std::uint64_t received_logical_bytes{0};
     std::optional<WallTime> last_receive_at;
-    std::optional<bool> receiving;
-    std::optional<double> received_records_per_second;
-    std::optional<double> received_logical_bytes_per_second;
+    StreamReceiveWindow receive_window;
     std::uint64_t accepted_records{0};
     std::vector<RecordRejectionCount> rejections;
     std::uint64_t native_dropped_records{0};
@@ -52,19 +128,6 @@ struct StreamRuntimeSnapshot {
     std::string stream_key;
     std::string name;
     std::optional<StreamRuntimeFacts> facts;
-};
-
-struct SegmentOutputSnapshot {
-    std::uint64_t segment_id{0};
-    OutputSummary output;
-    std::uint64_t buffered_bytes{0};
-    std::uint64_t file_bytes{0};
-    std::uint64_t seal_reserve_bytes{0};
-    std::uint32_t file_count{0};
-    std::uint32_t dir_count{0};
-    bool seal_ready{false};
-    bool has_output_data{false};
-    StatusCode first_failure_status{StatusCode::Ok};
 };
 
 struct PipelineRuntimeFacts {
@@ -99,11 +162,11 @@ struct PipelineRuntimeFacts {
     std::optional<WallTime> commit_last_progress_at;
     std::optional<DataId> last_committed_data_id;
     std::optional<std::chrono::nanoseconds> commit_lag;
-    std::optional<double> consumed_logical_bytes_per_second;
-    std::optional<double> storage_physical_bytes_per_second;
-    std::optional<double> durable_bytes_per_second;
-    std::optional<SegmentOutputSnapshot> current_output;
-    std::optional<OutputSummary> ended_output;
+    RateFacts consumed_logical_bytes_per_second;
+    RateFacts storage_physical_bytes_per_second;
+    RateFacts durable_bytes_per_second;
+    CurrentSegmentOutput current_output;
+    EndedSegmentOutput ended_output;
     std::uint64_t committed_data_count{0};
     DataImpact data_impact{DataImpact::None};
 };
@@ -129,7 +192,7 @@ struct TaskRuntimeSnapshot {
     bool evidence_complete{true};
     std::vector<PipelineRuntimeSnapshot> pipelines;
     std::optional<std::chrono::nanoseconds> window;
-    std::optional<double> accepted_records_per_second;
+    RateFacts accepted_records_per_second;
 };
 
 }  // namespace rodaq

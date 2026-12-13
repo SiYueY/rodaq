@@ -54,5 +54,22 @@
     _ZNK5rodaq11DataService8get_dataENS_6DataIdE; # rodaq::DataService::get_data(rodaq::DataId) const
     _ZNK5rodaq11DataService10query_dataERKNS_9DataQueryE; # rodaq::DataService::query_data(rodaq::DataQuery const&) const
     _ZNK5rodaq14DataReadHandle4sizeEv; # rodaq::DataReadHandle::size() const
+    _ZN5rodaq18EndedSegmentOutput7unknownEv; # rodaq::EndedSegmentOutput::unknown()
+    _ZN5rodaq18EndedSegmentOutput8observedENS_13OutputSummaryE; # rodaq::EndedSegmentOutput::observed(rodaq::OutputSummary)
+    _ZN5rodaq19StreamReceiveWindow10from_deltaEmmNSt6chrono8durationIlSt5ratioILl1ELl1000000000EEEE; # rodaq::StreamReceiveWindow::from_delta(unsigned long, unsigned long, std::chrono::duration<long, std::ratio<1l, 1000000000l> >)
+    _ZN5rodaq20CurrentSegmentOutput12not_observedEv; # rodaq::CurrentSegmentOutput::not_observed()
+    _ZN5rodaq20CurrentSegmentOutput7unknownEv; # rodaq::CurrentSegmentOutput::unknown()
+    _ZN5rodaq20CurrentSegmentOutput8observedENS_21SegmentOutputSnapshotE; # rodaq::CurrentSegmentOutput::observed(rodaq::SegmentOutputSnapshot)
+    _ZN5rodaq9RateFacts11from_sampleEd; # rodaq::RateFacts::from_sample(double)
+    _ZN5rodaq9RateFacts7unknownEv; # rodaq::RateFacts::unknown()
+    _ZNK5rodaq18EndedSegmentOutput13known_summaryEv; # rodaq::EndedSegmentOutput::known_summary() const
+    _ZNK5rodaq18EndedSegmentOutput5stateEv; # rodaq::EndedSegmentOutput::state() const
+    _ZNK5rodaq19StreamReceiveWindow18records_per_secondEv; # rodaq::StreamReceiveWindow::records_per_second() const
+    _ZNK5rodaq19StreamReceiveWindow24logical_bytes_per_secondEv; # rodaq::StreamReceiveWindow::logical_bytes_per_second() const
+    _ZNK5rodaq19StreamReceiveWindow5stateEv; # rodaq::StreamReceiveWindow::state() const
+    _ZNK5rodaq20CurrentSegmentOutput14known_snapshotEv; # rodaq::CurrentSegmentOutput::known_snapshot() const
+    _ZNK5rodaq20CurrentSegmentOutput5stateEv; # rodaq::CurrentSegmentOutput::state() const
+    _ZNK5rodaq9RateFacts10per_secondEv; # rodaq::RateFacts::per_second() const
+    _ZNK5rodaq9RateFacts5stateEv; # rodaq::RateFacts::state() const
   local: *;
 };

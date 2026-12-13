@@ -115,22 +115,8 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                 facts.unknown_records = source.records.unknown;
                 facts.pending_records = source.quiescence.unsettled_records;
                 facts.committed_data_count = source.committed_data_count;
-                if (!source.ended_output_unknown) {
-                    facts.ended_output = source.ended_output;
-                }
-                if (source.current_output) {
-                    facts.current_output = SegmentOutputSnapshot{
-                        source.segment_id,
-                        *source.current_output,
-                        source.current_buffered_bytes,
-                        source.current_file_bytes,
-                        source.current_seal_reserve_bytes,
-                        source.current_file_count,
-                        source.current_dir_count,
-                        source.current_seal_ready,
-                        source.current_has_output_data,
-                        source.current_first_failure};
-                }
+                facts.ended_output = source.ended_output;
+                facts.current_output = source.current_output;
                 facts.queued_records = source.queue.queued_records;
                 facts.queued_logical_bytes = source.queue.queued_logical_bytes;
                 facts.commit_items = source.quiescence.commit_inflight;
@@ -150,9 +136,14 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                 facts.last_committed_data_id = source.last_committed_data;
                 facts.commit_lag = source.commit_lag;
                 const bool output_failed =
-                    source.current_first_failure != StatusCode::Ok || source.ended_output_unknown ||
-                    (facts.current_output && facts.current_output->output.output_failures != 0) ||
-                    (facts.ended_output && facts.ended_output->output_failures != 0);
+                    facts.current_output.state() == CurrentOutputState::Unknown ||
+                    source.ended_output.state() == EndedOutputState::Unknown ||
+                    (facts.current_output.known_snapshot() &&
+                     (facts.current_output.known_snapshot()->output.output_failures != 0 ||
+                      facts.current_output.known_snapshot()->first_failure_status !=
+                          StatusCode::Ok)) ||
+                    (facts.ended_output.known_summary() &&
+                     facts.ended_output.known_summary()->output_failures != 0);
                 if (facts.unknown_records != 0 ||
                     (source.failure != StatusCode::Ok && source.records.accepted != 0 &&
                      !source.quiescence.segment_resources_settled)) {
@@ -184,7 +175,7 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
                 }
                 result.evidence_complete = result.evidence_complete &&
                                            callbacks.value().evidence_complete &&
-                                           !source.ended_output_unknown;
+                                           source.ended_output.state() != EndedOutputState::Unknown;
                 result.data_impact = combine(result.data_impact, facts.data_impact);
                 row.facts = std::move(facts);
                 result.freshness = SnapshotFreshness::Fresh;
@@ -202,9 +193,24 @@ Result<TaskRuntimeSnapshot> capture_task_runtime(
 
 void project_runtime_rates(PublishedTask& current, const PublishedTask* previous) noexcept {
     auto& next = current.runtime;
-    if (previous == nullptr || next.freshness != SnapshotFreshness::Fresh ||
+    next.accepted_records_per_second = RateFacts{};
+    next.window.reset();
+    for (auto& row : next.pipelines) {
+        if (row.facts) {
+            row.facts->consumed_logical_bytes_per_second = RateFacts{};
+            row.facts->storage_physical_bytes_per_second = RateFacts{};
+            row.facts->durable_bytes_per_second = RateFacts{};
+        }
+        for (auto& stream : row.streams) {
+            if (stream.facts) {
+                stream.facts->receive_window = StreamReceiveWindow{};
+            }
+        }
+    }
+    if (!previous || next.freshness != SnapshotFreshness::Fresh ||
         previous->runtime.freshness != SnapshotFreshness::Fresh ||
         next.active_config_version != previous->runtime.active_config_version ||
+        next.control_generation != previous->runtime.control_generation ||
         next.pipelines.size() != previous->runtime.pipelines.size()) {
         return;
     }
@@ -215,6 +221,13 @@ void project_runtime_rates(PublishedTask& current, const PublishedTask* previous
     }
     next.window = elapsed;
     const auto seconds = std::chrono::duration<long double>(elapsed).count();
+    const auto rate = [seconds](std::uint64_t now, std::uint64_t before, bool observed) {
+        if (!observed) {
+            return RateFacts{};
+        }
+        return now < before ? RateFacts::unknown()
+                            : RateFacts::from_sample(static_cast<double>((now - before) / seconds));
+    };
     long double accepted = 0;
     bool complete = next.evidence_complete && previous->runtime.evidence_complete;
     for (std::size_t i = 0; i < next.pipelines.size(); ++i) {
@@ -222,28 +235,25 @@ void project_runtime_rates(PublishedTask& current, const PublishedTask* previous
         const auto& old = previous->runtime.pipelines[i];
         if (row.pipeline_id != old.pipeline_id || !row.facts || !old.facts ||
             row.facts->instance_id != old.facts->instance_id ||
-            row.facts->accepted_records < old.facts->accepted_records ||
+            row.facts->control_generation != old.facts->control_generation ||
             row.streams.size() != old.streams.size()) {
             complete = false;
             continue;
         }
-        accepted += row.facts->accepted_records - old.facts->accepted_records;
-        if (row.facts->writer_progress_observed && old.facts->writer_progress_observed &&
-            row.facts->consumed_logical_bytes >= old.facts->consumed_logical_bytes) {
-            row.facts->consumed_logical_bytes_per_second = static_cast<double>(
-                (row.facts->consumed_logical_bytes - old.facts->consumed_logical_bytes) / seconds);
+        if (row.facts->accepted_records < old.facts->accepted_records) {
+            complete = false;
+        } else {
+            accepted += row.facts->accepted_records - old.facts->accepted_records;
         }
-        if (row.facts->storage_physical_observed && old.facts->storage_physical_observed &&
-            row.facts->storage_physical_bytes >= old.facts->storage_physical_bytes) {
-            row.facts->storage_physical_bytes_per_second = static_cast<double>(
-                (row.facts->storage_physical_bytes - old.facts->storage_physical_bytes) / seconds);
-        }
-        if (row.facts->commit_progress_observed && old.facts->commit_progress_observed &&
-            row.facts->committed_physical_bytes >= old.facts->committed_physical_bytes) {
-            row.facts->durable_bytes_per_second = static_cast<double>(
-                (row.facts->committed_physical_bytes - old.facts->committed_physical_bytes) /
-                seconds);
-        }
+        row.facts->consumed_logical_bytes_per_second = rate(
+            row.facts->consumed_logical_bytes, old.facts->consumed_logical_bytes,
+            row.facts->writer_progress_observed && old.facts->writer_progress_observed);
+        row.facts->storage_physical_bytes_per_second = rate(
+            row.facts->storage_physical_bytes, old.facts->storage_physical_bytes,
+            row.facts->storage_physical_observed && old.facts->storage_physical_observed);
+        row.facts->durable_bytes_per_second = rate(
+            row.facts->committed_physical_bytes, old.facts->committed_physical_bytes,
+            row.facts->commit_progress_observed && old.facts->commit_progress_observed);
         for (std::size_t j = 0; j < row.streams.size(); ++j) {
             auto& stream = row.streams[j];
             const auto& before = old.streams[j];
@@ -251,19 +261,22 @@ void project_runtime_rates(PublishedTask& current, const PublishedTask* previous
                 !stream.facts->evidence_complete || !before.facts->evidence_complete ||
                 stream.facts->received_records < before.facts->received_records ||
                 stream.facts->received_logical_bytes < before.facts->received_logical_bytes) {
+                complete = false;
                 continue;
             }
-            const auto records = stream.facts->received_records - before.facts->received_records;
-            const auto bytes =
-                stream.facts->received_logical_bytes - before.facts->received_logical_bytes;
-            stream.facts->receiving = records != 0;
-            stream.facts->received_records_per_second = static_cast<double>(records / seconds);
-            stream.facts->received_logical_bytes_per_second = static_cast<double>(bytes / seconds);
+            stream.facts->receive_window = StreamReceiveWindow::from_delta(
+                stream.facts->received_records - before.facts->received_records,
+                stream.facts->received_logical_bytes - before.facts->received_logical_bytes,
+                elapsed);
+            if (stream.facts->receive_window.state() == ReceivingState::NotObserved) {
+                complete = false;
+                next.evidence_complete = false;
+            }
         }
     }
-    if (complete) {
-        next.accepted_records_per_second = static_cast<double>(accepted / seconds);
-    }
+    next.accepted_records_per_second =
+        complete ? RateFacts::from_sample(static_cast<double>(accepted / seconds))
+                 : RateFacts::unknown();
 }
 
 Result<std::shared_ptr<const PublishedTask>> make_task_publication(

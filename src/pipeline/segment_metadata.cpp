@@ -298,6 +298,14 @@ void SegmentMetadata::record_final_output_unknown() noexcept {
     state_->facts.final_output_unknown = true;
 }
 
+void SegmentMetadata::invalidate_current_output(StatusCode status) noexcept {
+    std::lock_guard<std::mutex> lock(state_->mutex);
+    state_->facts.current_output.reset();
+    if (state_->facts.first_failure_status == StatusCode::Ok) {
+        state_->facts.first_failure_status = status;
+    }
+}
+
 void SegmentMetadata::record_first_failure(StatusCode status) noexcept {
     if (status == StatusCode::Ok) {
         return;
