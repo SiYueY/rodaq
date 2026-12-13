@@ -1256,13 +1256,28 @@ Result<OperationId> TaskService::trigger_boundary(
                     operation.retryability = Retryability::ManualRecoveryRequired;
                 }
             }
-            if (!entry->operations.update_if_pending(operation)) {
-                return;
+            // Recording facts outlive the Operation that observed them. A
+            // superseding lifecycle still settles this same Instance's impact.
+            if (operation.data_impact != DataImpact::None) {
+                std::lock_guard<std::mutex> execution_lock(execution->mutex);
+                execution->data_impact =
+                    combine_impact(execution->data_impact, operation.data_impact);
             }
-            if (entry->control_generation == operation.control_generation &&
+            const bool owns_instance = entry->execution == execution;
+            if (owns_instance) {
+                entry->last_data_impact =
+                    combine_impact(entry->last_data_impact, operation.data_impact);
+            }
+            const bool publish_impact = owns_instance && operation.data_impact != DataImpact::None;
+            const bool updated = entry->operations.update_if_pending(operation);
+            const bool owns_operation =
+                updated && entry->control_generation == operation.control_generation &&
                 entry->current_operation &&
-                entry->current_operation->operation_id == operation.operation_id) {
+                entry->current_operation->operation_id == operation.operation_id;
+            if (owns_operation) {
                 entry->current_operation = std::move(operation);
+            }
+            if (owns_operation || publish_impact) {
                 owner->publish_locked(*entry);
             }
         }
@@ -1394,13 +1409,26 @@ Result<OperationId> TaskService::trigger_boundary(
             execution->control_generation,
             job->reply,
             {}};
-        command.publish = [options = state_->options->execution, entry,
+        command.publish = [options = state_->options->execution, owner = state_, entry, execution,
                            target](data::SealedSegment work) -> Result<DataId> {
             const auto segment_id = work.segment_id;
             std::optional<data::SealedSegment> sealed(std::move(work));
             StatusCode failure = StatusCode::Ok;
             DataImpact impact = DataImpact::None;
             commit_sealed_segment(*options, entry, target, sealed, failure, impact);
+            if (impact != DataImpact::None) {
+                // Match Rotation Commit: retain the actual Data outcome before
+                // Operation completion, including a superseded/late observer.
+                {
+                    std::lock_guard<std::mutex> lock(execution->mutex);
+                    execution->data_impact = combine_impact(execution->data_impact, impact);
+                }
+                std::lock_guard<std::mutex> lock(entry->control_mutex);
+                if (entry->execution == execution) {
+                    entry->last_data_impact = combine_impact(entry->last_data_impact, impact);
+                    owner->publish_locked(*entry);
+                }
+            }
             if (failure != StatusCode::Ok) {
                 return Status(failure, {});
             }

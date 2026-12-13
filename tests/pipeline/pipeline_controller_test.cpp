@@ -1107,6 +1107,62 @@ TEST_F(OrderedBoundaryTest, PublicationFailureIsNotReportedAsSuccessfulSeal) {
         events(), "boundary enter 3\nboundary return 1\nboundary enter 1\nboundary return 2\n");
 }
 
+TEST_F(OrderedBoundaryTest, BoundaryPostRenameFailureImpactSurvivesStop) {
+    std::atomic<unsigned> injected{0};
+    data::CatalogOptions opts;
+    opts.volume = volume_;
+    opts.capacity = capacity_;
+    opts.max_data = 32;
+    opts.durability = rodaq::DurabilityProfile::PowerLossHardened;
+    opts.commit_faults = [&](rodaq::persistence::FileStep step) {
+        if (step == rodaq::persistence::FileStep::SyncDirectory &&
+            fs::exists(volume_->data_directory() / "7")) {
+            ++injected;
+            return EIO;
+        }
+        return 0;
+    };
+    auto made = data::DataCatalog::create(opts);
+    ASSERT_TRUE(made.ok());
+    catalog_ = std::move(made.value());
+    ASSERT_TRUE(catalog_->startup_scan().ok());
+    start("seal");
+    execution_->commit_with_ack = [this](auto& work, auto ack) {
+        bool settled = false;
+        auto result = catalog_->commit(std::move(*work), &settled);
+        work.reset();
+        if (settled) {
+            ack();
+        }
+        return result;
+    };
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    emit_four();
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    const auto failed = terminal(finish.value());
+    ASSERT_EQ(failed.state, rodaq::OperationState::Failed);
+    ASSERT_EQ(failed.data_impact, rodaq::DataImpact::PersistenceUnknown);
+    ASSERT_GT(injected.load(), 0U);
+    const auto final = volume_->data_directory() / "7";
+    ASSERT_TRUE(fs::exists(final / "manifest.json"));
+    ASSERT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    ASSERT_EQ(catalog_->snapshot().visible, 0U);
+    const auto before = read_file_bytes(final / "records.fake");
+    ASSERT_EQ(read_fake_records(final / "records.fake").size(), 4U);
+    auto stop = service_->stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok()) << stop.status().message();
+    const auto stopped = terminal(stop.value());
+    ASSERT_TRUE(rodaq::task::is_terminal(stopped.state));
+    EXPECT_EQ(stopped.data_impact, rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_EQ(service_->get_task(task_).value().data_impact, rodaq::DataImpact::PersistenceUnknown);
+    EXPECT_EQ(read_file_bytes(final / "records.fake"), before);
+    EXPECT_EQ(capacity_->snapshot().data_slots, 1U);
+    EXPECT_EQ(capacity_->snapshot().commit_slots, 0U);
+}
+
 TEST_F(OrderedBoundaryTest, UnsupportedCapabilityIsRejectedBeforeOperationOrStaging) {
     start("");
     const auto history = service_->list_operations(task_, {}).value().items.size();
@@ -1217,6 +1273,300 @@ TEST_F(OrderedBoundaryTest, BoundaryRetirementOverflowSettlesClosedOwnerWithoutW
     EXPECT_FALSE(facts.ended_output);
     EXPECT_EQ(events().find("abort enter"), std::string::npos);
 }
+
+enum class BoundaryCommitFault { None, BeforePublication, AfterRename };
+
+struct BoundaryImpactCase {
+    BoundaryCommitFault fault;
+    bool pause;
+    bool concurrent;
+    bool late;
+};
+
+class BoundaryCommitImpactTest : public OrderedBoundaryTest,
+                                 public testing::WithParamInterface<BoundaryImpactCase> {
+protected:
+    void TearDown() override {
+        release_commit();
+        if (control_) {
+            EXPECT_TRUE(control_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+        }
+        const auto* evidence = std::getenv("RODAQ_D2_CLOSURE_EVIDENCE");
+        if (evidence && *evidence && controller_) {
+            const auto* info = testing::UnitTest::GetInstance()->current_test_info();
+            const auto destination = fs::path(evidence) / info->name();
+            fs::create_directories(destination);
+            if (fs::exists(root_ / "events")) {
+                fs::copy_file(
+                    root_ / "events", destination / "native-events.log",
+                    fs::copy_options::overwrite_existing);
+            }
+            if (!observed_manifest_.empty()) {
+                std::ofstream manifest(destination / "observed-manifest.json", std::ios::binary);
+                manifest.write(
+                    reinterpret_cast<const char*>(observed_manifest_.data()),
+                    static_cast<std::streamsize>(observed_manifest_.size()));
+                std::ofstream file(destination / "observed-records.fake", std::ios::binary);
+                file.write(
+                    reinterpret_cast<const char*>(observed_file_.data()),
+                    static_cast<std::streamsize>(observed_file_.size()));
+            }
+            const auto final = volume_->data_directory() / "7";
+            if (fs::exists(final)) {
+                fs::copy(
+                    final, destination / "final",
+                    fs::copy_options::recursive | fs::copy_options::overwrite_existing);
+            }
+            const auto charge = capacity_->snapshot();
+            std::ofstream facts(destination / "settled-facts.txt");
+            facts << "actual_bytes=" << charge.actual_bytes << "\n"
+                  << "data_slots=" << charge.data_slots << "\n"
+                  << "commit_slots=" << charge.commit_slots << "\n"
+                  << "visible=" << catalog_->snapshot().visible << "\n";
+        }
+        OrderedBoundaryTest::TearDown();
+    }
+
+    void release_commit() {
+        if (!released_.exchange(true)) {
+            release_.set_value();
+        }
+    }
+
+    void prepare_commit() {
+        const auto scenario = GetParam();
+        data::CatalogOptions options;
+        options.volume = volume_;
+        options.capacity = capacity_;
+        options.max_data = 32;
+        options.durability = rodaq::DurabilityProfile::PowerLossHardened;
+        options.commit_faults = [this, scenario](rodaq::persistence::FileStep step) {
+            const auto directory = volume_->data_directory();
+            const bool before_publication =
+                scenario.fault == BoundaryCommitFault::BeforePublication &&
+                step == rodaq::persistence::FileStep::Publish &&
+                fs::exists(directory / "7.tmp/manifest.json");
+            const bool after_rename = scenario.fault == BoundaryCommitFault::AfterRename &&
+                                      step == rodaq::persistence::FileStep::SyncDirectory &&
+                                      fs::exists(directory / "7");
+            if (!before_publication && !after_rename) {
+                return 0;
+            }
+            const auto actual = directory / (after_rename ? "7" : "7.tmp");
+            observed_manifest_ = read_file_bytes(actual / "manifest.json");
+            observed_file_ = read_file_bytes(actual / "records.fake");
+            observed_records_ = read_fake_records(actual / "records.fake");
+            if (fault_calls_.fetch_add(1) == 0 && scenario.concurrent) {
+                entered_.set_value();
+                released_future_.wait();
+            }
+            return EIO;
+        };
+        auto made = data::DataCatalog::create(std::move(options));
+        ASSERT_TRUE(made.ok());
+        catalog_ = std::move(made.value());
+        ASSERT_TRUE(catalog_->startup_scan().ok());
+        start("seal", false, scenario.late ? 200ms : 2s, 4, false, "\"trace_native\":true");
+        execution_->commit_with_ack = [this](auto& work, auto ack) {
+            bool settled = false;
+            auto result = catalog_->commit(std::move(*work), &settled);
+            work.reset();
+            if (settled) {
+                ack();
+            }
+            return result;
+        };
+    }
+
+    std::vector<std::uint8_t> observed_manifest_;
+    std::vector<std::uint8_t> observed_file_;
+    std::vector<FakeRecordView> observed_records_;
+    std::atomic<unsigned> fault_calls_{0};
+    std::promise<void> entered_;
+    std::promise<void> release_;
+    std::shared_future<void> released_future_{release_.get_future().share()};
+    std::atomic<bool> released_{false};
+};
+
+TEST_P(BoundaryCommitImpactTest, ActualCommitImpactSurvivesOperationReplacementAndLifecycle) {
+    const auto scenario = GetParam();
+    prepare_commit();
+    ASSERT_NE(service_, nullptr);
+    const auto expected = scenario.fault == BoundaryCommitFault::None
+                              ? rodaq::DataImpact::None
+                              : rodaq::DataImpact::PersistenceUnknown;
+    auto begin = boundary(rodaq::BoundaryAction::BeginUnit, "begin");
+    ASSERT_TRUE(begin.ok());
+    ASSERT_EQ(terminal(begin.value()).state, rodaq::OperationState::Succeeded);
+    EXPECT_EQ(service_->get_task(task_).value().data_impact, rodaq::DataImpact::None);
+    emit_four();
+    auto entered = entered_.get_future();
+    auto finish = boundary(rodaq::BoundaryAction::FinishUnit, "finish");
+    ASSERT_TRUE(finish.ok());
+    if (scenario.concurrent) {
+        ASSERT_EQ(entered.wait_for(2s), std::future_status::ready);
+        EXPECT_EQ(fault_calls_.load(), 1U);
+        EXPECT_EQ(capacity_->snapshot().commit_slots, 1U);
+        EXPECT_EQ(catalog_->snapshot().visible, 0U);
+        EXPECT_GE(controller_->snapshot().value().quiescence.writer_inflight, 1U);
+    } else {
+        const auto finished = terminal(finish.value());
+        EXPECT_EQ(
+            finished.state, scenario.fault == BoundaryCommitFault::None
+                                ? rodaq::OperationState::Succeeded
+                                : rodaq::OperationState::Failed);
+        EXPECT_EQ(finished.data_impact, expected);
+        EXPECT_EQ(service_->get_task(task_).value().data_impact, expected);
+        EXPECT_EQ(service_->get_runtime_snapshot(task_).value().data_impact, expected);
+        if (scenario.fault == BoundaryCommitFault::None) {
+            // Replace the successful Boundary with an actual no-effect failure.
+            auto idle = boundary(rodaq::BoundaryAction::DiscardUnit, "idle-discard");
+            ASSERT_TRUE(idle.ok());
+            const auto invalid = terminal(idle.value());
+            EXPECT_EQ(invalid.status_code, StatusCode::InvalidState);
+            EXPECT_EQ(invalid.data_impact, rodaq::DataImpact::None);
+            EXPECT_EQ(service_->get_task(task_).value().data_impact, rodaq::DataImpact::None);
+        }
+    }
+    const auto final = volume_->data_directory() / "7";
+    const auto staging = volume_->data_directory() / "7.tmp";
+    std::vector<std::uint8_t> manifest_before;
+    std::vector<std::uint8_t> file_before;
+    if (fs::exists(final)) {
+        manifest_before = read_file_bytes(final / "manifest.json");
+        file_before = read_file_bytes(final / "records.fake");
+        const auto records = read_fake_records(final / "records.fake");
+        ASSERT_EQ(records.size(), 4U);
+        for (std::size_t i = 0; i < records.size(); ++i) {
+            EXPECT_EQ(
+                records[i].payload,
+                (std::vector<std::uint8_t>{
+                    static_cast<std::uint8_t>(i + 1), static_cast<std::uint8_t>(i + 2),
+                    static_cast<std::uint8_t>(i + 3), static_cast<std::uint8_t>(i + 4)}));
+        }
+    }
+    // The Boundary retains its accepted deadline; lifecycle has its own wait.
+    // No native/commit owner is released by the Boundary observer expiring.
+    execution_->native_timeout = 2s;
+    auto closing = scenario.pause ? service_->pause(task_, {"pause"}, {true, 2})
+                                  : service_->stop(task_, {"stop"}, {true, 2});
+    ASSERT_TRUE(closing.ok());
+    std::optional<rodaq::OperationSnapshot> superseded;
+    if (scenario.concurrent) {
+        superseded = service_->get_operation(task_, finish.value()).value();
+        EXPECT_EQ(superseded->state, rodaq::OperationState::Superseded);
+        EXPECT_EQ(service_->get_task(task_).value().control_generation, 3U);
+        if (scenario.late) {
+            // Wait for the original Boundary deadline to actually settle its
+            // uncertainty while the real filesystem Commit is still blocked.
+            EXPECT_TRUE(
+                wait([&] { return service_->get_task(task_).value().data_impact == expected; }));
+            EXPECT_EQ(capacity_->snapshot().commit_slots, 1U);
+            EXPECT_EQ(catalog_->snapshot().visible, 0U);
+            EXPECT_GE(control_->snapshot().running, 1U);
+            EXPECT_EQ(
+                service_->get_operation(task_, closing.value()).value().state,
+                rodaq::OperationState::InProgress);
+        }
+        release_commit();
+    }
+    const auto closed = terminal(closing.value());
+    EXPECT_EQ(
+        closed.state, scenario.fault == BoundaryCommitFault::None ? rodaq::OperationState::Succeeded
+                                                                  : rodaq::OperationState::Failed);
+    EXPECT_EQ(closed.data_impact, expected);
+    EXPECT_TRUE(control_->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    const auto snapshot = service_->get_task(task_).value();
+    EXPECT_EQ(snapshot.data_impact, expected);
+    EXPECT_EQ(service_->get_runtime_snapshot(task_).value().data_impact, expected);
+    EXPECT_EQ(snapshot.control_generation, 3U);
+    ASSERT_TRUE(snapshot.current_operation);
+    EXPECT_EQ(snapshot.current_operation->operation_id, closing.value());
+    EXPECT_EQ(
+        snapshot.desired_state,
+        scenario.pause ? rodaq::DesiredState::Paused : rodaq::DesiredState::Stopped);
+    if (superseded) {
+        const auto unchanged = service_->get_operation(task_, finish.value()).value();
+        EXPECT_EQ(unchanged.state, superseded->state);
+        EXPECT_EQ(unchanged.terminal_at, superseded->terminal_at);
+        EXPECT_EQ(unchanged.status_code, superseded->status_code);
+        EXPECT_EQ(unchanged.data_impact, superseded->data_impact);
+        EXPECT_EQ(unchanged.control_generation, 2U);
+    }
+    EXPECT_EQ(fault_calls_.load(), scenario.fault == BoundaryCommitFault::None ? 0U : 1U);
+    if (scenario.fault != BoundaryCommitFault::None) {
+        EXPECT_FALSE(observed_manifest_.empty());
+        ASSERT_EQ(observed_records_.size(), 4U);
+        for (std::size_t i = 0; i < observed_records_.size(); ++i) {
+            EXPECT_EQ(
+                observed_records_[i].payload,
+                (std::vector<std::uint8_t>{
+                    static_cast<std::uint8_t>(i + 1), static_cast<std::uint8_t>(i + 2),
+                    static_cast<std::uint8_t>(i + 3), static_cast<std::uint8_t>(i + 4)}));
+        }
+    }
+    EXPECT_FALSE(fs::exists(staging));
+    const auto capacity = capacity_->snapshot();
+    EXPECT_EQ(capacity.segment_slots, 0U);
+    EXPECT_EQ(capacity.commit_slots, 0U);
+    EXPECT_EQ(capacity.commit_bytes, 0U);
+    EXPECT_EQ(capacity.future_bytes, 0U);
+    EXPECT_EQ(capacity.orphaned_reservations, 0U);
+    if (scenario.fault == BoundaryCommitFault::BeforePublication) {
+        EXPECT_FALSE(fs::exists(final));
+        EXPECT_EQ(catalog_->snapshot().visible, 0U);
+        EXPECT_EQ(capacity.data_slots, 0U);
+        EXPECT_EQ(capacity.actual_bytes, 0U);
+    } else {
+        EXPECT_EQ(read_file_bytes(final / "manifest.json"), manifest_before);
+        EXPECT_EQ(read_file_bytes(final / "records.fake"), file_before);
+        EXPECT_EQ(capacity.data_slots, 1U);
+        EXPECT_EQ(capacity.actual_bytes, manifest_before.size() + file_before.size());
+        const bool normally_published = scenario.fault == BoundaryCommitFault::None;
+        EXPECT_EQ(catalog_->snapshot().visible, normally_published ? 1U : 0U);
+        EXPECT_EQ(catalog_->get({7}).ok(), normally_published);
+    }
+    const auto native = events();
+    const auto seal = native.find("seal enter 2\n");
+    ASSERT_NE(seal, std::string::npos);
+    EXPECT_EQ(native.find("seal enter", seal + 1), std::string::npos);
+    EXPECT_EQ(native.find("abort enter"), std::string::npos);
+    if (scenario.pause) {
+        auto stopped = service_->stop(task_, {"stop-after-pause"}, {true, 3});
+        ASSERT_TRUE(stopped.ok());
+        (void)terminal(stopped.value());
+        EXPECT_EQ(service_->get_task(task_).value().data_impact, expected);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    CommitImpact, BoundaryCommitImpactTest,
+    testing::Values(
+        BoundaryImpactCase{BoundaryCommitFault::AfterRename, false, false, false},
+        BoundaryImpactCase{BoundaryCommitFault::AfterRename, true, false, false},
+        BoundaryImpactCase{BoundaryCommitFault::BeforePublication, false, false, false},
+        BoundaryImpactCase{BoundaryCommitFault::BeforePublication, true, false, false},
+        BoundaryImpactCase{BoundaryCommitFault::None, false, false, false},
+        BoundaryImpactCase{BoundaryCommitFault::None, true, false, false},
+        BoundaryImpactCase{BoundaryCommitFault::AfterRename, false, true, false},
+        BoundaryImpactCase{BoundaryCommitFault::AfterRename, true, true, false},
+        BoundaryImpactCase{BoundaryCommitFault::BeforePublication, false, true, false},
+        BoundaryImpactCase{BoundaryCommitFault::BeforePublication, true, true, false},
+        BoundaryImpactCase{BoundaryCommitFault::AfterRename, false, true, true},
+        BoundaryImpactCase{BoundaryCommitFault::AfterRename, true, true, true},
+        BoundaryImpactCase{BoundaryCommitFault::BeforePublication, false, true, true},
+        BoundaryImpactCase{BoundaryCommitFault::BeforePublication, true, true, true}),
+    [](const testing::TestParamInfo<BoundaryImpactCase>& info) {
+        const auto& p = info.param;
+        const std::string fault = p.fault == BoundaryCommitFault::AfterRename ? "PostRename"
+                                  : p.fault == BoundaryCommitFault::BeforePublication
+                                      ? "PrePublication"
+                                      : "Normal";
+        return fault + (p.pause ? "Pause" : "Stop") +
+               (p.late         ? "Late"
+                : p.concurrent ? "Concurrent"
+                               : "After");
+    });
 
 class WatermarkLifecycleTest : public PipelineControllerTest,
                                public testing::WithParamInterface<bool> {};
