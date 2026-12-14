@@ -91,9 +91,7 @@ Result<std::shared_ptr<DataCatalog>> DataCatalog::create(CatalogOptions options)
     if (!options.volume || !options.capacity || !validate_manifest_limits(options.manifest).ok() ||
         options.max_data == 0 || options.max_data > 65536 || options.max_read_leases == 0 ||
         options.max_read_leases > 4096 || options.max_read_bytes == 0 ||
-        options.max_read_bytes > 16 * 1024 * 1024 ||
-        options.read_lease_duration <= std::chrono::nanoseconds::zero() ||
-        options.read_lease_duration > std::chrono::hours{24}) {
+        options.max_read_bytes > 16 * 1024 * 1024) {
         return Status(StatusCode::InvalidArgument, {});
     }
     auto verified = options.volume->verify();
@@ -353,6 +351,9 @@ Result<void> DataCatalog::commit(SealedSegment sealed, bool* settled) {
             return fail_before_publish(committed.status().code());
         }
         // Final directory is now published. Verify and expose in Catalog.
+        if (state->options.before_projection) {
+            state->options.before_projection();
+        }
         auto entry = verify_final_data(state->options, id);
         if (!entry.ok()) {
             return fail_after_publish(entry.status().code());

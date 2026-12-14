@@ -275,7 +275,7 @@ TEST(SystemServiceTest, PublicRuntimeExecutesEndToEndTaskRecordingAndDataRead) {
     ASSERT_EQ(wait_terminal(stopped.value()), rodaq::OperationState::Succeeded);
 
     rodaq::DataQuery query;
-    query.task_id = task_id;
+    ASSERT_TRUE(query.set_task_id(task_id).ok());
     const auto data = runtime.value()->data().query_data(query);
     ASSERT_TRUE(data.ok());
     ASSERT_FALSE(data.value().items.empty());

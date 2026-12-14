@@ -421,6 +421,15 @@ target_link_libraries(rodaq_segment_committer_test PRIVATE rodaq_daq_whitebox GT
 rodaq_enable_project_warnings(rodaq_segment_committer_test)
 gtest_discover_tests(rodaq_segment_committer_test PROPERTIES TIMEOUT 30)
 
+# This real elapsed-time ownership regression intentionally exceeds the former
+# 30s TTL; other test deadlines stay unchanged.
+add_executable(rodaq_lease_lifetime_test data/lease_lifetime_test.cpp)
+target_include_directories(rodaq_lease_lifetime_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(rodaq_lease_lifetime_test PRIVATE rodaq_daq_whitebox GTest::gtest_main)
+rodaq_enable_project_warnings(rodaq_lease_lifetime_test)
+gtest_discover_tests(rodaq_lease_lifetime_test PROPERTIES TIMEOUT 45)
+
+
 if(RODAQ_BUILD_BEHAVIORAL_FAKES)
     add_executable(rodaq_fake_storage_hang_probe fakes/storage_hang_probe.cpp)
     target_link_libraries(rodaq_fake_storage_hang_probe PRIVATE rodaq::plugin)

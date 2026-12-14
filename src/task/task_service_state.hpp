@@ -133,7 +133,7 @@ struct TaskEntry {
     std::shared_ptr<RunExecution> execution;
     std::shared_ptr<const PublishedTask> published;
     bool configuring{false};
-    bool resetting{false};
+    bool data_mutation_active{false};
     bool retiring{false};
     bool retired{false};
     bool protected_state{false};

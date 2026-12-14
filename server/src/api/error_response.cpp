@@ -108,6 +108,8 @@ std::string_view to_wire_string(OperationKind value) noexcept {
             return "reset";
         case OperationKind::Retire:
             return "retire";
+        case OperationKind::DeleteData:
+            return "delete_data";
         case OperationKind::TriggerBoundary:
             return "trigger_boundary";
     }

@@ -345,7 +345,7 @@ nlohmann::json serialize_operation(TaskId task_id, const OperationSnapshot& op) 
     nlohmann::json message = op.diagnostic.empty()
                                  ? nlohmann::json(nullptr)
                                  : nlohmann::json(sanitize_bounded_message(op.diagnostic));
-    return nlohmann::json{
+    nlohmann::json result{
         {"task_id", to_string(task_id)},
         {"operation_id", to_string(op.operation_id)},
         {"kind", to_wire_string(op.kind)},
@@ -357,6 +357,10 @@ nlohmann::json serialize_operation(TaskId task_id, const OperationSnapshot& op) 
         {"failure_domain", to_wire_string(op.failure_domain)},
         {"data_impact", to_wire_string(op.data_impact)},
         {"message", std::move(message)}};
+    if (op.kind == OperationKind::DeleteData) {
+        result["data_id"] = to_string(op.delete_target);
+    }
+    return result;
 }
 
 nlohmann::json serialize_operation_page(TaskId task_id, const OperationPage& page) {

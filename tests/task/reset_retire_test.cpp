@@ -359,7 +359,7 @@ TEST_F(ResetRetireTest, ResetDeletesDataRetireFreesTaskSlotAndRestartRebuildsCat
     ASSERT_EQ(wait_operation(task_id, stop_op.value()), OperationState::Succeeded);
 
     rodaq::DataQuery query;
-    query.task_id = task_id;
+    ASSERT_TRUE(query.set_task_id(task_id).ok());
     auto data = runtime_->data().query_data(query);
     ASSERT_TRUE(data.ok());
     ASSERT_FALSE(data.value().items.empty());
@@ -498,7 +498,7 @@ TEST_F(ResetRetireTest, RotationCommitFailureRemainsVisibleInFinalStop) {
     ASSERT_TRUE(failed_commit_observed);
     EXPECT_FALSE(fs::exists(data_root / rejected));
     rodaq::DataQuery before_stop;
-    before_stop.task_id = id;
+    ASSERT_TRUE(before_stop.set_task_id(id).ok());
     const auto remaining_deadline = std::chrono::steady_clock::now() + 3s;
     while (runtime_->data().query_data(before_stop).value().items.size() < 2 &&
            std::chrono::steady_clock::now() < remaining_deadline) {
@@ -522,7 +522,7 @@ TEST_F(ResetRetireTest, RotationCommitFailureRemainsVisibleInFinalStop) {
     EXPECT_FALSE(fs::exists(data_root / rejected));
 
     rodaq::DataQuery query;
-    query.task_id = id;
+    ASSERT_TRUE(query.set_task_id(id).ok());
     auto page = runtime_->data().query_data(query);
     ASSERT_TRUE(page.ok());
     ASSERT_GE(page.value().items.size(), 2U);

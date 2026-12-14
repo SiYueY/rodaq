@@ -10,6 +10,7 @@
 #include <string_view>
 #include <vector>
 
+#include <rodaq/data/identity.hpp>
 #include <rodaq/result.hpp>
 #include <rodaq/task/config.hpp>
 
@@ -68,7 +69,17 @@ struct BoundaryTarget {
     BoundaryAction action{BoundaryAction::BeginUnit};
 };
 
-enum class OperationKind { Configure, Start, Pause, Resume, Stop, Reset, Retire, TriggerBoundary };
+enum class OperationKind {
+    Configure,
+    Start,
+    Pause,
+    Resume,
+    Stop,
+    Reset,
+    Retire,
+    TriggerBoundary,
+    DeleteData
+};
 enum class OperationState {
     Accepted,
     InProgress,
@@ -127,6 +138,8 @@ struct OperationSnapshot {
     StatusCode status_code{StatusCode::Ok};
     std::string diagnostic;
     std::optional<BoundaryTarget> boundary_target;
+    // Meaningful only for kind == DeleteData; other kinds have no Data target.
+    DataId delete_target{};
 };
 
 struct PageRequest {

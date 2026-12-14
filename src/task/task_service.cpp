@@ -421,7 +421,7 @@ Result<OperationId> TaskService::configure(
             return Status(StatusCode::Conflict, "Stale control_generation");
         }
         if (entry->desired_state != DesiredState::Stopped || entry->execution ||
-            entry->configuring || entry->resetting || entry->retiring) {
+            entry->configuring || entry->data_mutation_active || entry->retiring) {
             return Status(StatusCode::InvalidState, "Task must be Stopped and idle to Configure");
         }
         if (entry->control_generation == std::numeric_limits<ControlGeneration>::max()) {
@@ -701,8 +701,8 @@ Result<OperationId> TaskService::lifecycle(
         if (entry->configuring || entry->retiring) {
             return Status(StatusCode::Conflict, "Task control mutation in flight");
         }
-        if (kind != OperationKind::Stop && entry->resetting) {
-            return Status(StatusCode::Conflict, "Task reset in flight");
+        if (kind != OperationKind::Stop && entry->data_mutation_active) {
+            return Status(StatusCode::Conflict, "Task Data mutation in flight");
         }
 
         // Validate state machine transition.
@@ -745,6 +745,7 @@ Result<OperationId> TaskService::lifecycle(
                 }
                 break;
             case OperationKind::Configure:
+            case OperationKind::DeleteData:
             case OperationKind::TriggerBoundary:
                 return Status(StatusCode::InvalidArgument, {});
         }
@@ -818,7 +819,7 @@ Result<OperationId> TaskService::lifecycle(
                 to_close->fence();
             }
         } else if (kind == OperationKind::Reset) {
-            entry->resetting = true;
+            entry->data_mutation_active = true;
             ++entry->maintenance_generation;
             launch_reset = true;
         } else if (kind == OperationKind::Retire) {

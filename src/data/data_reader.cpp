@@ -54,7 +54,6 @@ Result<std::shared_ptr<DataLeaseBacking>> acquire_lease(
     lease->entry = std::move(entry);
     lease->slot = static_cast<std::size_t>(available - state->readers.begin());
     lease->generation = ++available->generation;
-    lease->deadline = std::chrono::steady_clock::now() + state->options.read_lease_duration;
     available->lease = lease;
     available->busy = true;
     lease->registered = true;
@@ -327,8 +326,7 @@ Result<std::size_t> DataReadHandle::read_at(std::uint64_t offset, MutableBytes o
     // access to the wrapper follows this copy; fd and lease self-retain below.
     auto backing = backing_;
     if (!backing || !backing->lease || backing->cancelled.load() ||
-        backing->lease->cancelled.load() ||
-        std::chrono::steady_clock::now() >= backing->lease->deadline) {
+        backing->lease->cancelled.load()) {
         return Status(StatusCode::InvalidState, {});
     }
     auto& owner = backing->lease->owner;
@@ -423,8 +421,7 @@ void DataTreeReadHandle::request_cancel() noexcept {
 
 Result<DataReadHandle> DataTreeReadHandle::open_file(DataFileId file_id) {
     auto backing = backing_;
-    if (!backing || !backing->lease || !backing->root_dir || backing->lease->cancelled.load() ||
-        std::chrono::steady_clock::now() >= backing->lease->deadline) {
+    if (!backing || !backing->lease || !backing->root_dir || backing->lease->cancelled.load()) {
         return Status(StatusCode::InvalidState, {});
     }
     if (file_id.value == 0) {

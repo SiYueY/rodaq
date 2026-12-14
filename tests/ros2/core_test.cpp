@@ -192,7 +192,7 @@ TEST_F(Ros2Runtime, DefaultResourceProfileRecordsAndRotates) {
         "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(100).reliable());
     ASSERT_TRUE(connected(publisher));
     DataQuery query;
-    query.task_id = id;
+    ASSERT_TRUE(query.set_task_id(id).ok());
     const auto end = std::chrono::steady_clock::now() + 4s;
     while (runtime.data().query_data(query).value().items.size() < 2 &&
            std::chrono::steady_clock::now() < end) {

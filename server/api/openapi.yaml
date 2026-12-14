@@ -83,7 +83,7 @@ components:
       enum: [idle, preparing, active, degraded, draining, protected, failed]
     OperationKind:
       type: string
-      enum: [configure, start, pause, resume, stop, reset, retire, trigger_boundary]
+      enum: [configure, start, pause, resume, stop, reset, retire, trigger_boundary, delete_data]
     OperationState:
       type: string
       enum: [accepted, in_progress, succeeded, partially_succeeded, failed, superseded]
@@ -438,6 +438,9 @@ components:
           $ref: '#/components/schemas/FailureDomain'
         data_impact:
           $ref: '#/components/schemas/DataImpact'
+        data_id:
+          type: string
+          pattern: '^d\.[1-9][0-9]*$'
         message:
           type: [string, 'null']
     ReceivedStats:

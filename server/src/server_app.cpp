@@ -675,6 +675,7 @@ struct ServerApp::Impl {
                                 op = ctx->services.tasks->retire(tid, req_id_obj, precondition);
                                 break;
                             case OperationKind::Configure:
+                            case OperationKind::DeleteData:
                             case OperationKind::TriggerBoundary:
                                 break;
                         }
@@ -843,7 +844,10 @@ struct ServerApp::Impl {
                         invalid_filter("invalid task_id filter");
                         return;
                     }
-                    query.task_id = tid.value();
+                    if (!query.set_task_id(tid.value()).ok()) {
+                        invalid_filter("invalid task_id filter");
+                        return;
+                    }
                 }
                 if (const auto s = req->getParameter("pipeline_id"); !s.empty()) {
                     auto pid = parse_u64_decimal(s);
@@ -851,19 +855,25 @@ struct ServerApp::Impl {
                         invalid_filter("invalid pipeline_id filter");
                         return;
                     }
-                    query.pipeline_id = *pid;
+                    if (!query.set_pipeline_id(*pid).ok()) {
+                        invalid_filter("invalid pipeline_id filter");
+                        return;
+                    }
                 }
                 if (const auto s = req->getParameter("format"); !s.empty()) {
                     if (!is_visible_ascii(s, 1, 128)) {
                         invalid_filter("invalid format filter");
                         return;
                     }
-                    query.format = s;
+                    if (!query.set_format(s).ok()) {
+                        invalid_filter("invalid format filter");
+                        return;
+                    }
                 }
                 const auto rec_begin = req->getParameter("recording_begin");
                 const auto rec_end = req->getParameter("recording_end");
                 if (!rec_begin.empty() || !rec_end.empty()) {
-                    if (!query.task_id) {
+                    if (!query.task_id()) {
                         invalid_filter("recording_begin/recording_end require task_id");
                         return;
                     }
@@ -879,9 +889,14 @@ struct ServerApp::Impl {
                         invalid_filter("invalid recording_begin/recording_end duration range");
                         return;
                     }
-                    query.recording_range = RecordingRange{
-                        static_cast<std::uint64_t>(b->count()),
-                        static_cast<std::uint64_t>(e->count())};
+                    if (!query
+                             .set_recording_range(RecordingRange{
+                                 static_cast<std::uint64_t>(b->count()),
+                                 static_cast<std::uint64_t>(e->count())})
+                             .ok()) {
+                        invalid_filter("invalid recording_range filter");
+                        return;
+                    }
                 }
                 const auto rw_begin = req->getParameter("receive_wall_begin");
                 const auto rw_end = req->getParameter("receive_wall_end");
@@ -894,7 +909,10 @@ struct ServerApp::Impl {
                         invalid_filter("invalid receive_wall_begin/receive_wall_end");
                         return;
                     }
-                    query.receive_wall_time_range = DataWallRange{*b, *e};
+                    if (!query.set_receive_wall_time_range(DataWallRange{*b, *e}).ok()) {
+                        invalid_filter("invalid receive_wall_time_range filter");
+                        return;
+                    }
                 }
                 const auto cm_begin = req->getParameter("committed_begin");
                 const auto cm_end = req->getParameter("committed_end");
@@ -907,7 +925,10 @@ struct ServerApp::Impl {
                         invalid_filter("invalid committed_begin/committed_end");
                         return;
                     }
-                    query.committed_at = DataWallRange{*b, *e};
+                    if (!query.set_committed_at(DataWallRange{*b, *e}).ok()) {
+                        invalid_filter("invalid committed_at filter");
+                        return;
+                    }
                 }
                 auto page = services.data->query_data(query);
                 if (!page.ok()) {

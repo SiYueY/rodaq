@@ -58,7 +58,8 @@ export type OperationKind =
   | 'stop'
   | 'reset'
   | 'retire'
-  | 'trigger_boundary';
+  | 'trigger_boundary'
+  | 'delete_data';
 
 export type OperationState =
   | 'accepted'
@@ -230,6 +231,7 @@ export interface MutationAcceptedData {
 }
 
 export interface OperationData {
+  data_id?: EntityId;
   operation_id: EntityId;
   task_id: EntityId;
   kind: OperationKind;
@@ -481,7 +483,7 @@ export const CLOSED_ENUM_VALUES = {
     'protected',
     'failed',
   ] as const,
-  OperationKind: ['configure', 'start', 'pause', 'resume', 'stop', 'reset', 'retire', 'trigger_boundary'] as const,
+  OperationKind: ['configure', 'start', 'pause', 'resume', 'stop', 'reset', 'retire', 'trigger_boundary', 'delete_data'] as const,
   OperationState: [
     'accepted',
     'in_progress',

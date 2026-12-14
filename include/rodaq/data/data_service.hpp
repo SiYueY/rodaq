@@ -6,11 +6,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
+#include <rodaq/data/identity.hpp>
 #include <rodaq/task/types.hpp>
 
 namespace rodaq {
@@ -24,17 +24,6 @@ struct TreeReadBacking;
 }  // namespace data
 
 enum class DurabilityProfile { Normal, PowerLossHardened };
-
-struct DataId {
-    std::uint64_t value{0};
-    friend bool operator==(DataId a, DataId b) noexcept { return a.value == b.value; }
-};
-
-// Scoped to its Data's immutable, bytewise-sorted file set.
-struct DataFileId {
-    std::uint32_t value{0};
-    friend bool operator==(DataFileId a, DataFileId b) noexcept { return a.value == b.value; }
-};
 
 RODAQ_API Result<DataId> parse_data_id(std::string_view text);
 RODAQ_API Result<DataFileId> parse_data_file_id(std::string_view text);
@@ -101,15 +90,54 @@ struct DataInfo {
     std::vector<DataStreamCoverage> coverage;
 };
 
-struct DataQuery {
-    std::optional<TaskId> task_id;
-    std::optional<PipelineId> pipeline_id;
-    std::optional<std::string> format;
-    std::optional<RecordingRange> recording_range;
-    std::optional<DataWallRange> receive_wall_time_range;
-    std::optional<DataWallRange> committed_at;
+class DataQuery {
+public:
+    DataQuery() = default;
+    DataQuery(const DataQuery&) = default;
+    DataQuery& operator=(const DataQuery&) = default;
+    RODAQ_API DataQuery(DataQuery&& other) noexcept;
+    RODAQ_API DataQuery& operator=(DataQuery&& other) noexcept;
+
     std::uint32_t limit{100};
     std::string cursor;
+
+    RODAQ_API Result<void> set_task_id(TaskId value);
+    RODAQ_API Result<void> set_pipeline_id(PipelineId value);
+    RODAQ_API Result<void> set_format(std::string value);
+    RODAQ_API Result<void> set_recording_range(RecordingRange value);
+    RODAQ_API Result<void> set_receive_wall_time_range(DataWallRange value);
+    RODAQ_API Result<void> set_committed_at(DataWallRange value);
+
+    RODAQ_API void clear_task_id() noexcept;
+    RODAQ_API void clear_pipeline_id() noexcept;
+    RODAQ_API void clear_format() noexcept;
+    RODAQ_API void clear_recording_range() noexcept;
+    RODAQ_API void clear_receive_wall_time_range() noexcept;
+    RODAQ_API void clear_committed_at() noexcept;
+
+    RODAQ_API const TaskId* task_id() const noexcept;
+    RODAQ_API const PipelineId* pipeline_id() const noexcept;
+    RODAQ_API const std::string* format() const noexcept;
+    RODAQ_API const RecordingRange* recording_range() const noexcept;
+    RODAQ_API const DataWallRange* receive_wall_time_range() const noexcept;
+    RODAQ_API const DataWallRange* committed_at() const noexcept;
+
+private:
+    enum class Filter : std::uint8_t {
+        Task = 1,
+        Pipeline = 2,
+        Format = 4,
+        Recording = 8,
+        ReceiveWall = 16,
+        Committed = 32
+    };
+    std::uint8_t filter_mask_{0};
+    TaskId task_id_{};
+    PipelineId pipeline_id_{0};
+    std::string format_{};
+    RecordingRange recording_range_{};
+    DataWallRange receive_wall_time_range_{};
+    DataWallRange committed_at_{};
 };
 
 struct DataPage {

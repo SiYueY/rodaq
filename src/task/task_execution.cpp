@@ -272,7 +272,7 @@ void TaskService::State::fail_operation(
         !task::is_terminal(entry->current_operation->state)) {
         auto& operation = *entry->current_operation;
         if (operation.kind == OperationKind::Reset) {
-            entry->resetting = false;
+            entry->data_mutation_active = false;
         } else if (operation.kind == OperationKind::Retire) {
             entry->retiring = false;
         }
@@ -919,7 +919,7 @@ void TaskService::State::start_reset(
             }
 
             std::lock_guard<std::mutex> lock(entry->control_mutex);
-            entry->resetting = false;
+            entry->data_mutation_active = false;
             if (entry->current_operation &&
                 entry->current_operation->operation_id == operation_id &&
                 !task::is_terminal(entry->current_operation->state)) {
@@ -1158,7 +1158,7 @@ bool TaskService::shutdown_settled() const {
     }
     for (const auto& entry : snapshot) {
         std::lock_guard<std::mutex> lock(entry->control_mutex);
-        if (entry->configuring || entry->resetting || entry->retiring) {
+        if (entry->configuring || entry->data_mutation_active || entry->retiring) {
             return false;
         }
         if (entry->execution && !entry->execution->resources_settled()) {
@@ -1348,7 +1348,7 @@ Result<OperationId> TaskService::trigger_boundary(
             precondition.expected_control_generation != entry->control_generation) {
             return Status(StatusCode::Conflict, "Stale control_generation");
         }
-        if (entry->configuring || entry->resetting || entry->retiring ||
+        if (entry->configuring || entry->data_mutation_active || entry->retiring ||
             entry->config_authority != task::ConfigAuthority::Known ||
             entry->desired_state != DesiredState::Running || !entry->execution) {
             return Status(StatusCode::InvalidState, {});
@@ -1680,7 +1680,7 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
             return owner->accepting.load(std::memory_order_acquire) &&
                    entry->maintenance_generation == generation &&
                    entry->config_authority == task::ConfigAuthority::Known && !entry->configuring &&
-                   !entry->resetting && !entry->retiring && !entry->retired;
+                   !entry->data_mutation_active && !entry->retiring && !entry->retired;
         }
 
         void run() noexcept override {
@@ -1751,8 +1751,8 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
                             std::lock_guard<std::mutex> lock(entry->control_mutex);
                             if (entry->maintenance_generation != generation ||
                                 entry->config_authority != task::ConfigAuthority::Known ||
-                                entry->configuring || entry->resetting || entry->retiring ||
-                                entry->retired ||
+                                entry->configuring || entry->data_mutation_active ||
+                                entry->retiring || entry->retired ||
                                 !owner->accepting.load(std::memory_order_acquire)) {
                                 break;
                             }
@@ -1802,8 +1802,9 @@ Result<void> TaskService::apply_retention(data::DataCatalog& catalog) {
             {
                 std::lock_guard<std::mutex> lock(entry->control_mutex);
                 if (!entry->config || entry->config_authority != task::ConfigAuthority::Known ||
-                    entry->configuring || entry->resetting || entry->retiring || entry->retired ||
-                    !entry->retention_baseline_verified || entry->maintenance_active) {
+                    entry->configuring || entry->data_mutation_active || entry->retiring ||
+                    entry->retired || !entry->retention_baseline_verified ||
+                    entry->maintenance_active) {
                     continue;
                 }
                 job->config = entry->config;

@@ -1,5 +1,6 @@
 #include <type_traits>
 #include <chrono>
+#include <utility>
 
 #include <rodaq/daq/runtime.hpp>
 #include <rodaq/logging.hpp>
@@ -29,8 +30,33 @@ static_assert(HasPublicOpen<rodaq::DaqRuntime>::value);
 
 // Retain a link relocation for the new public service method in an external consumer.
 auto active_document_method = &rodaq::TaskService::get_active_config_document;
+auto delete_data_method = &rodaq::TaskService::delete_data;
 
 int main() {
+    rodaq::DataQuery query;
+    const auto task = rodaq::parse_task_id("01234567-89ab-4cde-8fab-0123456789ab").value();
+    const rodaq::DataWallRange wall{rodaq::WallTime{}, rodaq::WallTime{}};
+    if (!query.set_task_id(task).ok() || !query.set_pipeline_id(3).ok() ||
+        !query.set_format("fake").ok() || !query.set_recording_range({1, 2}).ok() ||
+        !query.set_receive_wall_time_range(wall).ok() || !query.set_committed_at(wall).ok() ||
+        !query.task_id() || !query.pipeline_id() || !query.format() || !query.recording_range() ||
+        !query.receive_wall_time_range() || !query.committed_at() ||
+        delete_data_method == nullptr) {
+        return 1;
+    }
+    rodaq::DataQuery moved(std::move(query));
+    query = std::move(moved);
+    query.clear_task_id();
+    query.clear_pipeline_id();
+    query.clear_format();
+    query.clear_recording_range();
+    query.clear_receive_wall_time_range();
+    query.clear_committed_at();
+    if (query.task_id() || query.pipeline_id() || query.format() || query.recording_range() ||
+        query.receive_wall_time_range() || query.committed_at()) {
+        return 1;
+    }
+
     const auto duration = rodaq::LimitTargets::duration(std::chrono::milliseconds{9223372036854LL});
     const auto bytes = rodaq::LimitTargets::physical_bytes(9007199254740991ULL);
     const auto both = rodaq::LimitTargets::both(std::chrono::milliseconds{100}, 128);

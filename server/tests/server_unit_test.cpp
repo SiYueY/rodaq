@@ -760,3 +760,15 @@ TEST(RuntimeDtoTest, DomainStatesKeepNullableWireAndKnownZeroObjects) {
 }
 
 }  // namespace
+
+TEST(ServerOperationData, DeleteTargetHasTypedProjectionWithoutChangingRequestAdmission) {
+    const auto task = rodaq::parse_task_id("01234567-89ab-4cde-8fab-0123456789ab").value();
+    rodaq::OperationSnapshot operation;
+    operation.kind = rodaq::OperationKind::DeleteData;
+    operation.delete_target = {17};
+    const auto projected = rodaq::server::serialize_operation(task, operation);
+    EXPECT_EQ(projected.at("kind"), "delete_data");
+    EXPECT_EQ(projected.at("data_id"), "d.17");
+    operation.kind = rodaq::OperationKind::Stop;
+    EXPECT_FALSE(rodaq::server::serialize_operation(task, operation).contains("data_id"));
+}

@@ -26,6 +26,7 @@ struct RequestSignature {
     ControlPrecondition precondition;
     std::optional<TaskConfig> config;
     std::optional<BoundaryRequest> boundary{};
+    DataId data_id{};
 
     bool matches(const RequestSignature& other) const noexcept;
 };

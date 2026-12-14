@@ -139,6 +139,12 @@ Result<void> execute_delete_impl(
     } flight{state, at, entry, is_user_request, renamed, cleared, failure};
     const auto failed = [&](Status status) -> Result<void> {
         failure = status.code();
+        if (is_user_request) {
+            return Status(
+                status.code(),
+                std::string(renamed ? "cleanup pending: " : "target retained/rejected: ") +
+                    std::string(status.message()));
+        }
         return status;
     };
 
@@ -207,7 +213,7 @@ Result<void> execute_delete_impl(
                     state->corrupt(id.value);
                     return failed(Status(StatusCode::DataLoss, "Data disappeared before deletion"));
                 }
-                return failed(Status(StatusCode::Unavailable, "Data rename failed; retry pending"));
+                return failed(Status(StatusCode::Unavailable, "Data rename failed"));
             }
             renamed = true;
             {

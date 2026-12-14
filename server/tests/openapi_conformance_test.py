@@ -58,7 +58,7 @@ CLOSED_ENUMS = {
         "protected",
         "failed",
     ],
-    "OperationKind": ["configure", "start", "pause", "resume", "stop", "reset", "retire", "trigger_boundary"],
+    "OperationKind": ["configure", "start", "pause", "resume", "stop", "reset", "retire", "trigger_boundary", "delete_data"],
     "OperationState": [
         "accepted",
         "in_progress",
@@ -137,6 +137,11 @@ def main() -> int:
         assert schemas[name].get("enum") == expected_values, (
             f"enum mismatch for {name}: {schemas[name].get('enum')} != {expected_values}"
         )
+    # D4 Task operations project DeleteData without introducing the E11 HTTP mutation route.
+    assert schemas["OperationRequest"]["properties"]["kind"]["enum"] == [
+        "start", "pause", "resume", "stop", "reset", "retire"
+    ]
+    assert schemas["OperationData"]["properties"]["data_id"]["pattern"] == r"^d\.[1-9][0-9]*$"
     assert schemas["DecimalString"]["type"] == "string"
     assert schemas["FreshnessData"]["required"] == ["state", "age_ms"]
     assert "recovery" not in schemas["SystemData"]["properties"]

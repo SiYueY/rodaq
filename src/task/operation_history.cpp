@@ -20,7 +20,7 @@ bool is_terminal(OperationState state) noexcept {
 }
 
 bool RequestSignature::matches(const RequestSignature& other) const noexcept {
-    if (kind != other.kind ||
+    if (kind != other.kind || (kind == OperationKind::DeleteData && !(data_id == other.data_id)) ||
         precondition.has_expected_control_generation !=
             other.precondition.has_expected_control_generation ||
         (precondition.has_expected_control_generation &&

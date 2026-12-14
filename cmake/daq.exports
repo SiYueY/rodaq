@@ -71,5 +71,27 @@
     _ZNK5rodaq20CurrentSegmentOutput5stateEv; # rodaq::CurrentSegmentOutput::state() const
     _ZNK5rodaq9RateFacts10per_secondEv; # rodaq::RateFacts::per_second() const
     _ZNK5rodaq9RateFacts5stateEv; # rodaq::RateFacts::state() const
+    _ZN5rodaq9DataQuery10set_formatENSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE; # rodaq::DataQuery::set_format(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >)
+    _ZN5rodaq9DataQuery11set_task_idENS_6TaskIdE; # rodaq::DataQuery::set_task_id(rodaq::TaskId)
+    _ZN5rodaq9DataQuery12clear_formatEv; # rodaq::DataQuery::clear_format()
+    _ZN5rodaq9DataQuery13clear_task_idEv; # rodaq::DataQuery::clear_task_id()
+    _ZN5rodaq9DataQuery15set_pipeline_idEm; # rodaq::DataQuery::set_pipeline_id(unsigned long)
+    _ZN5rodaq9DataQuery16set_committed_atENS_13DataWallRangeE; # rodaq::DataQuery::set_committed_at(rodaq::DataWallRange)
+    _ZN5rodaq9DataQuery17clear_pipeline_idEv; # rodaq::DataQuery::clear_pipeline_id()
+    _ZN5rodaq9DataQuery18clear_committed_atEv; # rodaq::DataQuery::clear_committed_at()
+    _ZN5rodaq9DataQuery19set_recording_rangeENS_14RecordingRangeE; # rodaq::DataQuery::set_recording_range(rodaq::RecordingRange)
+    _ZN5rodaq9DataQuery21clear_recording_rangeEv; # rodaq::DataQuery::clear_recording_range()
+    _ZN5rodaq9DataQuery27set_receive_wall_time_rangeENS_13DataWallRangeE; # rodaq::DataQuery::set_receive_wall_time_range(rodaq::DataWallRange)
+    _ZN5rodaq9DataQuery29clear_receive_wall_time_rangeEv; # rodaq::DataQuery::clear_receive_wall_time_range()
+    _ZNK5rodaq9DataQuery11pipeline_idEv; # rodaq::DataQuery::pipeline_id() const
+    _ZNK5rodaq9DataQuery12committed_atEv; # rodaq::DataQuery::committed_at() const
+    _ZNK5rodaq9DataQuery15recording_rangeEv; # rodaq::DataQuery::recording_range() const
+    _ZNK5rodaq9DataQuery23receive_wall_time_rangeEv; # rodaq::DataQuery::receive_wall_time_range() const
+    _ZNK5rodaq9DataQuery6formatB5cxx11Ev; # rodaq::DataQuery::format[abi:cxx11]() const
+    _ZNK5rodaq9DataQuery7task_idEv; # rodaq::DataQuery::task_id() const
+    _ZN5rodaq9DataQueryC1EOS0_; # rodaq::DataQuery::DataQuery(rodaq::DataQuery&&)
+    _ZN5rodaq9DataQueryC2EOS0_; # rodaq::DataQuery::DataQuery(rodaq::DataQuery&&)
+    _ZN5rodaq9DataQueryaSEOS0_; # rodaq::DataQuery::operator=(rodaq::DataQuery&&)
+    _ZN5rodaq11TaskService11delete_dataENS_6TaskIdENS_6DataIdERKNS_15RequestIdentityERKNS_19ControlPreconditionE; # rodaq::TaskService::delete_data(rodaq::TaskId, rodaq::DataId, rodaq::RequestIdentity const&, rodaq::ControlPrecondition const&)
   local: *;
 };

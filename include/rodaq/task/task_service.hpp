@@ -72,6 +72,9 @@ public:
         const ControlPrecondition& precondition);
     RODAQ_API Result<OperationId> start(
         TaskId task_id, const RequestIdentity& request, const ControlPrecondition& precondition);
+    RODAQ_API Result<OperationId> delete_data(
+        TaskId task_id, DataId data_id, const RequestIdentity& request,
+        const ControlPrecondition& precondition);
     RODAQ_API Result<OperationId> pause(
         TaskId task_id, const RequestIdentity& request, const ControlPrecondition& precondition);
     RODAQ_API Result<OperationId> resume(

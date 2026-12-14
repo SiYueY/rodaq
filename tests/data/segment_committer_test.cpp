@@ -21,6 +21,8 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <fcntl.h>
+#include <sys/mount.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #include <memory>
@@ -86,6 +88,16 @@ protected:
 
     void TearDown() override {
         volume_.reset();
+        if (const auto* archive = std::getenv("RODAQ_D4_ARTIFACT_ROOT")) {
+            const auto* info = testing::UnitTest::GetInstance()->current_test_info();
+            auto name = std::string(info->test_suite_name()) + "_" + info->name();
+            std::replace(name.begin(), name.end(), '/', '_');
+            const auto destination = fs::path(archive) / name;
+            fs::create_directories(destination);
+            fs::copy(
+                root_, destination / "fixture",
+                fs::copy_options::recursive | fs::copy_options::copy_symlinks);
+        }
         std::error_code ignored;
         fs::remove_all(root_, ignored);
     }
@@ -98,16 +110,17 @@ protected:
             return files.status();
         }
         manifest_.files = files.value()->evidence();
-        auto capacity = volume_capacity_->reserve(8195, 100);
+        auto capacity = volume_capacity_->reserve(8192 + seal_.total_physical_bytes, 100);
         if (!capacity.ok()) {
             return capacity.status();
         }
         capacity.value().mark_effects_possible();
-        auto usage = capacity.value().record_usage(3, 8192);
+        auto usage = capacity.value().record_usage(seal_.total_physical_bytes, 8192);
         if (!usage.ok()) {
             return usage.status();
         }
-        data::CommitReservation reservation{std::move(capacity.value()), 3};
+        data::CommitReservation reservation{
+            std::move(capacity.value()), seal_.total_physical_bytes};
         return data::SegmentCommitter::create(
             files.value(), manifest_, {}, reservation, durability);
     }
@@ -952,7 +965,9 @@ TEST_F(SegmentCommitterTest, CrashBeforeRenameLeavesOnlyStagingForRecovery) {
     }
     int status = 0;
     ASSERT_EQ(waitpid(child, &status, 0), child);
-    ASSERT_TRUE(WIFSIGNALED(status));
+    ASSERT_TRUE(WIFSIGNALED(status))
+        << "child status=" << status
+        << " error=" << persistence::read_file(root_, "child-error", 4096).value();
     ASSERT_EQ(WTERMSIG(status), SIGKILL);
     EXPECT_TRUE(fs::exists(staging_));
     EXPECT_FALSE(fs::exists(final_dir()));
@@ -990,7 +1005,9 @@ TEST_F(SegmentCommitterTest, CrashAfterRenameRecoversActualFinalTree) {
     }
     int status = 0;
     ASSERT_EQ(waitpid(child, &status, 0), child);
-    ASSERT_TRUE(WIFSIGNALED(status));
+    ASSERT_TRUE(WIFSIGNALED(status))
+        << "child status=" << status
+        << " error=" << persistence::read_file(root_, "child-error", 4096).value();
     ASSERT_EQ(WTERMSIG(status), SIGKILL);
     EXPECT_FALSE(fs::exists(staging_));
     ASSERT_TRUE(fs::exists(final_dir() / "manifest.json"));
@@ -1119,4 +1136,413 @@ TEST_F(SegmentCommitterTest, PipelineRetentionCannotSelectOtherScopesOrTouchingB
     EXPECT_EQ(cat->recording_end(task, 3).value(), 5000000U);
 }
 
+}  // namespace
+
+TEST(DataQueryTest, FiltersAreAtomicIndependentAndMoveLeavesValidEmptySource) {
+    rodaq::DataQuery query;
+    const auto task = rodaq::test::manifest_identity().task_id;
+    EXPECT_EQ(query.task_id(), nullptr);
+    EXPECT_FALSE(query.set_task_id({}).ok());
+    EXPECT_EQ(query.task_id(), nullptr);
+    ASSERT_TRUE(query.set_task_id(task).ok());
+    ASSERT_TRUE(query.set_pipeline_id(3).ok());
+    ASSERT_TRUE(query.set_format("fake").ok());
+    ASSERT_TRUE(query.set_recording_range({2, 8}).ok());
+    const rodaq::DataWallRange wall{rodaq::WallTime{2ns}, rodaq::WallTime{8ns}};
+    ASSERT_TRUE(query.set_receive_wall_time_range(wall).ok());
+    ASSERT_TRUE(query.set_committed_at(wall).ok());
+    EXPECT_FALSE(query.set_pipeline_id(0).ok());
+    EXPECT_FALSE(query.set_format("").ok());
+    EXPECT_FALSE(query.set_recording_range({9, 2}).ok());
+    EXPECT_FALSE(query.set_committed_at({wall.end, wall.begin}).ok());
+    EXPECT_EQ(*query.pipeline_id(), 3U);
+    EXPECT_EQ(*query.format(), "fake");
+    EXPECT_EQ(query.recording_range()->begin_ns, 2U);
+    EXPECT_EQ(query.committed_at()->begin, wall.begin);
+    auto copy = query;
+    query.clear_task_id();
+    query.clear_format();
+    query.clear_committed_at();
+    EXPECT_EQ(query.task_id(), nullptr);
+    EXPECT_EQ(query.format(), nullptr);
+    EXPECT_EQ(query.committed_at(), nullptr);
+    EXPECT_EQ(*copy.task_id(), task);
+    rodaq::DataQuery moved = std::move(copy);
+    EXPECT_EQ(*moved.format(), "fake");
+    EXPECT_EQ(*moved.task_id(), task);
+    EXPECT_EQ(copy.format(), nullptr);
+    EXPECT_EQ(copy.task_id(), nullptr);
+    copy = std::move(moved);
+    EXPECT_EQ(*copy.pipeline_id(), 3U);
+    EXPECT_EQ(moved.pipeline_id(), nullptr);
+    copy.clear_pipeline_id();
+    copy.clear_recording_range();
+    copy.clear_receive_wall_time_range();
+    EXPECT_EQ(copy.pipeline_id(), nullptr);
+    EXPECT_EQ(copy.recording_range(), nullptr);
+    EXPECT_EQ(copy.receive_wall_time_range(), nullptr);
+}
+
+TEST_F(SegmentCommitterTest, ProjectionAllocationFailurePreservesRealFinalAndOriginalData) {
+    bool armed = false;
+    data::CatalogOptions options;
+    options.volume = volume_;
+    options.capacity = volume_capacity_;
+    options.before_projection = [&] {
+        if (armed) {
+            EXPECT_TRUE(fs::exists(volume_->data_directory() / "8/manifest.json"));
+            throw std::bad_alloc{};
+        }
+    };
+    auto cat = data::DataCatalog::create(options).value();
+    auto first = handoff();
+    ASSERT_TRUE(first.ok());
+    ASSERT_TRUE(cat->commit(std::move(first.value())).ok());
+    const auto old = persistence::read_file(final_dir(), "manifest.json", 8192).value();
+    auto directory = volume_->create_staging(8);
+    ASSERT_TRUE(directory.ok());
+    std::ofstream(directory.value() / "data.mcap", std::ios::binary) << "abc";
+    manifest_.identity.segment_id = 8;
+    auto second = handoff();
+    ASSERT_TRUE(second.ok());
+    armed = true;
+    EXPECT_EQ(
+        cat->commit(std::move(second.value())).status().code(), StatusCode::ResourceExhausted);
+    ASSERT_TRUE(fs::exists(volume_->data_directory() / "8/manifest.json"));
+    EXPECT_EQ(persistence::read_file(final_dir(), "manifest.json", 8192).value(), old);
+    EXPECT_TRUE(cat->get({7}).ok());
+    EXPECT_FALSE(cat->get({8}).ok());
+    EXPECT_EQ(volume_capacity_->snapshot().segment_slots, 1U);
+    EXPECT_EQ(volume_capacity_->snapshot().commit_slots, 1U);
+    EXPECT_GT(volume_capacity_->snapshot().actual_bytes, 6U);
+    auto fresh_capacity = std::make_shared<data::VolumeCapacity>(
+        data::VolumeCapacity::create({1000000, 1000000, 0, 100, 16, 16, 32}).value());
+    data::CatalogOptions recovered_options;
+    recovered_options.volume = volume_;
+    recovered_options.capacity = fresh_capacity;
+    auto recovered = data::DataCatalog::create(recovered_options).value();
+    ASSERT_TRUE(recovered->startup_scan().ok());
+    EXPECT_EQ(recovered->snapshot().visible, 2U);
+    EXPECT_TRUE(recovered->get({8}).ok());
+    EXPECT_EQ(fresh_capacity->snapshot().segment_slots, 0U);
+    EXPECT_EQ(fresh_capacity->snapshot().commit_slots, 0U);
+    EXPECT_EQ(persistence::read_file(final_dir(), "manifest.json", 8192).value(), old);
+}
+
+TEST_F(SegmentCommitterTest, QueryMaskAndCursorUseOnlyEnabledFiltersAndClosedIntervals) {
+    // Construct actual final Manifests with externally fixed publication times.
+    std::vector<data::DataCharge> charges;
+    for (const auto id : {7U, 8U, 9U}) {
+        if (id != 7) {
+            auto directory = volume_->create_staging(id).value();
+            std::ofstream(directory / "data.mcap", std::ios::binary) << "abc";
+        }
+        manifest_.identity.segment_id = id;
+        manifest_.identity.committed_at =
+            rodaq::WallTime{std::chrono::nanoseconds{id == 9 ? 300 : 200}};
+        auto sealed = data::SealedFiles::open(volume_, id, seal_, envelope_, 8192);
+        ASSERT_TRUE(sealed.ok());
+        manifest_.files = sealed.value()->evidence();
+        auto reserved = volume_capacity_->reserve(8195, 100).value();
+        reserved.mark_effects_possible();
+        data::CommitReservation reservation{std::move(reserved), 3};
+        auto committer = data::SegmentCommitter::create(sealed.value(), manifest_, {}, reservation);
+        ASSERT_TRUE(committer.ok());
+        ASSERT_TRUE(committer.value()->commit().ok());
+        auto charge = committer.value()->take_committed_charge();
+        ASSERT_TRUE(charge.ok());
+        charges.push_back(std::move(charge.value()));
+    }
+    auto fresh_capacity = std::make_shared<data::VolumeCapacity>(
+        data::VolumeCapacity::create({1000000, 1000000, 0, 100, 16, 16, 32}).value());
+    data::CatalogOptions options;
+    options.volume = volume_;
+    options.capacity = fresh_capacity;
+    auto cat = data::DataCatalog::create(options).value();
+    ASSERT_TRUE(cat->startup_scan().ok());
+    rodaq::DataQuery query;
+    query.limit = 1;
+    ASSERT_TRUE(query.set_task_id(manifest_.identity.task_id).ok());
+    auto first = cat->query(query);
+    ASSERT_TRUE(first.ok());
+    ASSERT_EQ(first.value().items.size(), 1U);
+    EXPECT_EQ(first.value().items[0].data_id.value, 9U);
+    // Independent Python hashlib oracle for the frozen aq1 filter encoding.
+    EXPECT_EQ(
+        first.value().next_cursor,
+        "aq1:ed5317e54cc710f339d6b0be433a5f3e4773deae069bbb00b83bd1851293cc6a:300:9");
+    auto next = query;
+    next.cursor = first.value().next_cursor;
+    ASSERT_TRUE(next.set_format("disabled-payload-must-not-change-cursor").ok());
+    next.clear_format();
+    auto second = cat->query(next);
+    ASSERT_TRUE(second.ok());
+    ASSERT_EQ(second.value().items.size(), 1U);
+    EXPECT_EQ(second.value().items[0].data_id.value, 7U);
+    next.cursor = second.value().next_cursor;
+    EXPECT_EQ(cat->query(next).value().items[0].data_id.value, 8U);
+    ASSERT_TRUE(next.set_pipeline_id(99).ok());
+    EXPECT_EQ(cat->query(next).status().code(), StatusCode::InvalidArgument);
+    query.cursor.clear();
+    query.limit = 100;
+    ASSERT_TRUE(query.set_recording_range({1190, 1190}).ok());
+    EXPECT_EQ(cat->query(query).value().items.size(), 3U);
+    query.clear_task_id();
+    EXPECT_EQ(cat->query(query).status().code(), StatusCode::InvalidArgument);
+}
+
+class CommitCrashPhaseTest
+: public SegmentCommitterTest,
+  public testing::WithParamInterface<std::tuple<persistence::FileStep, unsigned, bool>> {};
+
+TEST_P(CommitCrashPhaseTest, KilledProcessReopensVolumeAndReconcilesOnlyActualFinalTree) {
+    const auto [target, occurrence, published] = GetParam();
+    fs::remove(staging_ / "data.mcap");
+    fs::create_directories(staging_ / "data");
+    fs::create_directories(staging_ / "meta");
+    std::ofstream(staging_ / "data/part.bin", std::ios::binary) << "abc";
+    std::ofstream(staging_ / "meta/info.json", std::ios::binary) << "{}";
+    seal_.files = {{"data/part.bin", 3}, {"meta/info.json", 2}};
+    seal_.total_physical_bytes = 5;
+    envelope_.max_files = 2;
+    envelope_.max_dirs = 2;
+    envelope_.max_tree_depth = 2;
+    envelope_.max_relative_path_bytes = 64;
+    envelope_.max_total_path_bytes = 128;
+    const auto volume_path = root_ / "volume";
+    const auto volume_id = volume_->identity();
+    int start_pipe[2];
+    ASSERT_EQ(pipe(start_pipe), 0);
+    const auto child = fork();
+    ASSERT_GE(child, 0);
+    if (child == 0) {
+        close(start_pipe[1]);
+        char token = 0;
+        if (read(start_pipe[0], &token, 1) != 1) {
+            _exit(20);
+        }
+        close(start_pipe[0]);
+        volume_.reset();
+        auto owned =
+            data::ManagedVolume::open(volume_path, data::VolumeOpenMode::Existing, volume_id);
+        if (!owned.ok()) {
+            std::ofstream(root_ / "child-error")
+                << "volume code=" << static_cast<int>(owned.status().code()) << " "
+                << owned.status().message();
+            _exit(21);
+        }
+        volume_ = std::move(owned.value());
+        unsigned matches = 0;
+        auto prepared = prepare(
+            [&](persistence::FileStep step) {
+                std::ofstream(root_ / "native-phases", std::ios::app)
+                    << static_cast<unsigned>(step) << "\n";
+                if (step == target && ++matches == occurrence) {
+                    raise(SIGKILL);
+                }
+                return 0;
+            },
+            rodaq::DurabilityProfile::PowerLossHardened);
+        if (prepared.ok()) {
+            auto result = prepared.value()->commit();
+            std::ofstream(root_ / "child-error") << "commit: " << result.status().message();
+        } else {
+            std::ofstream(root_ / "child-error") << "prepare: " << prepared.status().message();
+        }
+        _exit(19);
+    }
+    // The killed writer must release the last old process FD/lock. Recovery
+    // opens a fresh Volume identity/lock, not only a fresh in-memory index.
+    close(start_pipe[0]);
+    volume_.reset();
+    const char token = '1';
+    ASSERT_EQ(write(start_pipe[1], &token, 1), 1);
+    close(start_pipe[1]);
+    int status = 0;
+    ASSERT_EQ(waitpid(child, &status, 0), child);
+    ASSERT_TRUE(WIFSIGNALED(status))
+        << "child status=" << status
+        << " error=" << persistence::read_file(root_, "child-error", 4096).value();
+    ASSERT_EQ(WTERMSIG(status), SIGKILL);
+    EXPECT_EQ(fs::exists(volume_path / ".rodaq/data/7/manifest.json"), published);
+    fs::copy(
+        volume_path / ".rodaq/data", root_ / "before-recovery",
+        fs::copy_options::recursive | fs::copy_options::copy_symlinks);
+    auto reopened =
+        data::ManagedVolume::open(volume_path, data::VolumeOpenMode::Existing, volume_id);
+    ASSERT_TRUE(reopened.ok());
+    volume_ = std::move(reopened.value());
+    EXPECT_EQ(volume_->identity(), volume_id);
+    auto fresh = std::make_shared<data::VolumeCapacity>(
+        data::VolumeCapacity::create({1000000, 1000000, 0, 100, 16, 16, 32}).value());
+    data::CatalogOptions options;
+    options.volume = volume_;
+    options.capacity = fresh;
+    auto recovered = data::DataCatalog::create(options).value();
+    auto scan = recovered->startup_scan();
+    ASSERT_TRUE(scan.ok());
+    EXPECT_EQ(recovered->snapshot().visible, published ? 1U : 0U);
+    EXPECT_EQ(fresh->snapshot().segment_slots, 0U);
+    EXPECT_EQ(fresh->snapshot().commit_slots, 0U);
+    EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.tmp"));
+    if (published) {
+        EXPECT_EQ(persistence::read_file(final_dir() / "data", "part.bin", 16).value(), "abc");
+        EXPECT_EQ(persistence::read_file(final_dir() / "meta", "info.json", 16).value(), "{}");
+        auto tree = recovered->acquire_tree({7});
+        ASSERT_TRUE(tree.ok());
+        EXPECT_EQ(tree.value().files().size(), 2U);
+        EXPECT_GT(fresh->snapshot().actual_bytes, 5U);
+    } else {
+        EXPECT_EQ(fresh->snapshot().actual_bytes, 0U);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    NativeDurability, CommitCrashPhaseTest,
+    testing::Values(
+        std::make_tuple(persistence::FileStep::OpenDirectory, 1U, false),
+        std::make_tuple(persistence::FileStep::CreateTemporary, 1U, false),
+        std::make_tuple(persistence::FileStep::WriteTemporary, 1U, false),
+        std::make_tuple(persistence::FileStep::SyncFile, 1U, false),
+        std::make_tuple(persistence::FileStep::Publish, 1U, false),
+        std::make_tuple(persistence::FileStep::SyncDirectory, 1U, false),
+        std::make_tuple(persistence::FileStep::SyncFile, 2U, false),
+        std::make_tuple(persistence::FileStep::SyncFile, 3U, false),
+        std::make_tuple(persistence::FileStep::SyncDirectory, 2U, false),
+        std::make_tuple(persistence::FileStep::SyncDirectory, 3U, false),
+        std::make_tuple(persistence::FileStep::SyncFile, 4U, false),
+        std::make_tuple(persistence::FileStep::SyncDirectory, 4U, false),
+        std::make_tuple(persistence::FileStep::Publish, 2U, false),
+        std::make_tuple(persistence::FileStep::SyncDirectory, 5U, true)));
+
+namespace {
+TEST_F(SegmentCommitterTest, RealEnospcNeverPublishesAndCleanupReturnsActualResources) {
+    if (std::getenv("RODAQ_D4_ENOSPC_CHILD") == nullptr) {
+        const auto executable = fs::read_symlink("/proc/self/exe").string();
+        const auto child = fork();
+        ASSERT_GE(child, 0);
+        if (child == 0) {
+            setenv("RODAQ_D4_ENOSPC_CHILD", "1", 1);
+            unsetenv("RODAQ_D4_ARTIFACT_ROOT");
+            execlp(
+                "unshare", "unshare", "--user", "--map-root-user", "--mount", "--fork",
+                executable.c_str(),
+                "--gtest_filter=SegmentCommitterTest."
+                "RealEnospcNeverPublishesAndCleanupReturnsActualResources",
+                static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        int status = 0;
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+        return;
+    }
+    volume_.reset();
+    const auto path = root_ / "volume";
+    ASSERT_EQ(mount("tmpfs", path.c_str(), "tmpfs", 0, "size=1048576"), 0);
+    struct Unmount {
+        fs::path path;
+        ~Unmount() { umount2(path.c_str(), MNT_DETACH); }
+    } unmount{path};
+    auto opened = data::ManagedVolume::open(path, data::VolumeOpenMode::Initialize);
+    ASSERT_TRUE(opened.ok());
+    volume_ = std::move(opened.value());
+    manifest_.identity.volume_id = volume_->identity();
+    staging_ = volume_->create_staging(7).value();
+    std::ofstream(staging_ / "data.mcap", std::ios::binary) << "abc";
+    auto prepared = prepare();
+    ASSERT_TRUE(prepared.ok());
+    const auto filler = path / "bounded-filler";
+    const int fd = open(filler.c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    ASSERT_GE(fd, 0);
+    std::array<char, 4096> block{};
+    std::size_t written = 0;
+    ssize_t count = 0;
+    while ((count = write(fd, block.data(), block.size())) > 0) {
+        written += static_cast<std::size_t>(count);
+    }
+    const auto error = errno;
+    close(fd);
+    ASSERT_EQ(count, -1);
+    ASSERT_EQ(error, ENOSPC);
+    ASSERT_GT(written, 0U);
+    ASSERT_LE(written, 1048576U);
+    EXPECT_FALSE(prepared.value()->commit().ok());
+    EXPECT_FALSE(prepared.value()->rename_published());
+    EXPECT_FALSE(fs::exists(final_dir()));
+    EXPECT_EQ(persistence::read_file(staging_, "data.mcap", 16).value(), "abc");
+    EXPECT_GT(volume_capacity_->snapshot().actual_bytes, 0U);
+    EXPECT_EQ(volume_capacity_->snapshot().commit_slots, 1U);
+    fs::remove(filler);
+    fs::remove_all(staging_);
+    ASSERT_TRUE(prepared.value()->abort_after_cleanup().ok());
+    EXPECT_EQ(volume_capacity_->snapshot().actual_bytes, 0U);
+    EXPECT_EQ(volume_capacity_->snapshot().segment_slots, 0U);
+    EXPECT_EQ(volume_capacity_->snapshot().commit_slots, 0U);
+    prepared.value().reset();
+    volume_.reset();
+}
+
+}  // namespace
+
+namespace {
+TEST_F(SegmentCommitterTest, MaintenanceTimeoutAndCancelCannotReleaseActualReadOwner) {
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto entered_future = entered.get_future();
+    auto allow_return = release.get_future().share();
+    data::CatalogOptions options;
+    options.volume = volume_;
+    options.capacity = volume_capacity_;
+    options.read_faults = [&](data::ReadStep step) {
+        if (step == data::ReadStep::Reading) {
+            entered.set_value();
+            allow_return.wait();
+        }
+        return 0;
+    };
+    auto cat = data::DataCatalog::create(options).value();
+    ASSERT_TRUE(cat->commit(handoff().value()).ok());
+    auto tree = cat->acquire_tree({7});
+    ASSERT_TRUE(tree.ok());
+    auto child = tree.value().open_file({1});
+    ASSERT_TRUE(child.ok());
+    const auto charge = volume_capacity_->snapshot().actual_bytes;
+    const auto original = persistence::read_file(final_dir(), "data.mcap", 16).value();
+    std::array<std::byte, 3> bytes{};
+    auto reading = std::async(std::launch::async, [&] {
+        return child.value().read_at(0, {bytes.data(), bytes.size()});
+    });
+    const auto ready = entered_future.wait_for(2s) == std::future_status::ready;
+    if (ready) {
+        // Reset and Retention share this executor's lease barrier. The real FD
+        // read remains inside the latch beyond the delete observer's deadline.
+        auto removed = cat->delete_data({7}, std::chrono::steady_clock::now() + 40ms);
+        EXPECT_EQ(removed.status().code(), StatusCode::DeadlineExceeded);
+        tree.value().request_cancel();
+        tree = rodaq::Status(StatusCode::Unavailable, "close parent during native read");
+        EXPECT_EQ(cat->snapshot().read_leases, 1U);
+        EXPECT_EQ(cat->snapshot().reads_inflight, 1U);
+        EXPECT_EQ(volume_capacity_->snapshot().actual_bytes, charge);
+        EXPECT_EQ(persistence::read_file(final_dir(), "data.mcap", 16).value(), original);
+        EXPECT_FALSE(fs::exists(volume_->data_directory() / "7.deleting"));
+        EXPECT_EQ(
+            cat->delete_user_data(
+                   manifest_.identity.task_id, {7}, std::chrono::steady_clock::now() + 1s)
+                .status()
+                .code(),
+            StatusCode::Conflict);
+    }
+    release.set_value();
+    const auto result = reading.get();
+    ASSERT_TRUE(ready);
+    EXPECT_EQ(result.status().code(), StatusCode::InvalidState);
+    EXPECT_EQ(cat->snapshot().read_leases, 1U);
+    child = rodaq::Status(StatusCode::Unavailable, "close last actual owner");
+    EXPECT_EQ(cat->snapshot().read_leases, 0U);
+    ASSERT_TRUE(cat->delete_data({7}, std::chrono::steady_clock::now() + 1s).ok());
+    EXPECT_FALSE(fs::exists(final_dir()));
+    EXPECT_EQ(volume_capacity_->snapshot().actual_bytes, 0U);
+}
 }  // namespace

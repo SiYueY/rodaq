@@ -99,7 +99,6 @@ struct DataLeaseBacking {
     std::size_t slot{0};
     std::uint64_t generation{0};
     bool registered{false};
-    std::chrono::steady_clock::time_point deadline;
     std::atomic<bool> cancelled{false};
     std::atomic<std::uint32_t> open_files{0};
     ~DataLeaseBacking() noexcept;

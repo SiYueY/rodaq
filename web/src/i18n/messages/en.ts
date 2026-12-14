@@ -158,7 +158,7 @@ export default {
     stopped: 'Stopped', running: 'Running', paused: 'Paused', idle: 'Idle', preparing: 'Preparing',
     active: 'Active', degraded: 'Degraded', draining: 'Draining', protected: 'Protected', failed: 'Failed',
     configure: 'Configure', start: 'Start', pause: 'Pause', resume: 'Resume', stop: 'Stop',
-    reset: 'Reset', retire: 'Retire', trigger_boundary: 'Boundary', accepted: 'Accepted', in_progress: 'In progress',
+    reset: 'Reset', retire: 'Retire', trigger_boundary: 'Boundary', delete_data: 'Delete data', accepted: 'Accepted', in_progress: 'In progress',
     succeeded: 'Succeeded', partially_succeeded: 'Partially succeeded', superseded: 'Superseded',
     starting: 'Starting', ready: 'Ready', fresh: 'Fresh', stale: 'Stale', unknown: 'Unknown',
     normal: 'Normal', low: 'Low', critical: 'Critical', acquisition: 'Acquisition',
