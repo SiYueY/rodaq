@@ -48,8 +48,22 @@ struct TaskServiceContractAccess {
         return service.state_->options->execution->maintenance_lane;
     }
 
+    static std::shared_ptr<ExecutionLane> control_lane(TaskService& service) {
+        return service.state_->options->control_lane;
+    }
+
     static std::shared_ptr<ExecutionLane> cleanup_lane(TaskService& service) {
         return service.state_->options->execution->cleanup_lane;
+    }
+
+    static std::shared_ptr<task::TaskEntry> retained_entry(TaskService& service, TaskId id) {
+        return service.state_->find(id);
+    }
+
+    static bool configuring(TaskService& service, TaskId id) {
+        const auto entry = service.state_->find(id);
+        std::lock_guard<std::mutex> lock(entry->control_mutex);
+        return entry->configuring;
     }
 
     static bool rotation_settled(TaskService& service, TaskId id) {
@@ -4166,10 +4180,12 @@ protected:
     void start(
         std::string profile, unsigned count, bool automatic = false, std::string extra = {},
         unsigned hard_records = 1000, std::chrono::nanoseconds native_timeout = 2s,
-        std::function<int(data::DeleteStep)> delete_faults = {}) {
+        std::function<int(data::DeleteStep)> delete_faults = {},
+        rodaq::persistence::FileFaultHook task_file_faults = {}) {
         auto options = composition_options();
         options.settings.native_timeout = native_timeout;
         options.delete_faults = std::move(delete_faults);
+        options.task_file_faults = std::move(task_file_faults);
         capacity_ = options.capacity;
         options.settings.profiles[0].storage.max_segment_records = hard_records;
         options.settings.profiles[0].storage.max_batch_records = 1;
@@ -5116,6 +5132,12 @@ TEST_F(LifecycleProfileTest, DeleteTimeoutKeepsActualOwnerChargeAndFirstTerminal
     EXPECT_EQ(
         tasks().reset(task_, {"reset-while-delete-owner-alive"}, {}).status().code(),
         StatusCode::Conflict);
+    EXPECT_EQ(
+        tasks().retire(task_, {"retire-while-delete-owner-alive"}, {}).status().code(),
+        StatusCode::Conflict);
+    EXPECT_EQ(
+        tasks().delete_data(task_, id, {"second-while-delete-owner-alive"}, {}).status().code(),
+        StatusCode::InvalidState);
     released.store(true);
     ASSERT_TRUE(wait_until([&] { return capacity_->snapshot().actual_bytes == 0; }));
     const auto after = tasks().get_operation(task_, remove.value()).value();
@@ -5124,6 +5146,17 @@ TEST_F(LifecycleProfileTest, DeleteTimeoutKeepsActualOwnerChargeAndFirstTerminal
     EXPECT_EQ(tasks().get_task(task_).value().control_generation, later_generation);
     EXPECT_EQ(tasks().get_task(task_).value().current_operation->operation_id, remove.value());
     EXPECT_FALSE(fs::exists(volume_->data_directory() / (std::to_string(id.value) + ".deleting")));
+    ASSERT_TRUE(rodaq::TaskServiceContractAccess::cleanup_lane(tasks())
+                    ->wait_idle(std::chrono::steady_clock::now() + 2s)
+                    .ok());
+    auto next_config = config;
+    next_config.name = "configured-after-late-delete-return";
+    ASSERT_TRUE(tasks().configure(task_, next_config, {"configure-after-return"}, {}).ok());
+    const auto historical = tasks().get_operation(task_, remove.value()).value();
+    EXPECT_EQ(historical.state, timed_out.state);
+    EXPECT_EQ(historical.status_code, timed_out.status_code);
+    EXPECT_EQ(historical.terminal_at, timed_out.terminal_at);
+    EXPECT_EQ(tasks().delete_data(task_, id, {"late-delete"}, {}).value(), remove.value());
 }
 
 TEST_F(LifecycleProfileTest, DeletePreRenameFailureRetainsTargetWithoutAutomaticRetry) {
@@ -5239,4 +5272,458 @@ TEST_F(LifecycleProfileTest, DeleteAuthorizationRejectsRunningStaleAndForeignTar
     EXPECT_EQ(read_file_bytes(directory / "records.fake"), original);
     EXPECT_EQ(capacity_->snapshot().actual_bytes, charged);
     EXPECT_TRUE(composition_->data().get_data(id).ok());
+}
+
+TEST_F(LifecycleProfileTest, IndependentCompletedDeleteCannotBeSupersededByStart) {
+    start("raw", 4);
+    ASSERT_TRUE(composition_);
+    release(4);
+    auto stop = tasks().stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    ASSERT_EQ(terminal(stop.value()).state, rodaq::OperationState::Succeeded);
+    rodaq::DataQuery query;
+    ASSERT_TRUE(query.set_task_id(task_).ok());
+    const auto page = composition_->data().query_data(query).value();
+    ASSERT_EQ(page.items.size(), 1U);
+    const auto id = page.items[0].data_id;
+    const auto directory = volume_->data_directory() / std::to_string(id.value);
+    ASSERT_TRUE(fs::exists(directory / "records.fake"));
+    ASSERT_EQ(read_fake_records(directory / "records.fake").size(), 4U);
+    ASSERT_GT(capacity_->snapshot().actual_bytes, 0U);
+
+    auto control = rodaq::TaskServiceContractAccess::control_lane(tasks());
+    auto cleanup = rodaq::TaskServiceContractAccess::cleanup_lane(tasks());
+    std::promise<void> unblock;
+    const auto released = unblock.get_future().share();
+    struct ReleaseWorkers {
+        std::promise<void>& signal;
+        bool released{false};
+        ~ReleaseWorkers() {
+            if (!released) signal.set_value();
+        }
+    } guard{unblock};
+    for (std::size_t i = 0; i < control->snapshot().worker_count; ++i) {
+        auto blocker = std::make_shared<Blocker>();
+        blocker->release = released;
+        auto entered = blocker->entered.get_future();
+        ASSERT_TRUE(control->submit(blocker).ok());
+        ASSERT_EQ(entered.wait_for(1s), std::future_status::ready);
+    }
+    auto removed = tasks().delete_data(task_, id, {"delete"}, {});
+    ASSERT_TRUE(removed.ok());
+    ASSERT_TRUE(cleanup->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    ASSERT_FALSE(fs::exists(directory));
+    ASSERT_EQ(capacity_->snapshot().actual_bytes, 0U);
+    ASSERT_TRUE(composition_->data().query_data(query).value().items.empty());
+    const auto before = tasks().get_operation(task_, removed.value()).value();
+    auto next = tasks().start(task_, {"new-start"}, {});
+    // A completed physical deletion must not be classified as Superseded just
+    // because its observer was delayed. Either finish the result first, or
+    // reject the competing lifecycle until its control settlement.
+    if (next.ok()) {
+        EXPECT_EQ(before.state, rodaq::OperationState::Succeeded);
+    } else {
+        EXPECT_TRUE(
+            next.status().code() == StatusCode::Conflict ||
+            next.status().code() == StatusCode::InvalidState);
+    }
+    unblock.set_value();
+    guard.released = true;
+    ASSERT_TRUE(control->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    const auto after = tasks().get_operation(task_, removed.value()).value();
+    EXPECT_EQ(after.state, rodaq::OperationState::Succeeded);
+    EXPECT_EQ(after.status_code, StatusCode::Ok);
+    EXPECT_EQ(tasks().delete_data(task_, id, {"delete"}, {}).value(), removed.value());
+    if (next.ok()) {
+        auto stopped = tasks().stop(task_, {"stop-new"}, {});
+        ASSERT_TRUE(stopped.ok());
+        (void)terminal(stopped.value());
+    }
+}
+
+namespace {
+
+class DelayedDeleteSettlementTest
+: public LifecycleProfileTest,
+  public testing::WithParamInterface<std::tuple<unsigned, unsigned>> {};
+
+TEST_P(DelayedDeleteSettlementTest, ActualResultIsTerminalBeforeCompetingMutation) {
+    const auto [failure, mutation] = GetParam();
+    start("raw", 4, false, {}, 1000, 2s, [failure](data::DeleteStep step) {
+        if (failure == 1 && step == data::DeleteStep::RenameToDeleting) {
+            return EACCES;
+        }
+        return failure == 2 && step == data::DeleteStep::RemoveTree ? EIO : 0;
+    });
+    ASSERT_TRUE(composition_);
+    release(4);
+    auto stop = tasks().stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    ASSERT_EQ(terminal(stop.value()).state, rodaq::OperationState::Succeeded);
+    rodaq::DataQuery query;
+    ASSERT_TRUE(query.set_task_id(task_).ok());
+    const auto page = composition_->data().query_data(query).value();
+    ASSERT_EQ(page.items.size(), 1U);
+    const auto id = page.items[0].data_id;
+    const auto directory = volume_->data_directory() / std::to_string(id.value);
+    const auto deleting = volume_->data_directory() / (std::to_string(id.value) + ".deleting");
+    ASSERT_EQ(read_fake_records(directory / "records.fake").size(), 4U);
+    const auto original = read_file_bytes(directory / "records.fake");
+    const auto charge = capacity_->snapshot().actual_bytes;
+    ASSERT_GT(charge, 0U);
+    auto config = tasks().get_active_config(task_).value();
+    config.name = "after-actual-delete";
+    const auto generation = tasks().get_task(task_).value().control_generation;
+    const auto control = rodaq::TaskServiceContractAccess::control_lane(tasks());
+    const auto cleanup = rodaq::TaskServiceContractAccess::cleanup_lane(tasks());
+    std::promise<void> unblock;
+    const auto released = unblock.get_future().share();
+    struct ReleaseWorkers {
+        std::promise<void>& signal;
+        bool released{false};
+        ~ReleaseWorkers() {
+            if (!released) signal.set_value();
+        }
+    } guard{unblock};
+    for (std::size_t i = 0; i < control->snapshot().worker_count; ++i) {
+        auto blocker = std::make_shared<Blocker>();
+        blocker->release = released;
+        auto entered = blocker->entered.get_future();
+        ASSERT_TRUE(control->submit(blocker).ok());
+        ASSERT_EQ(entered.wait_for(1s), std::future_status::ready);
+    }
+    const auto removed = tasks().delete_data(task_, id, {"delete"}, {true, generation});
+    ASSERT_TRUE(removed.ok());
+    ASSERT_TRUE(cleanup->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    const auto expected =
+        failure == 0 ? rodaq::OperationState::Succeeded : rodaq::OperationState::Failed;
+    const auto before = tasks().get_operation(task_, removed.value()).value();
+    ASSERT_EQ(before.state, expected);
+    EXPECT_EQ(before.delete_target, id);
+    EXPECT_EQ(before.control_generation, generation + 1);
+    EXPECT_EQ(tasks().get_task(task_).value().current_operation->state, expected);
+    EXPECT_EQ(fs::exists(directory), failure == 1);
+    EXPECT_EQ(fs::exists(deleting), failure == 2);
+    EXPECT_EQ(composition_->data().get_data(id).ok(), failure == 1);
+    if (failure == 0) {
+        EXPECT_EQ(capacity_->snapshot().actual_bytes, 0U);
+    } else {
+        EXPECT_EQ(capacity_->snapshot().actual_bytes, charge);
+        EXPECT_EQ(
+            read_file_bytes((failure == 1 ? directory : deleting) / "records.fake"), original);
+    }
+    EXPECT_EQ(
+        tasks().delete_data(task_, id, {"delete"}, {true, generation}).value(), removed.value());
+    EXPECT_EQ(
+        tasks().delete_data(task_, {id.value + 1}, {"delete"}, {true, generation}).status().code(),
+        StatusCode::Conflict);
+
+    const auto original_entry = rodaq::TaskServiceContractAccess::retained_entry(tasks(), task_);
+    std::optional<std::future<rodaq::Result<rodaq::OperationId>>> configuring;
+    std::optional<rodaq::OperationId> stop_competing_start;
+    rodaq::Result<rodaq::OperationId> competing = rodaq::Status(StatusCode::Internal, "not run");
+    switch (mutation) {
+        case 0:
+            competing = tasks().start(task_, {"next"}, {});
+            if (competing.ok()) {
+                // This oracle covers control settlement, not successful native
+                // preparation under a still-failing deletion fault. Fence the
+                // new recording before unblocking its observer.
+                auto stopped = tasks().stop(task_, {"stop-new"}, {});
+                EXPECT_TRUE(stopped.ok());
+                if (stopped.ok()) stop_competing_start = stopped.value();
+            }
+            break;
+        case 1:
+            configuring.emplace(std::async(std::launch::async, [&] {
+                return tasks().configure(task_, config, {"next"}, {});
+            }));
+            EXPECT_TRUE(wait_until(
+                [&] { return rodaq::TaskServiceContractAccess::configuring(tasks(), task_); }));
+            break;
+        case 2:
+            competing = tasks().reset(task_, {"next"}, {});
+            break;
+        case 3:
+            competing = tasks().retire(task_, {"next"}, {});
+            break;
+        case 4:
+            competing = tasks().delete_data(task_, id, {"next"}, {});
+            break;
+    }
+    // Both the copied Configure history and lifecycle supersession must already
+    // see a terminal Delete, even while its original observer is still queued.
+    EXPECT_EQ(tasks().get_operation(task_, removed.value()).value().state, expected);
+    unblock.set_value();
+    guard.released = true;
+    if (configuring) {
+        competing = configuring->get();
+    }
+    ASSERT_TRUE(competing.ok()) << competing.status().message();
+    if (stop_competing_start) {
+        (void)terminal(*stop_competing_start);
+    }
+    ASSERT_TRUE(control->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    ASSERT_TRUE(cleanup->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    if (mutation == 3 && failure == 0) {
+        EXPECT_EQ(tasks().get_task(task_).status().code(), StatusCode::NotFound);
+        EXPECT_FALSE(fs::exists(root_ / "composed-state/tasks" / rodaq::to_string(task_)));
+    }
+    std::lock_guard<std::mutex> lock(original_entry->control_mutex);
+    const auto after =
+        original_entry->operations.get(removed.value(), rodaq::task::control_wall_now());
+    ASSERT_TRUE(after.ok());
+    EXPECT_EQ(after.value().state, before.state);
+    EXPECT_EQ(after.value().status_code, before.status_code);
+    EXPECT_EQ(after.value().terminal_at, before.terminal_at);
+    EXPECT_EQ(after.value().delete_target, id);
+    const auto history =
+        original_entry->operations.list(task_, {}, rodaq::task::control_wall_now());
+    ASSERT_TRUE(history.ok());
+    EXPECT_EQ(
+        std::count_if(
+            history.value().items.begin(), history.value().items.end(),
+            [&](const auto& op) {
+                return op.operation_id == removed.value() && op.state == expected;
+            }),
+        1);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    DelayedObserver, DelayedDeleteSettlementTest,
+    testing::Combine(testing::Values(0U, 1U, 2U), testing::Values(0U, 1U, 2U, 3U, 4U)));
+
+class DeleteConfigureHistoryTest : public LifecycleProfileTest,
+                                   public testing::WithParamInterface<bool> {};
+
+TEST_P(DeleteConfigureHistoryTest, CopiedHistoryPreservesActualTerminalAcrossPublication) {
+    const bool uncertain = GetParam();
+    std::atomic<bool> arm{false};
+    std::promise<void> persisted;
+    auto entered = persisted.get_future();
+    std::promise<void> release_store;
+    auto proceed = release_store.get_future().share();
+    struct ReleaseStore {
+        std::promise<void>& release;
+        bool done{false};
+        ~ReleaseStore() {
+            if (!done) release.set_value();
+        }
+    } store_guard{release_store};
+    unsigned syncs = 0;
+    start("raw", 4, false, {}, 1000, 2s, {}, [&](rodaq::persistence::FileStep step) {
+        if (arm.load() && step == rodaq::persistence::FileStep::SyncDirectory && ++syncs == 2) {
+            persisted.set_value();
+            proceed.wait();
+            return uncertain ? EIO : 0;
+        }
+        return 0;
+    });
+    ASSERT_TRUE(composition_);
+    release(4);
+    auto stopped = tasks().stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stopped.ok());
+    ASSERT_EQ(terminal(stopped.value()).state, rodaq::OperationState::Succeeded);
+    rodaq::DataQuery query;
+    ASSERT_TRUE(query.set_task_id(task_).ok());
+    const auto id = composition_->data().query_data(query).value().items[0].data_id;
+    const auto directory = volume_->data_directory() / std::to_string(id.value);
+    ASSERT_EQ(read_fake_records(directory / "records.fake").size(), 4U);
+    const auto control = rodaq::TaskServiceContractAccess::control_lane(tasks());
+    std::promise<void> release_control;
+    const auto allowed = release_control.get_future().share();
+    struct ReleaseControl {
+        std::promise<void>& release;
+        bool done{false};
+        ~ReleaseControl() {
+            if (!done) release.set_value();
+        }
+    } control_guard{release_control};
+    for (std::size_t i = 0; i < control->snapshot().worker_count; ++i) {
+        auto blocker = std::make_shared<Blocker>();
+        blocker->release = allowed;
+        auto ready = blocker->entered.get_future();
+        ASSERT_TRUE(control->submit(blocker).ok());
+        ASSERT_EQ(ready.wait_for(1s), std::future_status::ready);
+    }
+    auto removed = tasks().delete_data(task_, id, {"delete"}, {});
+    ASSERT_TRUE(removed.ok());
+    ASSERT_TRUE(rodaq::TaskServiceContractAccess::cleanup_lane(tasks())
+                    ->wait_idle(std::chrono::steady_clock::now() + 2s)
+                    .ok());
+    const auto actual = tasks().get_operation(task_, removed.value()).value();
+    ASSERT_EQ(actual.state, rodaq::OperationState::Succeeded);
+    EXPECT_FALSE(fs::exists(directory));
+    EXPECT_EQ(capacity_->snapshot().actual_bytes, 0U);
+    auto config = tasks().get_active_config(task_).value();
+    config.name = uncertain ? "uncertain-after-delete" : "durable-after-delete";
+    arm.store(true);
+    auto updating = std::async(
+        std::launch::async, [&] { return tasks().configure(task_, config, {"configure"}, {}); });
+    EXPECT_TRUE(
+        wait_until([&] { return rodaq::TaskServiceContractAccess::configuring(tasks(), task_); }));
+    EXPECT_EQ(tasks().get_operation(task_, removed.value()).value().state, actual.state);
+    release_control.set_value();
+    control_guard.done = true;
+    const bool reached = entered.wait_for(1s) == std::future_status::ready;
+    EXPECT_TRUE(reached);
+    const auto during = tasks().get_operation(task_, removed.value()).value();
+    EXPECT_EQ(during.state, actual.state);
+    EXPECT_EQ(during.terminal_at, actual.terminal_at);
+    release_store.set_value();
+    // Disarm the scope guard after the synchronous native publication is released.
+    store_guard.done = true;
+    auto applied = updating.get();
+    if (uncertain) {
+        EXPECT_EQ(applied.status().code(), StatusCode::Unavailable);
+    } else {
+        EXPECT_TRUE(applied.ok());
+    }
+    ASSERT_TRUE(control->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    const auto after = tasks().get_operation(task_, removed.value()).value();
+    EXPECT_EQ(after.state, actual.state);
+    EXPECT_EQ(after.terminal_at, actual.terminal_at);
+    EXPECT_EQ(after.status_code, StatusCode::Ok);
+    EXPECT_EQ(tasks().delete_data(task_, id, {"delete"}, {}).value(), removed.value());
+    const auto meta = root_ / "composed-state/tasks" / rodaq::to_string(task_) / "meta.json";
+    ASSERT_TRUE(fs::exists(meta));
+    const auto meta_bytes = read_file_bytes(meta);
+    const auto document = nlohmann::json::parse(meta_bytes);
+    const auto config_path = meta.parent_path() / "configs" /
+                             (document.at("active_config_version").get<std::string>() + ".json");
+    const auto persisted_config = nlohmann::json::parse(read_file_bytes(config_path));
+    EXPECT_EQ(persisted_config.at("name"), config.name);
+    if (uncertain) {
+        EXPECT_EQ(tasks().get_active_config(task_).status().code(), StatusCode::Unavailable);
+    } else {
+        EXPECT_EQ(tasks().get_active_config(task_).value().name, config.name);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Publication, DeleteConfigureHistoryTest, testing::Bool());
+
+}  // namespace
+
+TEST_F(LifecycleProfileTest, DeleteObserverAdmissionFailureKeepsOwnerAndTerminalUntilActualReturn) {
+    std::atomic<bool> entered_delete{false};
+    std::atomic<bool> release_delete{false};
+    struct ReleaseDelete {
+        std::atomic<bool>& release;
+        ~ReleaseDelete() { release.store(true); }
+    } native_guard{release_delete};
+    start("raw", 4, false, {}, 1000, 2s, [&](data::DeleteStep step) {
+        if (step == data::DeleteStep::RemoveTree) {
+            entered_delete.store(true);
+            while (!release_delete.load()) std::this_thread::sleep_for(1ms);
+        }
+        return 0;
+    });
+    ASSERT_TRUE(composition_);
+    release(4);
+    auto stopped = tasks().stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stopped.ok());
+    ASSERT_EQ(terminal(stopped.value()).state, rodaq::OperationState::Succeeded);
+    rodaq::DataQuery query;
+    ASSERT_TRUE(query.set_task_id(task_).ok());
+    const auto id = composition_->data().query_data(query).value().items[0].data_id;
+    const auto directory = volume_->data_directory() / std::to_string(id.value);
+    const auto deleting = volume_->data_directory() / (std::to_string(id.value) + ".deleting");
+    ASSERT_EQ(read_fake_records(directory / "records.fake").size(), 4U);
+    const auto original = read_file_bytes(directory / "records.fake");
+    const auto charge = capacity_->snapshot().actual_bytes;
+    const auto control = rodaq::TaskServiceContractAccess::control_lane(tasks());
+    std::promise<void> release_control;
+    const auto allowed = release_control.get_future().share();
+    struct ReleaseControl {
+        std::promise<void>& release;
+        bool done{false};
+        ~ReleaseControl() {
+            if (!done) release.set_value();
+        }
+    } guard{release_control};
+    for (std::size_t i = 0; i < control->snapshot().worker_count; ++i) {
+        auto blocker = std::make_shared<Blocker>();
+        blocker->release = allowed;
+        auto ready = blocker->entered.get_future();
+        ASSERT_TRUE(control->submit(blocker).ok());
+        ASSERT_EQ(ready.wait_for(1s), std::future_status::ready);
+    }
+    for (std::size_t i = 0; i < control->snapshot().capacity; ++i) {
+        auto blocker = std::make_shared<Blocker>();
+        blocker->release = allowed;
+        ASSERT_TRUE(control->submit(blocker).ok());
+    }
+    const auto removed = tasks().delete_data(task_, id, {"delete"}, {});
+    ASSERT_TRUE(removed.ok());
+    const auto failed = tasks().get_operation(task_, removed.value()).value();
+    EXPECT_EQ(failed.state, rodaq::OperationState::Failed);
+    EXPECT_EQ(failed.status_code, StatusCode::ResourceExhausted);
+    EXPECT_EQ(failed.failure_domain, rodaq::FailureDomain::TaskControl);
+    ASSERT_TRUE(wait_until([&] { return entered_delete.load(); }));
+    EXPECT_EQ(capacity_->snapshot().actual_bytes, charge);
+    EXPECT_FALSE(fs::exists(directory));
+    EXPECT_EQ(read_file_bytes(deleting / "records.fake"), original);
+    EXPECT_EQ(tasks().start(task_, {"start-busy"}, {}).status().code(), StatusCode::Conflict);
+    EXPECT_EQ(tasks().reset(task_, {"reset-busy"}, {}).status().code(), StatusCode::Conflict);
+    EXPECT_EQ(tasks().retire(task_, {"retire-busy"}, {}).status().code(), StatusCode::Conflict);
+    EXPECT_EQ(
+        tasks().delete_data(task_, id, {"second-busy"}, {}).status().code(),
+        StatusCode::InvalidState);
+    release_delete.store(true);
+    ASSERT_TRUE(rodaq::TaskServiceContractAccess::cleanup_lane(tasks())
+                    ->wait_idle(std::chrono::steady_clock::now() + 2s)
+                    .ok());
+    EXPECT_FALSE(fs::exists(deleting));
+    EXPECT_EQ(capacity_->snapshot().actual_bytes, 0U);
+    EXPECT_TRUE(composition_->data().query_data(query).value().items.empty());
+    EXPECT_EQ(
+        tasks().get_operation(task_, removed.value()).value().terminal_at, failed.terminal_at);
+    release_control.set_value();
+    guard.done = true;
+    ASSERT_TRUE(control->wait_idle(std::chrono::steady_clock::now() + 2s).ok());
+    auto config = tasks().get_active_config(task_).value();
+    config.name = "after-observer-admission-failure";
+    ASSERT_TRUE(tasks().configure(task_, config, {"configure"}, {}).ok());
+    const auto after = tasks().get_operation(task_, removed.value()).value();
+    EXPECT_EQ(after.state, failed.state);
+    EXPECT_EQ(after.status_code, failed.status_code);
+    EXPECT_EQ(after.terminal_at, failed.terminal_at);
+    EXPECT_EQ(tasks().delete_data(task_, id, {"delete"}, {}).value(), removed.value());
+}
+
+TEST_F(LifecycleProfileTest, RejectedDeleteDispatchSettlesBeforeReleasingMutationAuthority) {
+    start("raw", 4);
+    ASSERT_TRUE(composition_);
+    release(4);
+    auto stop = tasks().stop(task_, {"stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    ASSERT_EQ(terminal(stop.value()).state, rodaq::OperationState::Succeeded);
+    rodaq::DataQuery query;
+    ASSERT_TRUE(query.set_task_id(task_).ok());
+    const auto id = composition_->data().query_data(query).value().items[0].data_id;
+    const auto directory = volume_->data_directory() / std::to_string(id.value);
+    const auto original = read_file_bytes(directory / "records.fake");
+    ASSERT_EQ(read_fake_records(directory / "records.fake").size(), 4U);
+    const auto charge = capacity_->snapshot().actual_bytes;
+    ASSERT_TRUE(rodaq::TaskServiceContractAccess::cleanup_lane(tasks())
+                    ->shutdown(std::chrono::steady_clock::now() + 2s)
+                    .ok());
+    auto remove = tasks().delete_data(task_, id, {"delete-rejected"}, {});
+    ASSERT_TRUE(remove.ok());
+    const auto failed = tasks().get_operation(task_, remove.value()).value();
+    EXPECT_EQ(failed.state, rodaq::OperationState::Failed);
+    EXPECT_EQ(failed.status_code, StatusCode::InvalidState);
+    EXPECT_EQ(failed.failure_domain, rodaq::FailureDomain::TaskControl);
+    EXPECT_NE(failed.diagnostic.find("not dispatched; target retained"), std::string::npos);
+    EXPECT_EQ(tasks().get_task(task_).value().current_operation->state, failed.state);
+    EXPECT_EQ(read_file_bytes(directory / "records.fake"), original);
+    EXPECT_EQ(capacity_->snapshot().actual_bytes, charge);
+    EXPECT_TRUE(composition_->data().get_data(id).ok());
+    auto config = tasks().get_active_config(task_).value();
+    config.name = "after-rejected-delete";
+    ASSERT_TRUE(tasks().configure(task_, config, {"configure"}, {}).ok());
+    const auto after = tasks().get_operation(task_, remove.value()).value();
+    EXPECT_EQ(after.state, failed.state);
+    EXPECT_EQ(after.terminal_at, failed.terminal_at);
+    EXPECT_EQ(tasks().delete_data(task_, id, {"delete-rejected"}, {}).value(), remove.value());
 }
