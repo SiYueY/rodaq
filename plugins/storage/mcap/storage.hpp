@@ -20,7 +20,8 @@ namespace rodaq::mcap_storage {
 // standard .mcap output only; Core owns Manifest, publication, and durability.
 class StorageBackend {
 public:
-    explicit StorageBackend(CheckedSink::Write mcap_write = {});
+    explicit StorageBackend(
+        CheckedSink::Write mcap_write = {}, CheckedSink::EndFault end_fault = {});
     StorageBackend(const StorageBackend&) = delete;
     StorageBackend& operator=(const StorageBackend&) = delete;
     ~StorageBackend() noexcept;
@@ -29,9 +30,12 @@ public:
     Result<void> prepare(const storage::PrepareConfig& config, plugin::Deadline);
     Result<void> prepare_descriptor(const storage::StreamDescriptor& descriptor, plugin::Deadline);
     Result<void> open_segment(const storage::SegmentSpec& segment, plugin::Deadline);
-    storage::WriteOutcome write_batch(storage::Batch batch, plugin::Deadline);
+    storage::ConsumeOutcome consume_batch(storage::Batch batch, plugin::Deadline);
+    Result<void> request_soft_cut();
+    Result<storage::OutputFacts> output_facts() const;
     Result<storage::SegmentUsage> segment_usage() const;
-    Result<storage::SegmentSealResult> seal_segment(plugin::Deadline);
+    Result<storage::SegmentSealResult> seal_segment(storage::SealReason reason, plugin::Deadline);
+    Result<void> abort_segment(plugin::Deadline);
     Result<void> quiesce(plugin::Deadline);
 
 private:
@@ -44,8 +48,15 @@ private:
 
     Result<void> materialize(Descriptor& descriptor);
     void fail(StatusCode error) noexcept;
+    struct WriteBudget {
+        std::uint64_t delta;
+        std::uint64_t seal_reserve;
+    };
+    Result<WriteBudget> write_budget(
+        const Descriptor& descriptor, std::uint64_t payload_bytes) const;
 
     CheckedSink::Write mcap_write_;
+    CheckedSink::EndFault end_fault_;
     std::unique_ptr<CheckedSink> mcap_;
     std::unique_ptr<mcap::McapWriter> writer_;
     std::map<DescriptorKey, Descriptor> descriptors_;
@@ -62,6 +73,8 @@ private:
     std::uint64_t written_records_{0};
     std::uint64_t input_bytes_{0};
     std::uint32_t channel_count_{0};
+    std::uint64_t seal_reserve_{0};
+    bool soft_cut_{false};
     std::string mcap_name_;
 };
 

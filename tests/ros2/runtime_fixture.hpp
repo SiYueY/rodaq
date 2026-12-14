@@ -55,6 +55,7 @@ public:
         rodaq_ros2_qos_profile_t requested;
         std::uint64_t generation;
         std::uint32_t threads;
+        std::string type_hash{};
     };
 
     struct Call {
@@ -138,7 +139,8 @@ public:
             {sub.at("ros_distribution").get<std::string>(),
              sub.at("rmw_implementation").get<std::string>(), requested,
              sub.at("subscription_generation").get<std::uint64_t>(),
-             sub.at("executor_threads").get<std::uint32_t>()});
+             sub.at("executor_threads").get<std::uint32_t>(),
+             meta.value("type_description_hash", std::string{})});
         EXPECT_EQ(
             std::string_view(descriptor.message_encoding.data, descriptor.message_encoding.size),
             "cdr");
@@ -163,10 +165,14 @@ public:
         EXPECT_EQ(record.descriptor_id, descriptor_ids.at(record.stream_id - 1));
         if (payloads.size() < 256) {
             payloads.emplace_back(record.payload.data, record.payload.data + record.payload.size);
+            publish_times.push_back(
+                record.has_source_publish_time
+                    ? std::optional<std::uint64_t>(record.source_publish_time)
+                    : std::nullopt);
         }
         --active;
         changed.notify_all();
-        return RODAQ_SUBMIT_ACCEPTED;
+        return disposition.load();
     }
 
     void report_event(const acquisition::AcquisitionEvent& event) {
@@ -212,6 +218,8 @@ public:
     std::vector<std::string> schemas;
     std::vector<Subscription> subscriptions;
     std::vector<std::vector<std::uint8_t>> payloads;
+    std::vector<std::optional<std::uint64_t>> publish_times;
+    std::atomic<rodaq_record_disposition_t> disposition{RODAQ_SUBMIT_ACCEPTED};
 };
 
 class Ros2Runtime : public testing::Test {
@@ -287,6 +295,23 @@ protected:
         }
         context.reset();
         std::error_code error;
+        if (const auto* destination = std::getenv("RODAQ_NATIVE_ARTIFACT_ROOT")) {
+            const auto* info = testing::UnitTest::GetInstance()->current_test_info();
+            std::string name = std::string(info->test_suite_name()) + "." + info->name();
+            std::replace(name.begin(), name.end(), '/', '_');
+            const auto output = fs::path(destination) / name;
+            fs::create_directories(output, error);
+            EXPECT_FALSE(error) << error.message();
+            for (const auto& entry : fs::directory_iterator(root)) {
+                if (entry.path().filename() == "packages") {
+                    continue;
+                }
+                fs::copy(
+                    entry.path(), output / entry.path().filename(),
+                    fs::copy_options::recursive | fs::copy_options::overwrite_existing, error);
+                EXPECT_FALSE(error) << error.message();
+            }
+        }
         fs::remove_all(root, error);
     }
 
@@ -374,7 +399,9 @@ protected:
     }
 
 #ifdef RODAQ_MCAP_PACKAGE
-    void open_core(bool robot = false, const fs::path& recovery_volume = {}) {
+    void open_core(
+        bool robot = false, const fs::path& recovery_volume = {},
+        unsigned callback_concurrency = 2) {
         library.reset();
         ASSERT_TRUE(manager->shutdown(soon()).ok());
         manager.reset();
@@ -406,18 +433,23 @@ protected:
         profile.instance.logical_bytes = 1048576;
         profile.instance.payloads = {1048576, 4096, 4096, 256};
         profile.instance.queue_capacity = 256;
-        profile.instance.callback_concurrency = 2;
-        profile.storage = {
-            {sizeof(rodaq::storage::PrepareConfig)},
-            4096,
-            65536,
-            16,
-            16,
-            10000,
-            1048576,
-            32 * 1024 * 1024 - 65536,
-            1,
-            128};
+        profile.instance.callback_concurrency = callback_concurrency;
+        profile.storage.header.struct_size = sizeof(rodaq::storage::PrepareConfig);
+        profile.storage.max_record_bytes = 4096;
+        profile.storage.max_batch_bytes = 65536;
+        profile.storage.max_segment_file_bytes = 32 * 1024 * 1024 - 65536;
+        profile.storage.max_segment_input_bytes = 1048576;
+        profile.storage.max_segment_records = 10000;
+        profile.storage.max_schema_bytes = 1048576;
+        profile.storage.max_descriptor_metadata_bytes = 131072;
+        profile.storage.max_batch_records = 16;
+        profile.storage.max_descriptors_per_segment = 16;
+        profile.storage.max_prepared_descriptors = 16;
+        profile.storage.max_files = 1;
+        profile.storage.max_dirs = 0;
+        profile.storage.max_tree_depth = 1;
+        profile.storage.max_relative_path_bytes = 128;
+        profile.storage.max_total_path_bytes = 128;
         profile.segment_reservation_bytes = 32 * 1024 * 1024;
         profile.max_prepared_descriptors = 16;
         profile.manifest.max_bytes = 65536;
@@ -430,6 +462,7 @@ protected:
             profile.storage.max_segment_input_bytes = 64 * 1024 * 1024;
         }
         options.settings.profiles.push_back(profile);
+        core_options = options;
         auto opened = rodaq::daq::Composition::open(std::move(options));
         ASSERT_TRUE(opened.ok()) << opened.status().message();
         core = std::move(opened.value());
@@ -481,6 +514,7 @@ protected:
     }
 
     std::unique_ptr<daq::Composition> core;
+    std::optional<daq::StartupOptions> core_options;
 #endif
 
     fs::path root;

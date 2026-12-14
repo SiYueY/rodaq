@@ -160,3 +160,302 @@ TEST_F(Ros2Runtime, DuplicateBindingIdentityIsRejectedBeforeAnyRosResourceReadin
 }
 
 }  // namespace rodaq::test::ros2_backend
+
+namespace rodaq::test::ros2_backend {
+
+TEST_F(Ros2Runtime, CallbackPermitAndPayloadOwnerSurviveActualQuiesceTimeout) {
+    auto cfg = config(2);
+    for (auto& stream : cfg["streams"]) {
+        stream["qos"] = {
+            {"mode", "explicit"},
+            {"reliability", "reliable"},
+            {"durability", "volatile"},
+            {"depth", "100"}};
+    }
+    create(cfg);
+    ASSERT_TRUE(handle);
+    ASSERT_TRUE(prepare(2, 1).ok());
+    ASSERT_TRUE(handle->start(soon()).ok());
+    auto first =
+        node->create_generic_publisher("/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(100));
+    auto second =
+        node->create_generic_publisher("/rodaq_test_1", "std_msgs/msg/String", rclcpp::QoS(100));
+    ASSERT_TRUE(connected(first));
+    ASSERT_TRUE(connected(second));
+    ASSERT_TRUE(receiver->wait(
+        [&] { return receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY] >= 2U; }));
+    {
+        std::lock_guard<std::mutex> lock(receiver->mutex);
+        receiver->blocked = true;
+    }
+    publish(first);
+    ASSERT_TRUE(receiver->wait([&] { return receiver->active == 1; }));
+    for (unsigned i = 0; i < 20; ++i) {
+        publish(second);
+        std::this_thread::sleep_for(2ms);
+    }
+    auto stopped = handle->quiesce(plugin::Deadline::after(10ms).value());
+    EXPECT_EQ(stopped.status().code(), StatusCode::DeadlineExceeded);
+    {
+        std::lock_guard<std::mutex> lock(receiver->mutex);
+        EXPECT_EQ(receiver->active, 1U);
+        EXPECT_TRUE(receiver->payloads.empty());
+    }
+    receiver->release();
+    ASSERT_TRUE(handle->quiesce(soon()).ok());
+    std::lock_guard<std::mutex> lock(receiver->mutex);
+    ASSERT_EQ(receiver->payloads.size(), 1U);
+    EXPECT_EQ(receiver->payloads[0], received_cdr(bytes()));
+    EXPECT_EQ(receiver->active, 0U);
+    EXPECT_EQ(receiver->high_water, 1U);
+    EXPECT_GT(receiver->overflow, 0U);
+    EXPECT_TRUE(context->is_valid());
+}
+
+TEST_F(Ros2Runtime, BlockedDescriptorBackingOutlivesQuiesceObserverAndActualPrepareReturn) {
+    create(config());
+    ASSERT_TRUE(handle);
+    {
+        std::lock_guard<std::mutex> lock(receiver->mutex);
+        receiver->block_descriptor = true;
+    }
+    auto preparing = std::async(std::launch::async, [&] { return prepare(); });
+    const bool entered = receiver->wait([&] { return receiver->descriptor_active; });
+    EXPECT_TRUE(entered);
+    const auto stopped = handle->quiesce(plugin::Deadline::after(10ms).value());
+    EXPECT_EQ(stopped.status().code(), StatusCode::DeadlineExceeded);
+    receiver->release();
+    const auto prepared = preparing.get();
+    EXPECT_FALSE(prepared.ok());
+    ASSERT_TRUE(handle->quiesce(soon()).ok());
+    std::lock_guard<std::mutex> lock(receiver->mutex);
+    ASSERT_EQ(receiver->schemas.size(), 1U);
+    EXPECT_NE(receiver->schemas[0].find("string data"), std::string::npos);
+    EXPECT_TRUE(receiver->payloads.empty());
+    EXPECT_FALSE(receiver->descriptor_active);
+    EXPECT_TRUE(context->is_valid());
+}
+
+TEST_F(Ros2Runtime, CoreGateRejectionDoesNotBecomeNativeDropOrOverflow) {
+    auto cfg = config();
+    cfg["streams"][0]["qos"] = {
+        {"mode", "explicit"},
+        {"reliability", "reliable"},
+        {"durability", "volatile"},
+        {"depth", "10"}};
+    create(cfg);
+    ASSERT_TRUE(handle);
+    ASSERT_TRUE(prepare().ok());
+    ASSERT_TRUE(handle->start(soon()).ok());
+    receiver->disposition.store(RODAQ_SUBMIT_GATE_CLOSED);
+    auto publisher =
+        node->create_generic_publisher("/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(10));
+    ASSERT_TRUE(connected(publisher));
+    ASSERT_TRUE(receiver->wait(
+        [&] { return receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY] >= 1U; }));
+    publish(publisher);
+    ASSERT_TRUE(receiver->wait([&] { return receiver->payloads.size() == 1; }));
+    ASSERT_TRUE(handle->quiesce(soon()).ok());
+    std::lock_guard<std::mutex> lock(receiver->mutex);
+    EXPECT_EQ(receiver->payloads[0], received_cdr(bytes()));
+    EXPECT_EQ(receiver->dropped, 0U);
+    EXPECT_EQ(receiver->overflow, 0U);
+    EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_TERMINAL_FAILURE], 0U);
+}
+
+TEST_F(Ros2Runtime, MultiplePublishersShareOneBindingAndConflictingTypeFailsClosed) {
+    auto reliable = node->create_generic_publisher(
+        "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(10).reliable());
+    auto best_effort = node->create_generic_publisher(
+        "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(10).best_effort());
+    auto cfg = config();
+    cfg["streams"][0]["qos"] = {
+        {"mode", "explicit"},
+        {"reliability", "best_effort"},
+        {"durability", "volatile"},
+        {"depth", "10"}};
+    create(cfg);
+    ASSERT_TRUE(handle);
+    ASSERT_TRUE(prepare().ok());
+    ASSERT_TRUE(handle->start(soon()).ok());
+    ASSERT_TRUE(connected(reliable));
+    ASSERT_TRUE(connected(best_effort));
+    auto a = bytes();
+    a[8] = 'a';
+    auto b = bytes();
+    b[8] = 'b';
+    const auto send_until = [&](const auto& publisher, const auto& input) {
+        for (unsigned attempt = 0; attempt < 50; ++attempt) {
+            rclcpp::SerializedMessage message(input.size());
+            auto& raw = message.get_rcl_serialized_message();
+            std::copy(input.begin(), input.end(), raw.buffer);
+            raw.buffer_length = input.size();
+            publisher->publish(message);
+            if (receiver->wait(
+                    [&] {
+                        return std::find(
+                                   receiver->payloads.begin(), receiver->payloads.end(),
+                                   received_cdr(input)) != receiver->payloads.end();
+                    },
+                    100ms)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    ASSERT_TRUE(send_until(reliable, a));
+    ASSERT_TRUE(send_until(best_effort, b));
+    auto other_context = std::make_shared<ros2_acquisition::Context>();
+    rclcpp::InitOptions init;
+    init.set_domain_id(domain_id);
+    init.auto_initialize_logging(false);
+    other_context->init(0, nullptr, init);
+    rclcpp::NodeOptions options;
+    options.context(other_context).enable_rosout(false);
+    auto other = std::make_shared<rclcpp::Node>("rodaq_conflicting_type", options);
+    auto conflicting =
+        other->create_generic_publisher("/rodaq_test_0", "std_msgs/msg/Int32", rclcpp::QoS(10));
+    ASSERT_TRUE(receiver->wait(
+        [&] { return receiver->events[RODAQ_ACQUISITION_EVENT_TERMINAL_FAILURE] > 0; }));
+    ASSERT_TRUE(handle->quiesce(soon()).ok());
+    conflicting.reset();
+    other.reset();
+    EXPECT_TRUE(other_context->shutdown("conflicting source complete"));
+    EXPECT_TRUE(other_context->release_after_join().ok());
+    std::lock_guard<std::mutex> lock(receiver->mutex);
+    EXPECT_EQ(receiver->subscriptions.size(), 1U);
+    EXPECT_NE(
+        std::find(receiver->payloads.begin(), receiver->payloads.end(), received_cdr(a)),
+        receiver->payloads.end());
+    EXPECT_NE(
+        std::find(receiver->payloads.begin(), receiver->payloads.end(), received_cdr(b)),
+        receiver->payloads.end());
+    EXPECT_EQ(
+        receiver->subscriptions[0].requested.reliability, RODAQ_ROS2_QOS_RELIABILITY_BEST_EFFORT);
+}
+
+TEST_F(Ros2Runtime, SourceEpochEligibilityIsIndependentOfRosSimulatedClock) {
+    rclcpp::NodeOptions options;
+    options.context(context).enable_rosout(false).parameter_overrides(
+        {rclcpp::Parameter("use_sim_time", true)});
+    auto simulated = std::make_shared<rclcpp::Node>("rodaq_simulated_source", options);
+    EXPECT_EQ(simulated->get_clock()->now().nanoseconds(), 0);
+    auto cfg = config();
+    cfg["streams"][0]["qos"] = {
+        {"mode", "explicit"},
+        {"reliability", "reliable"},
+        {"durability", "volatile"},
+        {"depth", "10"}};
+    create(cfg);
+    ASSERT_TRUE(handle);
+    ASSERT_TRUE(prepare().ok());
+    ASSERT_TRUE(handle->start(soon()).ok());
+    auto publisher = simulated->create_generic_publisher(
+        "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(10));
+    ASSERT_TRUE(connected(publisher));
+    ASSERT_TRUE(receiver->wait(
+        [&] { return receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY] >= 1U; }));
+    const auto before = std::chrono::system_clock::now().time_since_epoch();
+    publish(publisher);
+    ASSERT_TRUE(receiver->wait([&] { return receiver->payloads.size() == 1; }));
+    const auto after = std::chrono::system_clock::now().time_since_epoch();
+    ASSERT_TRUE(handle->quiesce(soon()).ok());
+    std::lock_guard<std::mutex> lock(receiver->mutex);
+    ASSERT_EQ(receiver->publish_times.size(), 1U);
+#if RCLCPP_VERSION_MAJOR >= 28
+    if (std::string_view(rmw_get_implementation_identifier()) == "rmw_fastrtps_cpp") {
+        ASSERT_TRUE(receiver->publish_times[0].has_value());
+        EXPECT_GE(
+            *receiver->publish_times[0],
+            static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(before).count()));
+        EXPECT_LE(
+            *receiver->publish_times[0],
+            static_cast<std::uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(after).count()));
+        ASSERT_EQ(receiver->subscriptions.size(), 1U);
+        EXPECT_EQ(receiver->subscriptions[0].type_hash.size(), 71U);
+        EXPECT_EQ(receiver->subscriptions[0].type_hash.substr(0, 7), "RIHS01_");
+    } else {
+        EXPECT_FALSE(receiver->publish_times[0].has_value());
+    }
+#else
+    (void)before;
+    (void)after;
+    EXPECT_FALSE(receiver->publish_times[0].has_value());
+#endif
+}
+
+TEST_F(Ros2Runtime, PublisherDepartureAndReturnDoNotCreateDataOrRebindDescriptor) {
+    auto cfg = config();
+    cfg["streams"][0]["qos"] = {
+        {"mode", "explicit"},
+        {"reliability", "reliable"},
+        {"durability", "volatile"},
+        {"depth", "10"}};
+    create(cfg);
+    ASSERT_TRUE(handle);
+    ASSERT_TRUE(prepare().ok());
+    ASSERT_TRUE(handle->start(soon()).ok());
+    auto publisher = node->create_generic_publisher(
+        "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(10).reliable());
+    ASSERT_TRUE(connected(publisher));
+    ASSERT_TRUE(receiver->wait(
+        [&] { return receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY] != 0; }));
+    publish(publisher);
+    ASSERT_TRUE(receiver->wait([&] { return receiver->payloads.size() == 1; }));
+    publisher.reset();
+    const auto end = std::chrono::steady_clock::now() + 5s;
+    while (node->count_publishers("/rodaq_test_0") != 0 && std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(2ms);
+    }
+    ASSERT_EQ(node->count_publishers("/rodaq_test_0"), 0U);
+    // Public ROS GenericSubscription filters native no-writers lifecycle samples.
+    {
+        std::lock_guard<std::mutex> lock(receiver->mutex);
+        EXPECT_EQ(receiver->payloads.size(), 1U);
+        EXPECT_EQ(receiver->schemas.size(), 1U);
+        EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_TERMINAL_FAILURE], 0U);
+    }
+    publisher = node->create_generic_publisher(
+        "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(10).reliable());
+    ASSERT_TRUE(connected(publisher));
+    ASSERT_TRUE(publish_until(publisher, [&] { return receiver->payloads.size() >= 2; }));
+    ASSERT_TRUE(handle->quiesce(soon()).ok());
+    std::lock_guard<std::mutex> lock(receiver->mutex);
+    EXPECT_EQ(receiver->schemas.size(), 1U);
+    for (const auto& payload : receiver->payloads) {
+        EXPECT_EQ(payload, received_cdr(bytes()));
+    }
+    EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_TERMINAL_FAILURE], 0U);
+}
+
+TEST_F(Ros2Runtime, ConflictingPublisherFailsClosedWithoutAdmittingData) {
+    auto publisher = node->create_generic_publisher(
+        "/rodaq_test_0", "std_msgs/msg/Int32", rclcpp::QoS(10).reliable());
+    const auto end = std::chrono::steady_clock::now() + 5s;
+    while (node->get_publishers_info_by_topic("/rodaq_test_0").empty() &&
+           std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(2ms);
+    }
+    ASSERT_FALSE(node->get_publishers_info_by_topic("/rodaq_test_0").empty());
+    create(config());
+    ASSERT_TRUE(handle);
+    const auto prepared = prepare();
+    if (prepared.ok()) {
+        // An explicit type permits an idle Prepare before asynchronous graph discovery.
+        ASSERT_TRUE(handle->start(soon()).ok());
+        ASSERT_TRUE(receiver->wait(
+            [&] { return receiver->events[RODAQ_ACQUISITION_EVENT_TERMINAL_FAILURE] != 0; }));
+    } else {
+        EXPECT_EQ(prepared.status().code(), StatusCode::Conflict);
+        EXPECT_TRUE(receiver->schemas.empty());
+    }
+    ASSERT_TRUE(handle->quiesce(soon()).ok());
+    std::lock_guard<std::mutex> lock(receiver->mutex);
+    EXPECT_LE(receiver->schemas.size(), 1U);
+    EXPECT_TRUE(receiver->payloads.empty());
+    EXPECT_EQ(receiver->events[RODAQ_ACQUISITION_EVENT_STREAM_READY], 0U);
+}
+
+}  // namespace rodaq::test::ros2_backend

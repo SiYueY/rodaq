@@ -33,6 +33,7 @@ struct Backend::State {
         ros2::RequestedQos installed;
         rodaq_ros2_qos_profile_t actual_request{};
         rodaq_descriptor_id_t descriptor_id{0};
+        bool source_epoch_eligible{false};
     };
 
     struct Stream {

@@ -204,8 +204,8 @@ TEST_F(Ros2Runtime, RepresentativeCameraAndLateJointsSurviveRotationPauseResumeA
         ASSERT_TRUE(data.ok());
         std::uint64_t accepted = 0;
         for (const auto& coverage : data.value().coverage) {
-            EXPECT_EQ(coverage.accepted, coverage.written);
-            EXPECT_EQ(coverage.known_failed, 0);
+            EXPECT_EQ(coverage.accepted, coverage.consumed);
+            EXPECT_EQ(coverage.known_unconsumed, 0);
             EXPECT_EQ(coverage.unknown, 0);
             accepted += coverage.accepted;
         }
@@ -236,6 +236,7 @@ TEST_F(Ros2Runtime, RepresentativeCameraAndLateJointsSurviveRotationPauseResumeA
             }
             mcap::McapReader reader;
             ASSERT_TRUE(reader.open(path.string()).ok());
+            ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
             for (const auto& message : reader.readMessages()) {
                 const bool camera = message.channel->topic == "/rodaq_test_0";
                 rclcpp::SerializedMessage serialized(message.message.dataSize);

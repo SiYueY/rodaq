@@ -89,8 +89,8 @@ TEST_F(Ros2Runtime, SeparatelyInstalledCustomMessageRecordsWithoutCompiledMessag
     ASSERT_TRUE(data.ok());
     ASSERT_EQ(data.value().files.size(), 1U);
     ASSERT_EQ(data.value().coverage.size(), 1U);
-    EXPECT_GT(data.value().coverage[0].written, 0ULL);
-    EXPECT_EQ(data.value().coverage[0].accepted, data.value().coverage[0].written);
+    EXPECT_GT(data.value().coverage[0].consumed, 0ULL);
+    EXPECT_EQ(data.value().coverage[0].accepted, data.value().coverage[0].consumed);
 
     auto bytes = read_file(data.value().summary.data_id, data.value().files[0].file_id);
     ASSERT_TRUE(bytes.ok());
@@ -104,6 +104,7 @@ TEST_F(Ros2Runtime, SeparatelyInstalledCustomMessageRecordsWithoutCompiledMessag
     }
     mcap::McapReader reader;
     ASSERT_TRUE(reader.open(path.string()).ok());
+    ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
     std::uint64_t count = 0;
     for (const auto& message : reader.readMessages()) {
         EXPECT_EQ(message.schema->name, type);
@@ -118,7 +119,7 @@ TEST_F(Ros2Runtime, SeparatelyInstalledCustomMessageRecordsWithoutCompiledMessag
         EXPECT_EQ(std::memcmp(message.message.data, expected.data(), expected.size()), 0);
         ++count;
     }
-    EXPECT_EQ(count, data.value().coverage[0].written);
+    EXPECT_EQ(count, data.value().coverage[0].consumed);
 }
 
 TEST_F(Ros2Runtime, DefaultResourceProfileRecordsAndRotates) {
@@ -213,21 +214,22 @@ TEST_F(Ros2Runtime, DefaultResourceProfileRecordsAndRotates) {
         ASSERT_EQ(info.value().coverage.size(), 1U);
         EXPECT_EQ(item.data_impact, DataImpact::None);
         const auto& coverage = info.value().coverage.front();
-        EXPECT_GT(coverage.written, 0U);
-        EXPECT_EQ(coverage.accepted, coverage.written);
+        EXPECT_GT(coverage.consumed, 0U);
+        EXPECT_EQ(coverage.accepted, coverage.consumed);
         EXPECT_EQ(coverage.unknown, 0U);
-        EXPECT_EQ(coverage.known_failed, 0U);
+        EXPECT_EQ(coverage.known_unconsumed, 0U);
         ASSERT_EQ(info.value().files.size(), 1U);
         const auto file = root / "volume/.rodaq/data" / std::to_string(item.segment_id) /
                           info.value().files.front().display_name;
         mcap::McapReader reader;
         ASSERT_TRUE(reader.open(file.string()).ok());
+        ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
         std::uint64_t count = 0;
         for (const auto& message : reader.readMessages()) {
             EXPECT_EQ(message.schema->name, "std_msgs/msg/String");
             ++count;
         }
-        EXPECT_EQ(count, coverage.written);
+        EXPECT_EQ(count, coverage.consumed);
     }
 }
 
@@ -332,8 +334,8 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead)
     ASSERT_EQ(data.value().coverage.size(), 1U);
     const auto& coverage = data.value().coverage[0];
     EXPECT_GT(coverage.accepted, 0ULL);
-    EXPECT_EQ(coverage.accepted, coverage.written);
-    EXPECT_EQ(coverage.known_failed, 0ULL);
+    EXPECT_EQ(coverage.accepted, coverage.consumed);
+    EXPECT_EQ(coverage.known_unconsumed, 0ULL);
     EXPECT_EQ(coverage.unknown, 0ULL);
 
     const auto manifest_path =
@@ -367,6 +369,7 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead)
     }
     mcap::McapReader reader;
     ASSERT_TRUE(reader.open(exported.string()).ok());
+    ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
     std::uint64_t messages = 0;
     std::uint32_t expected_seq = 1;
     bool saw_source_time = false;
@@ -386,8 +389,238 @@ TEST_F(Ros2Runtime, FormalTaskRecordsRos2ThroughSingleFileMcapCommitAndDataRead)
 #endif
         ++messages;
     }
-    EXPECT_EQ(messages, coverage.written);
+    EXPECT_EQ(messages, coverage.consumed);
     expect_source_timestamp_if_qualified(saw_source_time);
+}
+
+TEST_F(Ros2Runtime, FiniteNativeInputSurvivesRotatePauseRestartLeaseAndDelete) {
+    // Four native executor threads plus graph/control callbacks fit this normal-input profile.
+    open_core(false, {}, 8);
+    ASSERT_TRUE(core);
+    auto source = config(2);
+    source["streams"][1]["type"] = "std_msgs/msg/Int32";
+    for (auto& stream : source["streams"]) {
+        stream["qos"] = {
+            {"mode", "explicit"},
+            {"reliability", "reliable"},
+            {"durability", "volatile"},
+            {"depth", "1000"}};
+    }
+    TaskConfig task;
+    task.name = "Finite independent native input";
+    PipelineConfig pipeline;
+    pipeline.resource_profile = "basic";
+    pipeline.output_root = "local";
+    pipeline.segment_policy.targets = LimitTargets::physical_bytes(1024).value();
+    pipeline.acquisition = {"com.rodaq.acquisition.ros2", "1.0.0", source.dump()};
+    pipeline.storage = {"com.rodaq.storage.mcap", "1.0.0", R"({"format_version":"1.0"})"};
+    pipeline.streams = {
+        {0, "s0", {}, ReadinessPolicy::EntryReady}, {0, "s1", {}, ReadinessPolicy::EntryReady}};
+    task.pipelines.push_back(std::move(pipeline));
+    auto created = core->tasks().create_task(task, {"finite-create"});
+    ASSERT_TRUE(created.ok());
+    const auto id = created.value();
+    auto start = core->tasks().start(id, {"finite-start"}, {});
+    ASSERT_TRUE(start.ok());
+    ASSERT_TRUE(completed(id, start.value()));
+    std::array<rclcpp::GenericPublisher::SharedPtr, 2> publishers{
+        node->create_generic_publisher(
+            "/rodaq_test_0", "std_msgs/msg/String", rclcpp::QoS(1000).reliable()),
+        node->create_generic_publisher(
+            "/rodaq_test_1", "std_msgs/msg/Int32", rclcpp::QoS(1000).reliable())};
+    for (const auto& publisher : publishers) {
+        ASSERT_TRUE(connected(publisher));
+    }
+    const auto ready = [&] {
+        const auto end = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < end) {
+            EXPECT_TRUE(core->observe().ok());
+            const auto snapshot = core->tasks().get_runtime_snapshot(id);
+            if (snapshot.ok() && snapshot.value().pipelines.size() == 1) {
+                const auto& streams = snapshot.value().pipelines[0].streams;
+                if (streams.size() == 2 &&
+                    std::all_of(streams.begin(), streams.end(), [](const auto& stream) {
+                        return stream.facts && stream.facts->source_ready;
+                    })) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+        return false;
+    };
+    ASSERT_TRUE(ready());
+    std::map<std::pair<std::string, std::vector<std::uint8_t>>, unsigned> expected;
+    nlohmann::json inputs = nlohmann::json::array();
+    const auto send_phase = [&](unsigned phase) {
+        for (unsigned i = 0; i < 96; ++i) {
+            for (unsigned stream = 0; stream < 2; ++stream) {
+                const auto value = phase * 1000 + i;
+                auto payload =
+                    stream == 0 ? bytes() : std::vector<std::uint8_t>{0, 1, 0, 0, 0, 0, 0, 0};
+                for (unsigned j = 0; j < 4; ++j) {
+                    payload[4 + j] = (value >> (8 * j)) & 255U;
+                }
+                if (stream == 0) {
+                    // Keep a valid String CDR while making every source sample unique.
+                    payload = {0, 1, 0, 0, 6, 0, 0, 0, '0', '0', '0', '0', '0', 0};
+                    const auto text = std::to_string(10000 + value);
+                    std::copy(text.begin(), text.end(), payload.begin() + 8);
+                }
+                const auto topic = "/rodaq_test_" + std::to_string(stream);
+                ++expected[{topic, received_cdr(payload)}];
+                inputs.push_back({{"topic", topic}, {"cdr", payload}});
+                rclcpp::SerializedMessage message(payload.size());
+                auto& raw = message.get_rcl_serialized_message();
+                std::copy(payload.begin(), payload.end(), raw.buffer);
+                raw.buffer_length = payload.size();
+                publishers[stream]->publish(message);
+            }
+            std::this_thread::sleep_for(1ms);
+            if (i == 47) {
+                const auto published_before = core->data().query_data({}).value().items.size();
+                const auto end = std::chrono::steady_clock::now() + 5s;
+                bool rotated = false;
+                while (std::chrono::steady_clock::now() < end) {
+                    EXPECT_TRUE(core->observe().ok());
+                    const auto snapshot = core->tasks().get_runtime_snapshot(id);
+                    if (core->data().query_data({}).value().items.size() > published_before &&
+                        snapshot.ok() && snapshot.value().pipelines[0].facts &&
+                        snapshot.value().pipelines[0].facts->admission_open) {
+                        rotated = true;
+                        break;
+                    }
+                    std::this_thread::sleep_for(2ms);
+                }
+                EXPECT_TRUE(rotated);
+            }
+        }
+    };
+    const auto drained = [&] {
+        const auto end = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < end) {
+            EXPECT_TRUE(core->observe().ok());
+            auto snapshot = core->tasks().get_runtime_snapshot(id);
+            if (snapshot.ok() && snapshot.value().pipelines.size() == 1) {
+                const auto& facts = snapshot.value().pipelines[0].facts;
+                // Synchronization only; final expected content comes from source inputs.
+                if (facts && facts->accepted_records == 192 && facts->consumed_records == 192 &&
+                    facts->pending_records == 0 && facts->queued_records == 0) {
+                    return true;
+                }
+            }
+            std::this_thread::sleep_for(2ms);
+        }
+        const auto snapshot = core->tasks().get_runtime_snapshot(id);
+        if (snapshot.ok() && snapshot.value().pipelines[0].facts) {
+            const auto& facts = *snapshot.value().pipelines[0].facts;
+            ADD_FAILURE() << "accepted=" << facts.accepted_records
+                          << " consumed=" << facts.consumed_records
+                          << " pending=" << facts.pending_records
+                          << " queued=" << facts.queued_records;
+            for (const auto& stream : snapshot.value().pipelines[0].streams) {
+                if (stream.facts) {
+                    ADD_FAILURE() << stream.stream_key
+                                  << " native overflow=" << stream.facts->native_overflow_records
+                                  << " dropped=" << stream.facts->native_dropped_records;
+                }
+            }
+        }
+        return false;
+    };
+    send_phase(1);
+    ASSERT_TRUE(drained());
+    auto pause = core->tasks().pause(id, {"finite-pause"}, {});
+    ASSERT_TRUE(pause.ok());
+    ASSERT_TRUE(completed(id, pause.value()));
+    auto resume = core->tasks().resume(id, {"finite-resume"}, {});
+    ASSERT_TRUE(resume.ok());
+    ASSERT_TRUE(completed(id, resume.value()));
+    for (const auto& publisher : publishers) {
+        ASSERT_TRUE(connected(publisher));
+    }
+    ASSERT_TRUE(ready());
+    send_phase(2);
+    ASSERT_TRUE(drained());
+    auto stop = core->tasks().stop(id, {"finite-stop"}, {});
+    ASSERT_TRUE(stop.ok());
+    ASSERT_TRUE(completed(id, stop.value()));
+    {
+        std::ofstream output(root / "source-input.json");
+        output << inputs.dump(2);
+        ASSERT_TRUE(output.good());
+    }
+    ASSERT_TRUE(core->shutdown(std::chrono::steady_clock::now() + 10s).ok());
+    core.reset();
+    core_options->mode = daq::DeploymentOpenMode::Existing;
+    auto recovered = daq::Composition::open(*core_options);
+    ASSERT_TRUE(recovered.ok()) << recovered.status().message();
+    core = std::move(recovered.value());
+    auto page = core->data().query_data({});
+    ASSERT_TRUE(page.ok());
+    ASSERT_GE(page.value().items.size(), 3U);
+    decltype(expected) actual;
+    std::uint64_t accepted = 0;
+    for (const auto& item : page.value().items) {
+        const auto data = core->data().get_data(item.data_id);
+        ASSERT_TRUE(data.ok());
+        ASSERT_EQ(data.value().files.size(), 1U);
+        for (const auto& coverage : data.value().coverage) {
+            EXPECT_EQ(coverage.accepted, coverage.consumed);
+            EXPECT_EQ(coverage.unknown, 0U);
+            EXPECT_EQ(coverage.known_unconsumed, 0U);
+            accepted += coverage.accepted;
+        }
+        const auto file = root / "volume/.rodaq/data" / std::to_string(item.segment_id) /
+                          data.value().files.front().relative_path;
+        EXPECT_EQ(fs::file_size(file), data.value().files.front().size);
+        mcap::McapReader reader;
+        ASSERT_TRUE(reader.open(file.string()).ok());
+        ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+        for (const auto& message : reader.readMessages()) {
+            EXPECT_EQ(
+                message.schema->name, message.channel->topic == "/rodaq_test_0"
+                                          ? "std_msgs/msg/String"
+                                          : "std_msgs/msg/Int32");
+            const auto* bytes = reinterpret_cast<const std::uint8_t*>(message.message.data);
+            ++actual[{message.channel->topic, {bytes, bytes + message.message.dataSize}}];
+        }
+        // Independent format/content evidence survives the subsequent physical deletion.
+        fs::copy_file(file, root / ("recorded-" + std::to_string(item.segment_id) + ".mcap"));
+    }
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(accepted, 384U);
+    const auto target = page.value().items.front().data_id;
+    const auto info = core->data().get_data(target).value();
+    auto parent = core->data().acquire_tree_read(target);
+    ASSERT_TRUE(parent.ok());
+    auto child = parent.value().open_file(info.files.front().file_id);
+    ASSERT_TRUE(child.ok());
+    parent = Status(StatusCode::Unavailable, "drop parent; actual child remains");
+    auto denied = core->tasks().delete_data(id, target, {"finite-busy"}, {});
+    ASSERT_TRUE(denied.ok());
+    const auto end = std::chrono::steady_clock::now() + 5s;
+    while (core->tasks().get_operation(id, denied.value()).value().state !=
+               OperationState::Failed &&
+           std::chrono::steady_clock::now() < end) {
+        std::this_thread::sleep_for(2ms);
+    }
+    EXPECT_EQ(
+        core->tasks().get_operation(id, denied.value()).value().status_code, StatusCode::Conflict);
+    std::array<std::byte, 8> magic{};
+    ASSERT_TRUE(child.value().read_at(0, {magic.data(), magic.size()}).ok());
+    EXPECT_EQ(std::to_integer<unsigned char>(magic[0]), 0x89U);
+    child = Status(StatusCode::Unavailable, "release actual child");
+    for (const auto& item : page.value().items) {
+        auto removed = core->tasks().delete_data(
+            id, item.data_id, {"finite-delete-" + std::to_string(item.data_id.value)}, {});
+        ASSERT_TRUE(removed.ok());
+        ASSERT_TRUE(completed(id, removed.value()));
+        EXPECT_FALSE(fs::exists(root / "volume/.rodaq/data" / std::to_string(item.segment_id)));
+        EXPECT_FALSE(core->data().get_data(item.data_id).ok());
+    }
+    EXPECT_TRUE(core->data().query_data({}).value().items.empty());
+    ASSERT_TRUE(core->observe().ok());
 }
 
 class Ros2SegmentRuntime : public Ros2Runtime, public testing::WithParamInterface<bool> {};
@@ -503,8 +736,8 @@ TEST_P(Ros2SegmentRuntime, LateStreamPauseResumeAndRotationPreserveAcceptedRecor
         ASSERT_EQ(data.value().files.size(), 1U);
         std::uint64_t accepted = 0;
         for (const auto& coverage : data.value().coverage) {
-            EXPECT_EQ(coverage.accepted, coverage.written);
-            EXPECT_EQ(coverage.known_failed, 0ULL);
+            EXPECT_EQ(coverage.accepted, coverage.consumed);
+            EXPECT_EQ(coverage.known_unconsumed, 0ULL);
             EXPECT_EQ(coverage.unknown, 0ULL);
             accepted += coverage.accepted;
         }
@@ -520,6 +753,7 @@ TEST_P(Ros2SegmentRuntime, LateStreamPauseResumeAndRotationPreserveAcceptedRecor
         }
         mcap::McapReader reader;
         ASSERT_TRUE(reader.open(path.string()).ok());
+        ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
         std::uint64_t decoded_count = 0;
         std::map<mcap::ChannelId, std::uint32_t> channel_seq;
         for (const auto& message : reader.readMessages()) {

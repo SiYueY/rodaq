@@ -18,10 +18,14 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <optional>
 #include <string>
 #include <vector>
+#include <sys/mount.h>
+#include <sys/statvfs.h>
+#include <fcntl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -39,14 +43,20 @@ plugin::Deadline soon() { return plugin::Deadline::after(2s).value(); }
 storage::PrepareConfig envelope() {
     storage::PrepareConfig config{};
     config.header.struct_size = sizeof(config);
+    config.max_schema_bytes = 65536;
+    config.max_descriptor_metadata_bytes = 131072;
+    config.max_prepared_descriptors = 8;
+    config.max_dirs = 0;
+    config.max_tree_depth = 1;
+    config.max_total_path_bytes = 64;
     config.max_record_bytes = 64;
     config.max_batch_bytes = 256;
     config.max_batch_records = 16;
     config.max_descriptors_per_segment = 8;
     config.max_segment_records = 100;
     config.max_segment_input_bytes = 4096;
-    config.max_segment_physical_bytes = 100000;
-    config.max_segment_file_count = 1;
+    config.max_segment_file_bytes = 100000;
+    config.max_files = 1;
     config.max_relative_path_bytes = 64;
     return config;
 }
@@ -97,6 +107,23 @@ protected:
             manager_.reset();
         }
         std::error_code error;
+        if (const auto* destination = std::getenv("RODAQ_NATIVE_ARTIFACT_ROOT")) {
+            const auto* info = testing::UnitTest::GetInstance()->current_test_info();
+            std::string name = std::string(info->test_suite_name()) + "." + info->name();
+            std::replace(name.begin(), name.end(), '/', '_');
+            const auto output = fs::path(destination) / name;
+            fs::create_directories(output, error);
+            EXPECT_FALSE(error) << error.message();
+            for (const auto& entry : fs::directory_iterator(root_)) {
+                if (entry.path().filename() == "packages") {
+                    continue;
+                }
+                fs::copy(
+                    entry.path(), output / entry.path().filename(),
+                    fs::copy_options::recursive | fs::copy_options::overwrite_existing, error);
+                EXPECT_FALSE(error) << error.message();
+            }
+        }
         fs::remove_all(root_, error);
     }
 
@@ -181,17 +208,17 @@ TEST_F(McapStorageTest, WritesSingleFileMcapWithPerChannelSequenceAndIndependent
 
     std::array<storage::Record, 2> batch{
         make_record(1, 1, 1001, false, 0), make_record(1, 1, 2002, true, 1500)};
-    auto outcome = backend.write_batch({batch.data(), batch.size()}, soon());
+    auto outcome = backend.consume_batch({batch.data(), batch.size()}, soon());
     ASSERT_TRUE(outcome.status.ok()) << outcome.status.message();
-    EXPECT_EQ(outcome.batch_result.confirmed_prefix, 2U);
+    EXPECT_EQ(outcome.batch_result.consumed_prefix, 2U);
     EXPECT_EQ(outcome.batch_result.tail_state, RODAQ_STORAGE_TAIL_NONE);
 
     auto usage = backend.segment_usage();
     ASSERT_TRUE(usage.ok());
     EXPECT_EQ(usage.value().file_count, 1U);
-    EXPECT_GT(usage.value().physical_bytes, 0ULL);
+    EXPECT_GT(usage.value().file_bytes, 0ULL);
 
-    auto sealed = backend.seal_segment(soon());
+    auto sealed = backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon());
     ASSERT_TRUE(sealed.ok()) << sealed.status().message();
     ASSERT_EQ(sealed.value().files.size(), 1U);
     EXPECT_EQ(sealed.value().files[0].relative_path, "7.mcap");
@@ -212,8 +239,7 @@ TEST_F(McapStorageTest, WritesSingleFileMcapWithPerChannelSequenceAndIndependent
     ASSERT_EQ(reader.schemas().size(), 1U);
     ASSERT_EQ(reader.channels().size(), 1U);
     EXPECT_EQ(reader.statistics()->channelMessageCounts.at(reader.channels().begin()->first), 2U);
-    EXPECT_EQ(
-        backend.segment_usage().value().physical_bytes, fs::file_size(root_ / "staging/7.mcap"));
+    EXPECT_EQ(backend.segment_usage().value().file_bytes, fs::file_size(root_ / "staging/7.mcap"));
     EXPECT_EQ(sealed.value().total_physical_bytes, fs::file_size(root_ / "staging/7.mcap"));
     std::vector<mcap::Message> messages;
     for (const auto& view : reader.readMessages()) {
@@ -252,8 +278,8 @@ TEST_F(McapStorageTest, ReleaseSummaryCheckerRejectsMissingSummaryAndCorruption)
     prepare(backend);
     open_segment(backend, 8);
     auto record = make_record();
-    ASSERT_TRUE(backend.write_batch({&record, 1}, soon()).status.ok());
-    ASSERT_TRUE(backend.seal_segment(soon()).ok());
+    ASSERT_TRUE(backend.consume_batch({&record, 1}, soon()).status.ok());
+    ASSERT_TRUE(backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
     const auto valid = root_ / "staging/8.mcap";
     ASSERT_EQ(run_checker(valid), 0);
 
@@ -310,8 +336,8 @@ TEST_F(McapStorageTest, EveryRotatedFileHasCompleteMultiChannelSummary) {
         std::array<storage::Record, 3> batch{
             make_record(1, 1, 100U * id), make_record(2, 1, 100U * id + 1U),
             make_record(1, 1, 100U * id + 2U)};
-        ASSERT_TRUE(backend.write_batch({batch.data(), batch.size()}, soon()).status.ok());
-        auto sealed = backend.seal_segment(soon());
+        ASSERT_TRUE(backend.consume_batch({batch.data(), batch.size()}, soon()).status.ok());
+        auto sealed = backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon());
         ASSERT_TRUE(sealed.ok());
         mcap::McapReader reader;
         ASSERT_TRUE(
@@ -357,13 +383,13 @@ TEST_F(McapStorageTest, SummaryWriteErrorsNeverReturnASealedFile) {
         prepare(backend);
         open_segment(backend, short_write ? 22U : 21U);
         auto record = make_record();
-        ASSERT_TRUE(backend.write_batch({&record, 1}, soon()).status.ok());
+        ASSERT_TRUE(backend.consume_batch({&record, 1}, soon()).status.ok());
         sealing = true;
-        auto sealed = backend.seal_segment(soon());
+        auto sealed = backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon());
         EXPECT_EQ(
             sealed.status().code(), short_write ? StatusCode::DataLoss : StatusCode::Unavailable);
         EXPECT_TRUE(injected);
-        EXPECT_FALSE(backend.seal_segment(soon()).ok());
+        EXPECT_FALSE(backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
         EXPECT_TRUE(backend.quiesce(soon()).ok());
     }
 }
@@ -372,56 +398,69 @@ TEST_F(McapStorageTest, PhysicalLimitAppliesBeforeHeaderBatchAndSealWrites) {
     format::StorageBackend reference;
     prepare(reference);
     open_segment(reference, 1);
-    const auto header_bytes = reference.segment_usage().value().physical_bytes;
     auto record = make_record();
-    ASSERT_TRUE(reference.write_batch({&record, 1}, soon()).status.ok());
-    const auto pre_seal_bytes = reference.segment_usage().value().physical_bytes;
-    auto sealed = reference.seal_segment(soon());
-    ASSERT_TRUE(sealed.ok());
-    const auto final_bytes = sealed.value().total_physical_bytes;
-    ASSERT_GT(pre_seal_bytes, header_bytes);
-    ASSERT_GT(final_bytes, pre_seal_bytes);
+    ASSERT_TRUE(reference.consume_batch({&record, 1}, soon()).status.ok());
+    ASSERT_TRUE(reference.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
+    const auto native_file = root_ / "staging/1.mcap";
+    const auto final_bytes = fs::file_size(native_file);
+    // Independent physical Header length; §9 empty Summary reserve is 131.
+    std::ifstream raw(native_file, std::ios::binary);
+    raw.seekg(9);
+    std::array<unsigned char, 8> length{};
+    raw.read(reinterpret_cast<char*>(length.data()), length.size());
+    std::uint64_t header_length = 0;
+    for (std::size_t i = 0; i < length.size(); ++i) {
+        header_length |= std::uint64_t{length[i]} << (8 * i);
+    }
+    const auto header_bytes = 8 + 9 + header_length;
     const auto path = (root_ / "staging").string();
-
     for (const auto limit :
-         {1ULL, static_cast<unsigned long long>(header_bytes),
-          static_cast<unsigned long long>(pre_seal_bytes),
-          static_cast<unsigned long long>(pre_seal_bytes + 13),
-          static_cast<unsigned long long>(final_bytes)}) {
+         {std::uint64_t{1}, header_bytes, final_bytes - 1, final_bytes, final_bytes + 1}) {
         format::StorageBackend backend;
         ASSERT_TRUE(backend.configure(R"({"format_version":"1.0"})").ok());
         auto cfg = envelope();
-        cfg.max_segment_physical_bytes = limit;
+        cfg.max_segment_file_bytes = limit;
         ASSERT_TRUE(backend.prepare(cfg, soon()).ok());
         ASSERT_TRUE(backend.prepare_descriptor(make_descriptor(), soon()).ok());
         const auto id = limit + 100;
+        const auto file = root_ / "staging" / (std::to_string(id) + ".mcap");
         storage::SegmentSpec spec{
             {sizeof(storage::SegmentSpec)},
             id,
             {path.data(), static_cast<std::uint32_t>(path.size())}};
-        auto opened = backend.open_segment(spec, soon());
-        if (limit == 1) {
+        const auto opened = backend.open_segment(spec, soon());
+        if (limit < header_bytes + 131) {
             EXPECT_EQ(opened.status().code(), StatusCode::ResourceExhausted);
+            EXPECT_FALSE(fs::exists(file));
         } else {
             ASSERT_TRUE(opened.ok());
-            const auto written = backend.write_batch({&record, 1}, soon());
-            if (limit == header_bytes) {
+            const auto written = backend.consume_batch({&record, 1}, soon());
+            if (limit < final_bytes) {
                 EXPECT_EQ(written.status.code(), StatusCode::ResourceExhausted);
-                EXPECT_EQ(written.batch_result.confirmed_prefix, 0U);
+                EXPECT_EQ(written.batch_result.consumed_prefix, 0U);
+                EXPECT_EQ(
+                    written.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED);
+                EXPECT_EQ(fs::file_size(file), header_bytes);
+                const auto empty = backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon());
+                ASSERT_TRUE(empty.ok());
+                EXPECT_TRUE(empty.value().files.empty());
+                EXPECT_EQ(empty.value().final_output.output_units, 0U);
+                EXPECT_FALSE(fs::exists(file));
             } else {
                 ASSERT_TRUE(written.status.ok());
-                const auto result = backend.seal_segment(soon());
-                if (limit == pre_seal_bytes || limit == pre_seal_bytes + 13) {
-                    EXPECT_EQ(result.status().code(), StatusCode::ResourceExhausted);
-                } else {
-                    ASSERT_TRUE(result.ok());
-                    EXPECT_EQ(result.value().total_physical_bytes, limit);
-                }
+                EXPECT_EQ(written.batch_result.consumed_prefix, 1U);
+                const auto sealed = backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon());
+                ASSERT_TRUE(sealed.ok());
+                EXPECT_EQ(sealed.value().total_physical_bytes, final_bytes);
+                EXPECT_EQ(fs::file_size(file), final_bytes);
+                EXPECT_LE(fs::file_size(file), limit);
+                mcap::McapReader reader;
+                ASSERT_TRUE(reader.open(file.string()).ok());
+                ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+                EXPECT_EQ(reader.statistics()->messageCount, 1U);
             }
         }
         EXPECT_TRUE(backend.quiesce(soon()).ok());
-        EXPECT_LE(fs::file_size(root_ / "staging" / (std::to_string(id) + ".mcap")), limit);
-        EXPECT_LE(backend.segment_usage().value().physical_bytes, limit);
     }
 }
 
@@ -443,17 +482,19 @@ TEST_F(McapStorageTest, ExpiredDeadlineFailsClosedAcrossPrepareOpenWriteAndSeal)
     ASSERT_TRUE(backend.open_segment(spec, soon()).ok());
 
     auto rec = make_record();
-    auto write_expired = backend.write_batch({&rec, 1}, expired);
+    auto write_expired = backend.consume_batch({&rec, 1}, expired);
     EXPECT_EQ(write_expired.status.code(), StatusCode::DeadlineExceeded);
-    EXPECT_EQ(write_expired.batch_result.confirmed_prefix, 0U);
-    EXPECT_EQ(write_expired.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNWRITTEN);
+    EXPECT_EQ(write_expired.batch_result.consumed_prefix, 0U);
+    EXPECT_EQ(write_expired.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED);
 
-    ASSERT_TRUE(backend.write_batch({&rec, 1}, soon()).status.ok());
-    EXPECT_EQ(backend.seal_segment(expired).status().code(), StatusCode::DeadlineExceeded);
+    ASSERT_TRUE(backend.consume_batch({&rec, 1}, soon()).status.ok());
+    EXPECT_EQ(
+        backend.seal_segment(RODAQ_SEAL_REASON_STOP, expired).status().code(),
+        StatusCode::DeadlineExceeded);
     EXPECT_TRUE(backend.quiesce(soon()).ok());
 }
 
-TEST_F(McapStorageTest, SinkWriteFailureReportsUnknownTailAndPluginPackageLoadsViaManager) {
+TEST_F(McapStorageTest, UnwrittenSinkFailureIsKnownUnconsumedAndPluginPackageLoadsViaManager) {
     bool fail_write = false;
     format::StorageBackend backend([&](int fd, const void* data, std::size_t size) -> ssize_t {
         if (fail_write) {
@@ -466,9 +507,9 @@ TEST_F(McapStorageTest, SinkWriteFailureReportsUnknownTailAndPluginPackageLoadsV
     open_segment(backend, 9);
     auto rec = make_record();
     fail_write = true;
-    auto failed = backend.write_batch({&rec, 1}, soon());
+    auto failed = backend.consume_batch({&rec, 1}, soon());
     EXPECT_FALSE(failed.status.ok());
-    EXPECT_EQ(failed.batch_result.tail_state, RODAQ_STORAGE_TAIL_UNKNOWN);
+    EXPECT_EQ(failed.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED);
 
     // Load actual installed MCAP DSO through PluginManager.
     plugin::PluginManagerOptions opts;
@@ -526,8 +567,8 @@ TEST_F(McapStorageTest, GenericProfileWritesArbitraryEncodingOptionalSchemaAndNo
     open_segment(backend, 41);
     std::array<storage::Record, 2> batch{
         make_record(1, 1, 1000, false, 0), make_record(2, 2, 2000, true, 1900)};
-    ASSERT_TRUE(backend.write_batch({batch.data(), batch.size()}, soon()).status.ok());
-    ASSERT_TRUE(backend.seal_segment(soon()).ok());
+    ASSERT_TRUE(backend.consume_batch({batch.data(), batch.size()}, soon()).status.ok());
+    ASSERT_TRUE(backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
 
     mcap::McapReader reader;
     ASSERT_TRUE(reader.open((root_ / "staging" / "41.mcap").string()).ok());
@@ -596,8 +637,8 @@ TEST_F(McapStorageTest, Ros2DistroDecisionTableCoversExplicitAgreedConflictingAn
         ASSERT_TRUE(b.prepare_descriptor(make_descriptor(1, 1), soon()).ok());
         open_segment(b, 51);
         auto r = make_record(1, 1, 100);
-        ASSERT_TRUE(b.write_batch({&r, 1}, soon()).status.ok());
-        ASSERT_TRUE(b.seal_segment(soon()).ok());
+        ASSERT_TRUE(b.consume_batch({&r, 1}, soon()).status.ok());
+        ASSERT_TRUE(b.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
         EXPECT_EQ(
             read_ros_distro(root_ / "staging" / "51.mcap"), std::optional<std::string>{"humble"});
     }
@@ -621,8 +662,8 @@ TEST_F(McapStorageTest, Ros2DistroDecisionTableCoversExplicitAgreedConflictingAn
 
         open_segment(b, 52);
         auto r = make_record(1, 1, 100);
-        ASSERT_TRUE(b.write_batch({&r, 1}, soon()).status.ok());
-        ASSERT_TRUE(b.seal_segment(soon()).ok());
+        ASSERT_TRUE(b.consume_batch({&r, 1}, soon()).status.ok());
+        ASSERT_TRUE(b.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
         EXPECT_EQ(
             read_ros_distro(root_ / "staging" / "52.mcap"), std::optional<std::string>{"humble"});
     }
@@ -642,8 +683,8 @@ TEST_F(McapStorageTest, Ros2DistroDecisionTableCoversExplicitAgreedConflictingAn
         ASSERT_TRUE(b.prepare_descriptor(d2, soon()).ok());
         open_segment(b, 53);
         auto r = make_record(1, 1, 100);
-        ASSERT_TRUE(b.write_batch({&r, 1}, soon()).status.ok());
-        ASSERT_TRUE(b.seal_segment(soon()).ok());
+        ASSERT_TRUE(b.consume_batch({&r, 1}, soon()).status.ok());
+        ASSERT_TRUE(b.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
         EXPECT_EQ(
             read_ros_distro(root_ / "staging" / "53.mcap"), std::optional<std::string>{"humble"});
     }
@@ -656,8 +697,8 @@ TEST_F(McapStorageTest, Ros2DistroDecisionTableCoversExplicitAgreedConflictingAn
         ASSERT_TRUE(b.prepare_descriptor(make_descriptor(1, 1), soon()).ok());
         open_segment(b, 54);
         auto r = make_record(1, 1, 100);
-        ASSERT_TRUE(b.write_batch({&r, 1}, soon()).status.ok());
-        ASSERT_TRUE(b.seal_segment(soon()).ok());
+        ASSERT_TRUE(b.consume_batch({&r, 1}, soon()).status.ok());
+        ASSERT_TRUE(b.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
         EXPECT_FALSE(read_ros_distro(root_ / "staging" / "54.mcap").has_value());
     }
 
@@ -677,10 +718,406 @@ TEST_F(McapStorageTest, Ros2DistroDecisionTableCoversExplicitAgreedConflictingAn
         ASSERT_TRUE(b.prepare_descriptor(d2, soon()).ok());
         open_segment(b, 55);
         auto r = make_record(1, 1, 100);
-        ASSERT_TRUE(b.write_batch({&r, 1}, soon()).status.ok());
-        ASSERT_TRUE(b.seal_segment(soon()).ok());
+        ASSERT_TRUE(b.consume_batch({&r, 1}, soon()).status.ok());
+        ASSERT_TRUE(b.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
         EXPECT_FALSE(read_ros_distro(root_ / "staging" / "55.mcap").has_value());
     }
 }
 
 }  // namespace
+
+TEST_F(McapStorageTest, PartialPrefixAndFullPrefixCutsPreserveExactNativeSealReserve) {
+    format::StorageBackend reference;
+    prepare(reference);
+    open_segment(reference, 1001);
+    std::array<storage::Record, 2> records{make_record(), make_record(1, 1, 2000)};
+    ASSERT_TRUE(reference.consume_batch({records.data(), 2}, soon()).status.ok());
+    const auto before = reference.segment_usage().value();
+    ASSERT_TRUE(reference.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
+    const auto two_messages = fs::file_size(root_ / "staging/1001.mcap");
+    EXPECT_EQ(before.file_bytes + before.seal_reserve_bytes, two_messages);
+    for (const auto limit : {two_messages - 1, two_messages, two_messages + 1}) {
+        format::StorageBackend backend;
+        ASSERT_TRUE(backend.configure(R"({"format_version":"1.0"})").ok());
+        auto cfg = envelope();
+        cfg.max_segment_file_bytes = limit;
+        ASSERT_TRUE(backend.prepare(cfg, soon()).ok());
+        ASSERT_TRUE(backend.prepare_descriptor(make_descriptor(), soon()).ok());
+        open_segment(backend, limit);
+        const auto result = backend.consume_batch({records.data(), 2}, soon());
+        ASSERT_TRUE(result.status.ok());
+        EXPECT_EQ(result.batch_result.consumed_prefix, limit < two_messages ? 1U : 2U);
+        EXPECT_EQ(result.batch_result.progress, RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY);
+        EXPECT_EQ(
+            result.batch_result.tail_state, limit < two_messages
+                                                ? RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED
+                                                : RODAQ_STORAGE_TAIL_NONE);
+        const auto usage = backend.segment_usage().value();
+        ASSERT_LE(usage.file_bytes + usage.seal_reserve_bytes, limit);
+        const auto sealed = backend.seal_segment(RODAQ_SEAL_REASON_ROTATION, soon());
+        ASSERT_TRUE(sealed.ok());
+        EXPECT_EQ(sealed.value().total_physical_bytes, usage.file_bytes + usage.seal_reserve_bytes);
+        mcap::McapReader reader;
+        ASSERT_TRUE(
+            reader.open((root_ / "staging" / (std::to_string(limit) + ".mcap")).string()).ok());
+        ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+        EXPECT_EQ(reader.statistics()->messageCount, result.batch_result.consumed_prefix);
+        EXPECT_EQ(sealed.value().final_output.output_units, reader.statistics()->messageCount);
+    }
+}
+
+TEST_F(McapStorageTest, SoftCutK0AndEmptyCloseNeverCreateEmptyPublicationEvidence) {
+    format::StorageBackend backend;
+    prepare(backend);
+    open_segment(backend, 101);
+    ASSERT_TRUE(backend.request_soft_cut().ok());
+    auto record = make_record();
+    const auto first = backend.consume_batch({&record, 1}, soon());
+    ASSERT_TRUE(first.status.ok());
+    EXPECT_EQ(first.batch_result.consumed_prefix, 1U);
+    EXPECT_EQ(first.batch_result.progress, RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY);
+    const auto before = fs::file_size(root_ / "staging/101.mcap");
+    const auto second = backend.consume_batch({&record, 1}, soon());
+    ASSERT_TRUE(second.status.ok());
+    EXPECT_EQ(second.batch_result.consumed_prefix, 0U);
+    EXPECT_EQ(second.batch_result.progress, RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY);
+    EXPECT_EQ(second.batch_result.tail_state, RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED);
+    EXPECT_EQ(fs::file_size(root_ / "staging/101.mcap"), before);
+    ASSERT_TRUE(backend.seal_segment(RODAQ_SEAL_REASON_PAUSE, soon()).ok());
+    open_segment(backend, 102);
+    const auto empty = backend.seal_segment(RODAQ_SEAL_REASON_SHUTDOWN, soon());
+    ASSERT_TRUE(empty.ok());
+    EXPECT_TRUE(empty.value().files.empty());
+    EXPECT_EQ(empty.value().total_physical_bytes, 0U);
+    EXPECT_EQ(empty.value().final_output.output_units, 0U);
+    EXPECT_FALSE(fs::exists(root_ / "staging/102.mcap"));
+}
+
+TEST_F(McapStorageTest, PartialMessageWriteIsUnknownAndFirstFailureSurvivesAbort) {
+    bool inject = false;
+    bool message = false;
+    format::StorageBackend backend([&](int fd, const void* data, std::size_t size) -> ssize_t {
+        if (inject && !message && size == 1 && *static_cast<const unsigned char*>(data) == 5) {
+            message = true;
+            return ::write(fd, data, size);
+        }
+        if (inject && message) {
+            return ::write(fd, data, size / 2);
+        }
+        return ::write(fd, data, size);
+    });
+    prepare(backend);
+    open_segment(backend, 201);
+    inject = true;
+    auto record = make_record();
+    const auto result = backend.consume_batch({&record, 1}, soon());
+    EXPECT_EQ(result.status.code(), StatusCode::DataLoss);
+    EXPECT_EQ(result.batch_result.consumed_prefix, 0U);
+    EXPECT_EQ(result.batch_result.tail_state, RODAQ_STORAGE_TAIL_UNKNOWN);
+    const auto facts = backend.output_facts().value();
+    EXPECT_EQ(facts.output_units, 0U);
+    EXPECT_EQ(facts.output_failures, 1U);
+    EXPECT_EQ(facts.first_failure_status, RODAQ_STATUS_DATA_LOSS);
+    EXPECT_FALSE(backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
+    EXPECT_TRUE(backend.abort_segment(soon()).ok());
+    EXPECT_TRUE(backend.quiesce(soon()).ok());
+    EXPECT_EQ(backend.output_facts().value().first_failure_status, facts.first_failure_status);
+    EXPECT_EQ(backend.output_facts().value().output_failures, 1U);
+}
+
+TEST_F(McapStorageTest, SealAbortAndQuiesceReleaseActualFileAndDirectoryOwners) {
+    const auto owners = [&] {
+        std::size_t count = 0;
+        for (const auto& entry : fs::directory_iterator("/proc/self/fd")) {
+            std::error_code error;
+            const auto target = fs::read_symlink(entry.path(), error).string();
+            if (!error && target.rfind(root_.string(), 0) == 0) {
+                ++count;
+            }
+        }
+        return count;
+    };
+    for (unsigned mode = 0; mode < 4; ++mode) {
+        format::StorageBackend backend;
+        prepare(backend);
+        open_segment(backend, 400 + mode);
+        EXPECT_EQ(owners(), 2U);
+        if (mode == 0) {
+            auto record = make_record();
+            ASSERT_TRUE(backend.consume_batch({&record, 1}, soon()).status.ok());
+        }
+        if (mode <= 1) {
+            ASSERT_TRUE(backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
+        } else if (mode == 2) {
+            ASSERT_TRUE(backend.abort_segment(soon()).ok());
+        } else {
+            ASSERT_TRUE(backend.quiesce(soon()).ok());
+        }
+        EXPECT_EQ(owners(), 0U);
+    }
+}
+
+TEST_F(McapStorageTest, ActualCloseFailurePreventsSealAndPreservesConsumedFacts) {
+    unsigned closed = 0;
+    format::StorageBackend backend({}, [&] {
+        ++closed;
+        return EIO;
+    });
+    prepare(backend);
+    open_segment(backend, 410);
+    auto record = make_record();
+    ASSERT_TRUE(backend.consume_batch({&record, 1}, soon()).status.ok());
+    auto sealed = backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon());
+    ASSERT_FALSE(sealed.ok());
+    EXPECT_EQ(sealed.status().code(), StatusCode::Unavailable);
+    EXPECT_EQ(closed, 1U);
+    const auto facts = backend.output_facts().value();
+    EXPECT_EQ(facts.output_units, 1U);
+    EXPECT_EQ(facts.output_failures, 1U);
+    EXPECT_EQ(facts.first_failure_status, RODAQ_STATUS_UNAVAILABLE);
+    ASSERT_TRUE(backend.abort_segment(soon()).ok());
+    ASSERT_TRUE(backend.quiesce(soon()).ok());
+    EXPECT_EQ(closed, 1U);
+    // Valid format alone is insufficient to authorize a successful Seal.
+    mcap::McapReader reader;
+    ASSERT_TRUE(reader.open((root_ / "staging/410.mcap").string()).ok());
+    ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+    EXPECT_EQ(reader.statistics()->messageCount, 1U);
+}
+
+TEST_F(McapStorageTest, RejectedLateDescriptorDoesNotMaterializeSchemaOrChannel) {
+    format::StorageBackend reference;
+    prepare(reference);
+    open_segment(reference, 420);
+    auto record = make_record();
+    ASSERT_TRUE(reference.consume_batch({&record, 1}, soon()).status.ok());
+    ASSERT_TRUE(reference.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
+    const auto one_message = fs::file_size(root_ / "staging/420.mcap");
+    format::StorageBackend backend;
+    ASSERT_TRUE(backend.configure(R"({"format_version":"1.0"})").ok());
+    auto cfg = envelope();
+    cfg.max_segment_file_bytes = one_message + 64;
+    ASSERT_TRUE(backend.prepare(cfg, soon()).ok());
+    ASSERT_TRUE(backend.prepare_descriptor(make_descriptor(), soon()).ok());
+    open_segment(backend, 421);
+    ASSERT_TRUE(backend.consume_batch({&record, 1}, soon()).status.ok());
+    const auto before = fs::file_size(root_ / "staging/421.mcap");
+    auto late = make_descriptor(2, 2);
+    const std::string schema(512, 'x');
+    late.schema = {
+        reinterpret_cast<const std::uint8_t*>(schema.data()),
+        static_cast<std::uint32_t>(schema.size())};
+    ASSERT_TRUE(backend.prepare_descriptor(late, soon()).ok());
+    auto late_record = make_record(2, 2);
+    const auto result = backend.consume_batch({&late_record, 1}, soon());
+    ASSERT_TRUE(result.status.ok());
+    EXPECT_EQ(result.batch_result.consumed_prefix, 0U);
+    EXPECT_EQ(result.batch_result.progress, RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY);
+    EXPECT_EQ(fs::file_size(root_ / "staging/421.mcap"), before);
+    ASSERT_TRUE(backend.seal_segment(RODAQ_SEAL_REASON_ROTATION, soon()).ok());
+    EXPECT_EQ(fs::file_size(root_ / "staging/421.mcap"), one_message);
+    mcap::McapReader reader;
+    ASSERT_TRUE(reader.open((root_ / "staging/421.mcap").string()).ok());
+    ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+    EXPECT_EQ(reader.schemas().size(), 1U);
+    EXPECT_EQ(reader.channels().size(), 1U);
+    EXPECT_EQ(reader.statistics()->messageCount, 1U);
+}
+
+TEST_F(McapStorageTest, RealEnospcPreservesPrefixAndCannotReturnSealedOutput) {
+    if (std::getenv("RODAQ_D5_ENOSPC_CHILD") == nullptr) {
+        const auto executable = fs::read_symlink("/proc/self/exe").string();
+        const auto child = fork();
+        ASSERT_GE(child, 0);
+        if (child == 0) {
+            setenv("RODAQ_D5_ENOSPC_CHILD", "1", 1);
+            unsetenv("RODAQ_NATIVE_ARTIFACT_ROOT");
+            execlp(
+                "unshare", "unshare", "--user", "--map-root-user", "--mount", "--fork",
+                executable.c_str(),
+                "--gtest_filter=McapStorageTest."
+                "RealEnospcPreservesPrefixAndCannotReturnSealedOutput",
+                static_cast<char*>(nullptr));
+            _exit(127);
+        }
+        int status = 0;
+        ASSERT_EQ(waitpid(child, &status, 0), child);
+        ASSERT_TRUE(WIFEXITED(status));
+        EXPECT_EQ(WEXITSTATUS(status), 0);
+        return;
+    }
+    const auto staging = root_ / "staging";
+    ASSERT_EQ(mount("tmpfs", staging.c_str(), "tmpfs", 0, "size=1048576"), 0);
+    struct Unmount {
+        fs::path path;
+        ~Unmount() { umount2(path.c_str(), MNT_DETACH); }
+    } unmount{staging};
+    format::StorageBackend backend;
+    ASSERT_TRUE(backend.configure(R"({"format_version":"1.0"})").ok());
+    auto cfg = envelope();
+    cfg.max_record_bytes = 65536;
+    cfg.max_batch_bytes = 65536;
+    cfg.max_segment_input_bytes = 1048576;
+    cfg.max_segment_file_bytes = 1048576;
+    ASSERT_TRUE(backend.prepare(cfg, soon()).ok());
+    ASSERT_TRUE(backend.prepare_descriptor(make_descriptor(), soon()).ok());
+    open_segment(backend, 430);
+    auto first = make_record();
+    ASSERT_TRUE(backend.consume_batch({&first, 1}, soon()).status.ok());
+    const int filler = open((staging / "filler").c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    ASSERT_GE(filler, 0);
+    std::array<char, 4096> block{};
+    ssize_t written;
+    do {
+        written = write(filler, block.data(), block.size());
+    } while (written > 0);
+    const auto error = errno;
+    close(filler);
+    ASSERT_EQ(written, -1);
+    ASSERT_EQ(error, ENOSPC);
+    struct statvfs space {};
+    ASSERT_EQ(statvfs(staging.c_str(), &space), 0);
+    ASSERT_EQ(space.f_bavail, 0U);
+    const std::vector<std::uint8_t> payload(65536, 42);
+    auto second = make_record();
+    second.payload = {payload.data(), static_cast<std::uint32_t>(payload.size())};
+    const auto failed = backend.consume_batch({&second, 1}, soon());
+    ASSERT_FALSE(failed.status.ok());
+    EXPECT_TRUE(
+        failed.status.code() == StatusCode::DataLoss ||
+        failed.status.code() == StatusCode::ResourceExhausted);
+    EXPECT_EQ(failed.batch_result.consumed_prefix, 0U);
+    EXPECT_EQ(failed.batch_result.tail_state, RODAQ_STORAGE_TAIL_UNKNOWN);
+    EXPECT_EQ(backend.output_facts().value().output_units, 1U);
+    EXPECT_EQ(backend.output_facts().value().output_failures, 1U);
+    EXPECT_FALSE(backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
+    const auto physical = fs::file_size(staging / "430.mcap");
+    EXPECT_EQ(backend.segment_usage().value().file_bytes, physical);
+    ASSERT_TRUE(backend.abort_segment(soon()).ok());
+    ASSERT_TRUE(backend.quiesce(soon()).ok());
+    EXPECT_EQ(fs::file_size(staging / "430.mcap"), physical);
+}
+
+TEST_F(McapStorageTest, MultiSchemaMetadataAndLateChannelsRespectExactPhysicalEdges) {
+    for (const bool generic : {false, true}) {
+        const std::string config = generic ? R"({"format_version":"1.0","profile":"generic"})"
+                                           : R"({"format_version":"1.0","ros_distro":"humble"})";
+        auto second = make_descriptor(2, 2);
+        second.schema_name = {"std_msgs/msg/UInt32", 19};
+        second.schema = {reinterpret_cast<const std::uint8_t*>("uint32 data\n"), 12};
+        second.channel_name = {"/second", 7};
+        const std::array<storage::Record, 2> records{make_record(), make_record(2, 2, 2001)};
+        const auto initialize = [&](format::StorageBackend& backend, std::uint64_t hard) {
+            EXPECT_TRUE(backend.configure(config).ok());
+            auto limits = envelope();
+            limits.max_segment_file_bytes = hard;
+            EXPECT_TRUE(backend.prepare(limits, soon()).ok());
+            EXPECT_TRUE(backend.prepare_descriptor(make_descriptor(), soon()).ok());
+        };
+        format::StorageBackend reference;
+        initialize(reference, 100000);
+        const auto base = generic ? 500U : 600U;
+        open_segment(reference, base);
+        ASSERT_TRUE(reference.consume_batch({records.data(), 1}, soon()).status.ok());
+        ASSERT_TRUE(reference.prepare_descriptor(second, soon()).ok());
+        ASSERT_TRUE(reference.consume_batch({records.data() + 1, 1}, soon()).status.ok());
+        ASSERT_TRUE(reference.seal_segment(RODAQ_SEAL_REASON_STOP, soon()).ok());
+        const auto physical = fs::file_size(root_ / "staging" / (std::to_string(base) + ".mcap"));
+        for (const auto hard : {physical - 1, physical, physical + 1}) {
+            format::StorageBackend backend;
+            initialize(backend, hard);
+            const auto segment = base * 1000 + hard;
+            open_segment(backend, segment);
+            ASSERT_TRUE(backend.consume_batch({records.data(), 1}, soon()).status.ok());
+            ASSERT_TRUE(backend.prepare_descriptor(second, soon()).ok());
+            const auto outcome = backend.consume_batch({records.data() + 1, 1}, soon());
+            ASSERT_TRUE(outcome.status.ok());
+            EXPECT_EQ(outcome.batch_result.consumed_prefix, hard < physical ? 0U : 1U);
+            EXPECT_EQ(outcome.batch_result.progress, RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY);
+            const auto usage = backend.segment_usage().value();
+            ASSERT_LE(usage.file_bytes + usage.seal_reserve_bytes, hard);
+            auto sealed = backend.seal_segment(RODAQ_SEAL_REASON_ROTATION, soon());
+            ASSERT_TRUE(sealed.ok());
+            const auto file = root_ / "staging" / (std::to_string(segment) + ".mcap");
+            EXPECT_EQ(fs::file_size(file), usage.file_bytes + usage.seal_reserve_bytes);
+            mcap::McapReader reader;
+            ASSERT_TRUE(reader.open(file.string()).ok());
+            ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+            EXPECT_EQ(reader.schemas().size(), hard < physical ? 1U : 2U);
+            EXPECT_EQ(reader.channels().size(), hard < physical ? 1U : 2U);
+            EXPECT_EQ(reader.statistics()->messageCount, hard < physical ? 1U : 2U);
+        }
+    }
+}
+
+TEST_F(McapStorageTest, ZeroLengthMessageIsOutputAndDiffersFromEmptyClose) {
+    format::StorageBackend backend;
+    ASSERT_TRUE(backend.configure(R"({"format_version":"1.0","profile":"generic"})").ok());
+    ASSERT_TRUE(backend.prepare(envelope(), soon()).ok());
+    auto descriptor = make_descriptor();
+    descriptor.schema = {};
+    descriptor.schema_name = {};
+    descriptor.schema_encoding = {};
+    descriptor.message_encoding = {"raw", 3};
+    ASSERT_TRUE(backend.prepare_descriptor(descriptor, soon()).ok());
+    open_segment(backend, 700);
+    auto record = make_record();
+    record.payload = {};
+    auto result = backend.consume_batch({&record, 1}, soon());
+    ASSERT_TRUE(result.status.ok());
+    EXPECT_EQ(result.batch_result.consumed_prefix, 1U);
+    auto sealed = backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon());
+    ASSERT_TRUE(sealed.ok());
+    ASSERT_EQ(sealed.value().files.size(), 1U);
+    EXPECT_EQ(sealed.value().final_output.output_units, 1U);
+    mcap::McapReader reader;
+    ASSERT_TRUE(reader.open((root_ / "staging/700.mcap").string()).ok());
+    ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+    EXPECT_EQ(reader.statistics()->messageCount, 1U);
+    for (const auto& message : reader.readMessages()) {
+        EXPECT_EQ(message.message.dataSize, 0U);
+        EXPECT_EQ(message.channel->schemaId, 0U);
+    }
+}
+
+TEST_F(McapStorageTest, NativeWriteActualReturnRetainsOwnerAndConfirmsPrefixAfterDeadline) {
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto returned = entered.get_future();
+    const auto released = release.get_future().share();
+    bool block = false;
+    format::StorageBackend backend([&](int fd, const void* bytes, std::size_t size) -> ssize_t {
+        if (block) {
+            block = false;
+            entered.set_value();
+            released.wait();
+            // The actual file owner remains valid after the observer's deadline.
+            EXPECT_GE(fcntl(fd, F_GETFD), 0);
+        }
+        return ::write(fd, bytes, size);
+    });
+    prepare(backend);
+    open_segment(backend, 710);
+    auto record = make_record();
+    block = true;
+    auto native = std::async(std::launch::async, [&] {
+        return backend.consume_batch({&record, 1}, plugin::Deadline::after(50ms).value());
+    });
+    const auto entry = returned.wait_for(1s);
+    EXPECT_EQ(entry, std::future_status::ready);
+    if (entry == std::future_status::ready) {
+        EXPECT_EQ(native.wait_for(80ms), std::future_status::timeout);
+    }
+    release.set_value();
+    const auto result = native.get();
+    ASSERT_TRUE(result.status.ok());
+    EXPECT_EQ(result.batch_result.consumed_prefix, 1U);
+    EXPECT_EQ(result.batch_result.tail_state, RODAQ_STORAGE_TAIL_NONE);
+    auto sealed = backend.seal_segment(RODAQ_SEAL_REASON_STOP, soon());
+    ASSERT_TRUE(sealed.ok());
+    mcap::McapReader reader;
+    ASSERT_TRUE(reader.open((root_ / "staging/710.mcap").string()).ok());
+    ASSERT_TRUE(reader.readSummary(mcap::ReadSummaryMethod::NoFallbackScan).ok());
+    EXPECT_EQ(reader.statistics()->messageCount, 1U);
+    EXPECT_EQ(sealed.value().total_physical_bytes, fs::file_size(root_ / "staging/710.mcap"));
+}

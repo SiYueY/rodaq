@@ -6,6 +6,9 @@
 
 #include <nlohmann/json.hpp>
 #include <rclcpp/version.h>
+#if RCLCPP_VERSION_MAJOR >= 28
+#include <rclcpp/typesupport_helpers.hpp>
+#endif
 #include <rmw/rmw.h>
 
 #include <rodaq/canonical/validation.hpp>
@@ -130,6 +133,23 @@ Result<void> Backend::State::bind_stream(Stream& stream, Facts facts, plugin::De
         // under mutex, ensuring any error or exception cleans it up automatically.
         auto sub = subscribe(stream, *snapshot);
         snapshot->actual_request = project(sub->get_actual_qos().get_rmw_qos_profile());
+        const auto& actual = snapshot->actual_request;
+        if (actual.history != RODAQ_ROS2_QOS_HISTORY_KEEP_LAST || actual.depth == 0 ||
+            actual.depth > 1000000 ||
+            (actual.reliability != RODAQ_ROS2_QOS_RELIABILITY_RELIABLE &&
+             actual.reliability != RODAQ_ROS2_QOS_RELIABILITY_BEST_EFFORT) ||
+            (actual.durability != RODAQ_ROS2_QOS_DURABILITY_VOLATILE &&
+             actual.durability != RODAQ_ROS2_QOS_DURABILITY_TRANSIENT_LOCAL)) {
+            return Status(StatusCode::Unavailable, "Actual ROS 2 subscription QoS is unresolved");
+        }
+        snapshot->installed = {actual.reliability, actual.durability, actual.depth};
+#if RCLCPP_VERSION_MAJOR == 28
+        // Fast DDS publication timestamps use the system Unix epoch, independent
+        // of ROS simulated/header clocks. Other RMW clock semantics are absent
+        // until separately qualified; positive numbers alone are not evidence.
+        snapshot->source_epoch_eligible = std::string_view(rmw) == "rmw_fastrtps_cpp";
+#endif
+
 #if RCLCPP_VERSION_MAJOR == 16
         constexpr const char* distribution = "humble";
 #elif RCLCPP_VERSION_MAJOR == 28
@@ -141,7 +161,7 @@ Result<void> Backend::State::bind_stream(Stream& stream, Facts facts, plugin::De
         for (const auto& offer : snapshot->facts.offers) {
             offered.push_back(qos_json(offer));
         }
-        const nlohmann::json metadata_doc{
+        nlohmann::json metadata_doc{
             {"offered_qos_profiles", std::move(offered)},
             {"subscription",
              {{"ros_distribution", distribution},
@@ -150,6 +170,23 @@ Result<void> Backend::State::bind_stream(Stream& stream, Facts facts, plugin::De
               {"subscription_generation", std::uint64_t{1}},
               {"executor_kind", std::uint32_t{1}},
               {"executor_threads", static_cast<std::uint32_t>(actual_threads)}}}};
+#if RCLCPP_VERSION_MAJOR >= 28
+        const auto* support = rclcpp::get_message_typesupport_handle(
+            snapshot->facts.type, "rosidl_typesupport_cpp", *library.value());
+        if (support != nullptr && support->get_type_hash_func != nullptr) {
+            const auto* hash = support->get_type_hash_func(support);
+            if (hash != nullptr && hash->version == 1) {
+                constexpr char digits[] = "0123456789abcdef";
+                std::string value = "RIHS01_";
+                value.reserve(71);
+                for (const auto byte : hash->value) {
+                    value.push_back(digits[byte >> 4U]);
+                    value.push_back(digits[byte & 15U]);
+                }
+                metadata_doc["type_description_hash"] = std::move(value);
+            }
+        }
+#endif
         const std::string metadata_json = metadata_doc.dump();
 
         acquisition::Descriptor descriptor{};
@@ -242,13 +279,19 @@ void Backend::State::dispatch(
             return;
         }
         const auto& raw = message->get_rcl_serialized_message();
+        if (raw.buffer_length > std::numeric_limits<std::uint32_t>::max() ||
+            (raw.buffer_length != 0 && raw.buffer == nullptr)) {
+            report_event(RODAQ_ACQUISITION_EVENT_INVALID_PAYLOAD, stream.id, StatusCode::Ok, 1);
+            return;
+        }
         acquisition::RecordAttempt attempt{};
         attempt.header.struct_size = sizeof(attempt);
         attempt.stream_id = stream.id;
         attempt.descriptor_id = permit.snapshot->descriptor_id;
         attempt.payload = {raw.buffer, static_cast<std::uint32_t>(raw.buffer_length)};
 #if RCLCPP_VERSION_MAJOR >= 28
-        if (metadata != nullptr && metadata->source_timestamp > 0) {
+        if (permit.snapshot->source_epoch_eligible && metadata != nullptr &&
+            metadata->source_timestamp > 0) {
             attempt.source_publish_time = static_cast<std::uint64_t>(metadata->source_timestamp);
             attempt.has_source_publish_time = 1;
         }

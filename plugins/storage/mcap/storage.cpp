@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstring>
 #include <fcntl.h>
 #include <limits>
 #include <new>
@@ -30,6 +31,45 @@ bool add(std::uint64_t& target, std::uint64_t amount) noexcept {
     }
     target += amount;
     return true;
+}
+
+bool add_string(std::uint64_t& total, std::string_view value) noexcept {
+    return value.size() <= std::numeric_limits<std::uint32_t>::max() && add(total, 4) &&
+           add(total, value.size());
+}
+
+Result<std::uint64_t> schema_bytes(const mcap::Schema& schema) {
+    std::uint64_t bytes = 9 + 2 + 4;
+    if (!add_string(bytes, schema.name) || !add_string(bytes, schema.encoding) ||
+        schema.data.size() > std::numeric_limits<std::uint32_t>::max() ||
+        !add(bytes, schema.data.size())) {
+        return Status(StatusCode::ResourceExhausted, "MCAP Schema length overflow");
+    }
+    return bytes;
+}
+
+template <typename Map>
+Result<std::uint64_t> map_bytes(const Map& fields) {
+    std::uint64_t bytes = 0;
+    for (const auto& field : fields) {
+        if (!add_string(bytes, field.first) || !add_string(bytes, field.second)) {
+            return Status(StatusCode::ResourceExhausted, "MCAP map length overflow");
+        }
+    }
+    if (bytes > std::numeric_limits<std::uint32_t>::max()) {
+        return Status(StatusCode::ResourceExhausted, "MCAP map length overflow");
+    }
+    return bytes + 4;
+}
+
+Result<std::uint64_t> channel_bytes(const mcap::Channel& channel) {
+    std::uint64_t bytes = 9 + 2 + 2;
+    auto metadata = map_bytes(channel.metadata);
+    if (!metadata.ok() || !add_string(bytes, channel.topic) ||
+        !add_string(bytes, channel.messageEncoding) || !add(bytes, metadata.value())) {
+        return Status(StatusCode::ResourceExhausted, "MCAP Channel length overflow");
+    }
+    return bytes;
 }
 
 bool same_schema(const mcap::Schema& a, const mcap::Schema& b) {
@@ -66,8 +106,8 @@ bool StorageBackend::SchemaLess::operator()(const Descriptor* left, const Descri
            std::tie(right->schema.name, right->schema.encoding, right->schema.data);
 }
 
-StorageBackend::StorageBackend(CheckedSink::Write mcap_write)
-: mcap_write_(std::move(mcap_write)) {}
+StorageBackend::StorageBackend(CheckedSink::Write mcap_write, CheckedSink::EndFault end_fault)
+: mcap_write_(std::move(mcap_write)), end_fault_(std::move(end_fault)) {}
 
 StorageBackend::~StorageBackend() noexcept {
     if (writer_) {
@@ -107,7 +147,7 @@ Result<void> StorageBackend::prepare(
     if (auto ok = check_deadline(deadline); !ok.ok()) {
         return ok.status();
     }
-    if (config.max_descriptors_per_segment > kMaxDescriptors || config.max_segment_file_count < 1 ||
+    if (config.max_descriptors_per_segment > kMaxDescriptors || config.max_files < 1 ||
         config.max_relative_path_bytes < 25) {
         return Status(StatusCode::ResourceExhausted, {});
     }
@@ -121,7 +161,11 @@ Result<void> StorageBackend::prepare_descriptor(
     if (phase_ != Phase::Prepared && phase_ != Phase::Open && phase_ != Phase::Sealed) {
         return Status(StatusCode::InvalidState, {});
     }
-    if (input.schema.size > kMaxSchemaBytes || input.metadata.json.size > kMaxRos2MetadataBytes) {
+    if (input.schema.size > std::min<std::uint64_t>(kMaxSchemaBytes, limits_.max_schema_bytes) ||
+        input.metadata.json.size >
+            std::min(
+                kMaxRos2MetadataBytes,
+                static_cast<std::size_t>(limits_.max_descriptor_metadata_bytes))) {
         return Status(StatusCode::ResourceExhausted, {});
     }
     if (!storage::abi::valid_descriptor(&input)) {
@@ -144,9 +188,16 @@ Result<void> StorageBackend::prepare_descriptor(
     if (auto ok = check_deadline(deadline); !ok.ok()) {
         return ok.status();
     }
+    const auto stream = descriptors_.lower_bound({input.stream_id, 0});
+    if (stream != descriptors_.end() && stream->first.first == input.stream_id &&
+        stream->first.second != input.descriptor_id) {
+        return Status(StatusCode::Conflict, "MCAP Stream Descriptor is bound once per instance");
+    }
     const DescriptorKey key{input.stream_id, input.descriptor_id};
     auto existing = descriptors_.find(key);
-    if (existing == descriptors_.end() && descriptors_.size() == kMaxDescriptors) {
+    if (existing == descriptors_.end() &&
+        descriptors_.size() >=
+            std::min<std::uint32_t>(kMaxDescriptors, limits_.max_prepared_descriptors)) {
         return Status(StatusCode::ResourceExhausted, {});
     }
     Descriptor descriptor;
@@ -184,6 +235,12 @@ Result<void> StorageBackend::prepare_descriptor(
             return Status(
                 StatusCode::Conflict,
                 "Late descriptor ros_distribution conflicts with open MCAP segment ROS_DISTRO");
+        }
+        if (phase_ == Phase::Open && segment_ros_distro_ && !config_.ros_distro &&
+            (!ros2_meta.value().ros_distribution ||
+             *segment_ros_distro_ != *ros2_meta.value().ros_distribution)) {
+            return Status(
+                StatusCode::Conflict, "Late descriptor lacks the adopted ROS distribution");
         }
         descriptor.ros_distribution = std::move(ros2_meta.value().ros_distribution);
         descriptor.channel.metadata.emplace(
@@ -228,50 +285,24 @@ Result<void> StorageBackend::open_segment(
     if (auto ok = check_deadline(deadline); !ok.ok()) {
         return ok.status();
     }
-    // Once any file effect can happen, every exceptional/failed exit is a
-    // failed Segment until actual quiesce. No retry or ordinary Seal.
-    phase_ = Phase::Failed;
+    // A new admitted Segment owns fresh output facts, even if Open fails.
+    if (writer_) {
+        writer_->terminate();
+        writer_.reset();
+    }
+    mcap_.reset();
+    written_records_ = 0;
+    input_bytes_ = 0;
+    channel_count_ = 0;
+    schemas_.clear();
+    soft_cut_ = false;
+    failure_ = StatusCode::Ok;
     try {
-        if (writer_) {
-            writer_->terminate();
-            writer_.reset();
-        }
-        mcap_ = std::make_unique<CheckedSink>(limits_.max_segment_physical_bytes, mcap_write_);
-        writer_ = std::make_unique<mcap::McapWriter>();
         mcap_name_ = std::to_string(segment.segment_id) + ".mcap";
-        const auto directory_name = text(segment.staging_directory);
-        const int directory =
-            ::open(directory_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (directory < 0) {
-            fail(StatusCode::Unavailable);
-            return Status(failure_, {});
+        if (mcap_name_.size() > limits_.max_relative_path_bytes ||
+            mcap_name_.size() > limits_.max_total_path_bytes) {
+            return Status(StatusCode::ResourceExhausted, "MCAP path exceeds tree budget");
         }
-        auto opened = mcap_->open(directory, mcap_name_.c_str());
-        ::close(directory);
-        if (!opened.ok()) {
-            fail(opened.status().code());
-            return opened.status();
-        }
-        if (auto ok = check_deadline(deadline); !ok.ok()) {
-            fail(ok.status().code());
-            return ok.status();
-        }
-        const std::string header_profile =
-            config_.profile == McapProfile::Ros2 ? std::string(kRos2Profile) : std::string();
-        mcap::McapWriterOptions options{header_profile};
-        options.library = kLibrary;
-        options.noChunking = true;
-        options.noSummary = false;
-        options.noRepeatedSchemas = false;
-        options.noRepeatedChannels = false;
-        options.noStatistics = false;
-        options.noSummaryOffsets = false;
-        options.noSummaryCRC = false;
-        options.noMessageIndex = true;
-        options.noChunkCRC = true;
-        options.compression = mcap::Compression::None;
-        writer_->open(*mcap_, options);
-
         // Apply 7-cell ROS_DISTRO decision table (never fabricate or silently override):
         // - generic: never emit rosbag2/ROS_DISTRO
         // - ros2 + explicit ros_distro: emit configured ros_distro (conflicts rejected at prepare)
@@ -301,6 +332,79 @@ Result<void> StorageBackend::open_segment(
                 }
             }
         }
+        // U1 §9: Header + optional Metadata and their exact close reserve.
+        std::uint64_t initial_bytes = 8 + 9;
+        const auto profile =
+            config_.profile == McapProfile::Ros2 ? kRos2Profile : std::string_view{};
+        if (!add_string(initial_bytes, profile) || !add_string(initial_bytes, kLibrary)) {
+            return Status(StatusCode::ResourceExhausted, {});
+        }
+        seal_reserve_ = 13 + 55 + 29 + 8 + 26;
+        if (segment_ros_distro_) {
+            const auto metadata =
+                map_bytes(std::map<std::string, std::string>{{"ROS_DISTRO", *segment_ros_distro_}});
+            std::uint64_t data_bytes = 9;
+            std::uint64_t index_bytes = 9 + 8 + 8;
+            if (!metadata.ok() || !add_string(data_bytes, "rosbag2") ||
+                !add(data_bytes, metadata.value()) || !add_string(index_bytes, "rosbag2") ||
+                !add(initial_bytes, data_bytes) || !add(seal_reserve_, index_bytes) ||
+                !add(seal_reserve_, 26)) {
+                return Status(StatusCode::ResourceExhausted, {});
+            }
+        }
+        if (initial_bytes > limits_.max_segment_file_bytes ||
+            seal_reserve_ > limits_.max_segment_file_bytes - initial_bytes) {
+            return Status(StatusCode::ResourceExhausted, "MCAP open cannot reserve a legal close");
+        }
+    } catch (const std::bad_alloc&) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+    // Once any file effect can happen, every exceptional/failed exit is a
+    // failed Segment until actual quiesce. No retry or ordinary Seal.
+    phase_ = Phase::Failed;
+    try {
+        if (writer_) {
+            writer_->terminate();
+            writer_.reset();
+        }
+        mcap_ =
+            std::make_unique<CheckedSink>(limits_.max_segment_file_bytes, mcap_write_, end_fault_);
+        writer_ = std::make_unique<mcap::McapWriter>();
+        const auto directory_name = text(segment.staging_directory);
+        const int directory =
+            ::open(directory_name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (directory < 0) {
+            fail(StatusCode::Unavailable);
+            return Status(failure_, {});
+        }
+        auto opened = mcap_->open(directory, mcap_name_.c_str());
+        ::close(directory);
+        if (!opened.ok()) {
+            fail(opened.status().code());
+            return opened.status();
+        }
+        if (auto ok = check_deadline(deadline); !ok.ok()) {
+            fail(ok.status().code());
+            return ok.status();
+        }
+        const std::string header_profile =
+            config_.profile == McapProfile::Ros2 ? std::string(kRos2Profile) : std::string();
+        mcap::McapWriterOptions options{header_profile};
+        options.library = kLibrary;
+        options.noChunking = true;
+        options.enableDataCRC = true;
+        options.noMetadataIndex = false;
+        options.noSummary = false;
+        options.noRepeatedSchemas = false;
+        options.noRepeatedChannels = false;
+        options.noStatistics = false;
+        options.noSummaryOffsets = false;
+        options.noSummaryCRC = false;
+        options.noMessageIndex = true;
+        options.noChunkCRC = true;
+        options.compression = mcap::Compression::None;
+        writer_->open(*mcap_, options);
+
         if (segment_ros_distro_.has_value()) {
             mcap::Metadata metadata;
             metadata.name = "rosbag2";
@@ -319,6 +423,8 @@ Result<void> StorageBackend::open_segment(
         input_bytes_ = 0;
         channel_count_ = 0;
         schemas_.clear();
+        soft_cut_ = false;
+        failure_ = StatusCode::Ok;
         phase_ = Phase::Open;
         return {};
     } catch (const std::bad_alloc&) {
@@ -365,16 +471,41 @@ Result<void> StorageBackend::materialize(Descriptor& descriptor) {
     return {};
 }
 
-storage::WriteOutcome StorageBackend::write_batch(storage::Batch batch, plugin::Deadline deadline) {
+Result<StorageBackend::WriteBudget> StorageBackend::write_budget(
+    const Descriptor& descriptor, std::uint64_t payload_bytes) const {
+    WriteBudget budget{31, seal_reserve_};
+    if (!add(budget.delta, payload_bytes)) {
+        return Status(StatusCode::ResourceExhausted, {});
+    }
+    if (descriptor.segment != segment_id_) {
+        const auto channel = channel_bytes(descriptor.channel);
+        if (!channel.ok() || !add(budget.delta, channel.value()) ||
+            !add(budget.seal_reserve, channel.value()) || !add(budget.seal_reserve, 10) ||
+            (channel_count_ == 0 && !add(budget.seal_reserve, 26))) {
+            return Status(StatusCode::ResourceExhausted, {});
+        }
+        if (descriptor.has_schema && schemas_.find(&descriptor) == schemas_.end()) {
+            const auto schema = schema_bytes(descriptor.schema);
+            if (!schema.ok() || !add(budget.delta, schema.value()) ||
+                !add(budget.seal_reserve, schema.value()) ||
+                (schemas_.empty() && !add(budget.seal_reserve, 26))) {
+                return Status(StatusCode::ResourceExhausted, {});
+            }
+        }
+    }
+    return budget;
+}
+
+storage::ConsumeOutcome StorageBackend::consume_batch(
+    storage::Batch batch, plugin::Deadline deadline) {
     if (phase_ != Phase::Open) {
         return Status(StatusCode::InvalidState, {});
     }
-    if (batch.count > limits_.max_batch_records ||
-        batch.count > limits_.max_segment_records - written_records_) {
-        return Status(StatusCode::ResourceExhausted, {});
-    }
     if (!storage::abi::valid_batch(batch)) {
         return Status(StatusCode::InvalidArgument, {});
+    }
+    if (batch.count > limits_.max_batch_records) {
+        return Status(StatusCode::ResourceExhausted, {});
     }
     std::uint64_t bytes = 0;
     for (std::uint32_t i = 0; i < batch.count; ++i) {
@@ -384,51 +515,94 @@ storage::WriteOutcome StorageBackend::write_batch(storage::Batch batch, plugin::
             return Status(StatusCode::InvalidArgument, {});
         }
     }
-    if (bytes > limits_.max_batch_bytes || bytes > limits_.max_segment_input_bytes - input_bytes_) {
+    if (bytes > limits_.max_batch_bytes) {
         return Status(StatusCode::ResourceExhausted, {});
     }
     storage::BatchResult outcome{
-        {sizeof(storage::BatchResult)}, 0, RODAQ_STORAGE_TAIL_DEFINITELY_UNWRITTEN};
-    if (auto ok = check_deadline(deadline); !ok.ok()) {
-        return {ok.status(), outcome};
-    }
+        {sizeof(storage::BatchResult)},
+        0,
+        RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED,
+        RODAQ_STORAGE_PROGRESS_COMPLETE,
+        0};
+    const auto boundary = [&]() -> storage::ConsumeOutcome {
+        if (written_records_ == 0) {
+            return {
+                Status(StatusCode::ResourceExhausted, "MCAP record cannot fit empty segment"),
+                outcome};
+        }
+        outcome.progress = RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY;
+        return {Status{}, outcome};
+    };
+    std::uint64_t message_start = mcap_->confirmed_bytes();
     try {
         for (std::uint32_t i = 0; i < batch.count; ++i) {
+            message_start = mcap_->confirmed_bytes();
             if (auto ok = check_deadline(deadline); !ok.ok()) {
                 return {ok.status(), outcome};
             }
+            if (soft_cut_ && written_records_ != 0) {
+                return boundary();
+            }
             const auto& record = batch.records[i];
             auto& descriptor = descriptors_.at({record.stream_id, record.descriptor_id});
-            if (descriptor.segment == segment_id_ &&
-                descriptor.next_sequence == std::numeric_limits<std::uint32_t>::max()) {
-                return {Status(StatusCode::ResourceExhausted, "MCAP sequence limit"), outcome};
+            const auto budget = write_budget(descriptor, record.payload.size);
+            if (!budget.ok()) {
+                return {budget.status(), outcome};
             }
-            outcome.tail_state = RODAQ_STORAGE_TAIL_UNKNOWN;
+            const auto before = mcap_->confirmed_bytes();
+            const bool new_channel = descriptor.segment != segment_id_;
+            if (written_records_ >= limits_.max_segment_records ||
+                record.payload.size > limits_.max_segment_input_bytes - input_bytes_ ||
+                (new_channel && channel_count_ >= limits_.max_descriptors_per_segment) ||
+                (!new_channel &&
+                 descriptor.next_sequence == std::numeric_limits<std::uint32_t>::max()) ||
+                before > limits_.max_segment_file_bytes ||
+                budget.value().delta > limits_.max_segment_file_bytes - before ||
+                budget.value().seal_reserve >
+                    limits_.max_segment_file_bytes - before - budget.value().delta) {
+                return boundary();
+            }
+            message_start = before + budget.value().delta - 31 - record.payload.size;
             auto ready = materialize(descriptor);
             if (!ready.ok()) {
                 fail(ready.status().code());
                 return {ready.status(), outcome};
             }
-            const std::uint32_t sequence = ++descriptor.next_sequence;
+            seal_reserve_ = budget.value().seal_reserve;
             mcap::Message message;
             message.channelId = descriptor.channel_id;
-            message.sequence = sequence;
+            message.sequence = descriptor.next_sequence + 1;
             message.logTime = record.recording_time;
             message.publishTime =
-                record.has_publish_time != 0 ? record.publish_time : record.recording_time;
+                record.has_publish_time ? record.publish_time : record.recording_time;
             message.data = reinterpret_cast<const std::byte*>(record.payload.data);
             message.dataSize = record.payload.size;
             const auto written = writer_->write(message);
-            if (!written.ok() || mcap_->status() != StatusCode::Ok) {
+            if (!written.ok() || mcap_->status() != StatusCode::Ok ||
+                mcap_->confirmed_bytes() != before + budget.value().delta) {
                 fail(mcap_->status() != StatusCode::Ok ? mcap_->status() : StatusCode::DataLoss);
+                outcome.tail_state = mcap_->confirmed_bytes() > message_start
+                                         ? RODAQ_STORAGE_TAIL_UNKNOWN
+                                         : RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED;
                 return {Status(failure_, {}), outcome};
             }
+            ++descriptor.next_sequence;
             ++written_records_;
             input_bytes_ += record.payload.size;
-            ++outcome.confirmed_prefix;
-            outcome.tail_state = outcome.confirmed_prefix == batch.count
+            ++outcome.consumed_prefix;
+            outcome.tail_state = outcome.consumed_prefix == batch.count
                                      ? RODAQ_STORAGE_TAIL_NONE
-                                     : RODAQ_STORAGE_TAIL_DEFINITELY_UNWRITTEN;
+                                     : RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED;
+            if (soft_cut_ || written_records_ == limits_.max_segment_records ||
+                input_bytes_ == limits_.max_segment_input_bytes ||
+                descriptor.next_sequence == std::numeric_limits<std::uint32_t>::max() ||
+                limits_.max_segment_file_bytes - mcap_->confirmed_bytes() - seal_reserve_ < 31) {
+                outcome.progress = RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY;
+                return {Status{}, outcome};
+            }
+        }
+        if (soft_cut_) {
+            outcome.progress = RODAQ_STORAGE_PROGRESS_LEGAL_BOUNDARY;
         }
         return {Status{}, outcome};
     } catch (const std::bad_alloc&) {
@@ -436,43 +610,86 @@ storage::WriteOutcome StorageBackend::write_batch(storage::Batch batch, plugin::
     } catch (...) {
         fail(StatusCode::Internal);
     }
-    outcome.tail_state = RODAQ_STORAGE_TAIL_UNKNOWN;
+    outcome.tail_state = mcap_->confirmed_bytes() > message_start
+                             ? RODAQ_STORAGE_TAIL_UNKNOWN
+                             : RODAQ_STORAGE_TAIL_DEFINITELY_UNCONSUMED;
     return {Status(failure_, {}), outcome};
+}
+
+Result<void> StorageBackend::request_soft_cut() {
+    if (phase_ != Phase::Open) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    soft_cut_ = true;
+    return {};
+}
+
+Result<storage::OutputFacts> StorageBackend::output_facts() const {
+    if (phase_ == Phase::New || phase_ == Phase::Configured) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    storage::OutputFacts facts{};
+    facts.header.struct_size = sizeof(facts);
+    std::memcpy(facts.unit_name, "messages", 9);
+    facts.output_units = written_records_;
+    facts.output_failures = failure_ == StatusCode::Ok ? 0 : 1;
+    facts.first_failure_status = static_cast<rodaq_status_code_t>(failure_);
+    return facts;
 }
 
 Result<storage::SegmentUsage> StorageBackend::segment_usage() const {
     if (phase_ == Phase::New || phase_ == Phase::Configured) {
         return Status(StatusCode::InvalidState, {});
     }
-    storage::SegmentUsage usage{{sizeof(storage::SegmentUsage)}, 0, 0, 0};
+    storage::SegmentUsage usage{};
+    usage.header.struct_size = sizeof(usage);
     if (mcap_ && mcap_->file_created()) {
-        usage.physical_bytes = mcap_->confirmed_bytes();
+        usage.file_bytes = mcap_->confirmed_bytes();
         usage.file_count = 1;
+        usage.seal_reserve_bytes =
+            phase_ == Phase::Open || phase_ == Phase::Failed ? seal_reserve_ : 0;
     }
+    usage.seal_ready = phase_ == Phase::Open && failure_ == StatusCode::Ok;
+    usage.has_output_data = written_records_ != 0;
     return usage;
 }
 
-Result<storage::SegmentSealResult> StorageBackend::seal_segment(plugin::Deadline deadline) {
-    if (phase_ != Phase::Open || written_records_ == 0) {
+Result<storage::SegmentSealResult> StorageBackend::seal_segment(
+    storage::SealReason reason, plugin::Deadline deadline) {
+    if (phase_ != Phase::Open) {
         return Status(StatusCode::InvalidState, {});
+    }
+    if (!storage::abi::valid_seal_reason(reason)) {
+        return Status(StatusCode::InvalidArgument, {});
     }
     if (auto ok = check_deadline(deadline); !ok.ok()) {
         return ok.status();
     }
-    phase_ = Phase::Failed;
+    if (written_records_ == 0) {
+        writer_->terminate();
+        auto removed = mcap_->remove_file();
+        if (!removed.ok()) {
+            fail(removed.status().code());
+            return removed.status();
+        }
+        phase_ = Phase::Sealed;
+        seal_reserve_ = 0;
+        storage::SegmentSealResult empty;
+        empty.final_output = output_facts().value();
+        return empty;
+    }
     try {
+        const auto expected = mcap_->confirmed_bytes() + seal_reserve_;
         writer_->close();
-        if (mcap_->status() != StatusCode::Ok) {
-            fail(mcap_->status());
+        if (mcap_->status() != StatusCode::Ok || mcap_->confirmed_bytes() != expected) {
+            fail(mcap_->status() != StatusCode::Ok ? mcap_->status() : StatusCode::DataLoss);
             return Status(failure_, {});
         }
-        mcap_->end();
-        if (mcap_->status() != StatusCode::Ok) {
-            fail(mcap_->status());
-            return Status(failure_, {});
-        }
-        const auto bytes = mcap_->confirmed_bytes();
-        storage::SegmentSealResult sealed{{{mcap_name_, bytes}}, bytes};
+        storage::SegmentSealResult sealed;
+        sealed.files = {{mcap_name_, expected}};
+        sealed.total_physical_bytes = expected;
+        sealed.final_output = output_facts().value();
+        seal_reserve_ = 0;
         phase_ = Phase::Sealed;
         return sealed;
     } catch (const std::bad_alloc&) {
@@ -483,6 +700,28 @@ Result<storage::SegmentSealResult> StorageBackend::seal_segment(plugin::Deadline
     return Status(failure_, {});
 }
 
+Result<void> StorageBackend::abort_segment(plugin::Deadline deadline) {
+    if (phase_ == Phase::New || phase_ == Phase::Configured) {
+        return Status(StatusCode::InvalidState, {});
+    }
+    if (auto ok = check_deadline(deadline); !ok.ok()) {
+        return ok.status();
+    }
+    if (writer_) {
+        writer_->terminate();
+    }
+    if (mcap_) {
+        auto closed = mcap_->finish();
+        if (!closed.ok()) {
+            fail(closed.status().code());
+            return closed.status();
+        }
+    }
+    seal_reserve_ = 0;
+    phase_ = Phase::Sealed;
+    return {};
+}
+
 Result<void> StorageBackend::quiesce(plugin::Deadline deadline) {
     if (auto ok = check_deadline(deadline); !ok.ok()) {
         return ok.status();
@@ -491,7 +730,11 @@ Result<void> StorageBackend::quiesce(plugin::Deadline deadline) {
         writer_->terminate();
     }
     if (mcap_) {
-        mcap_->end();
+        auto closed = mcap_->finish();
+        if (!closed.ok()) {
+            fail(closed.status().code());
+            return closed.status();
+        }
     }
     phase_ = Phase::Stopped;
     return {};

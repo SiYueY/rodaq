@@ -8,8 +8,8 @@
 
 namespace rodaq::mcap_storage {
 
-CheckedSink::CheckedSink(std::uint64_t physical_limit, Write write)
-: physical_limit_(physical_limit), write_(std::move(write)) {
+CheckedSink::CheckedSink(std::uint64_t physical_limit, Write write, EndFault end_fault)
+: physical_limit_(physical_limit), write_(std::move(write)), end_fault_(std::move(end_fault)) {
     if (!write_) {
         write_ = [](int fd, const void* bytes, std::size_t count) {
             return ::write(fd, bytes, count);
@@ -17,7 +17,12 @@ CheckedSink::CheckedSink(std::uint64_t physical_limit, Write write)
     }
 }
 
-CheckedSink::~CheckedSink() noexcept { end(); }
+CheckedSink::~CheckedSink() noexcept {
+    end();
+    if (directory_ >= 0) {
+        ::close(directory_);
+    }
+}
 
 Result<void> CheckedSink::open(int directory, const char* name) {
     if (file_ >= 0 || logical_ != 0 || status_ != StatusCode::Ok) {
@@ -29,17 +34,78 @@ Result<void> CheckedSink::open(int directory, const char* name) {
         return Status(status_, {});
     }
     created_ = true;
+    directory_ = fcntl(directory, F_DUPFD_CLOEXEC, 0);
+    name_ = name;
+    if (directory_ < 0 || fstat(file_, &identity_) != 0 || !S_ISREG(identity_.st_mode) ||
+        identity_.st_nlink != 1) {
+        fail(StatusCode::Unavailable);
+        return Status(status_, {});
+    }
     return {};
 }
 
-void CheckedSink::end() {
-    if (file_ >= 0) {
-        // Linux close consumes the fd even on EINTR; never retry a reused fd.
-        const auto file = std::exchange(file_, -1);
-        if (::close(file) != 0) {
-            fail(StatusCode::Unavailable);
+void CheckedSink::end() { (void)finish(); }
+
+Result<void> CheckedSink::finish(bool keep_directory) {
+    const auto release_directory = [&] {
+        if (!keep_directory && directory_ >= 0) {
+            ::close(std::exchange(directory_, -1));
         }
+    };
+    if (file_ < 0) {
+        release_directory();
+        return {};
     }
+    struct stat actual {};
+    struct stat named {};
+    const bool valid = fstat(file_, &actual) == 0 && actual.st_size >= 0 &&
+                       static_cast<std::uint64_t>(actual.st_size) == confirmed_ &&
+                       directory_ >= 0 &&
+                       fstatat(directory_, name_.c_str(), &named, AT_SYMLINK_NOFOLLOW) == 0 &&
+                       S_ISREG(named.st_mode) && named.st_nlink == 1 &&
+                       named.st_dev == actual.st_dev && named.st_ino == actual.st_ino;
+    const auto file = std::exchange(file_, -1);
+    bool closed = ::close(file) == 0;
+    try {
+        if (end_fault_ && end_fault_() != 0) {
+            closed = false;
+        }
+    } catch (...) {
+        closed = false;
+    }
+    release_directory();
+    if (!valid || !closed) {
+        const auto error = !valid ? StatusCode::DataLoss : StatusCode::Unavailable;
+        fail(error);
+        return Status(error, {});
+    }
+    return {};
+}
+
+Result<void> CheckedSink::remove_file() {
+    auto removed = [&]() -> Result<void> {
+        auto closed = finish(true);
+        if (!closed.ok()) {
+            return closed.status();
+        }
+        if (!created_) {
+            return {};
+        }
+        struct stat actual {};
+        if (directory_ < 0 ||
+            fstatat(directory_, name_.c_str(), &actual, AT_SYMLINK_NOFOLLOW) != 0 ||
+            !S_ISREG(actual.st_mode) || actual.st_dev != identity_.st_dev ||
+            actual.st_ino != identity_.st_ino || actual.st_nlink != 1) {
+            return Status(StatusCode::DataLoss, {});
+        }
+        if (unlinkat(directory_, name_.c_str(), 0) != 0) {
+            return Status(StatusCode::Unavailable, {});
+        }
+        created_ = false;
+        return {};
+    }();
+    (void)finish();
+    return removed;
 }
 
 std::uint64_t CheckedSink::size() const { return logical_; }
