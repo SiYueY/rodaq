@@ -42,12 +42,15 @@
 build/
 Build/
 build-*/
+cmake-build-*/
 
 # CMake generated files
 CMakeFiles/
 CMakeCache.txt
 cmake_install.cmake
-Makefile
+CMakeUserPresets.json
+CTestTestfile.cmake
+_CPack_Packages/
 install_manifest.txt
 compile_commands.json
 
@@ -66,3 +69,13 @@ vcpkg_installed/
 # test output & cache
 Testing/
 .cache/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local editor and OS state
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
