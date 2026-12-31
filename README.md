@@ -10,6 +10,10 @@ RoDAQ（Robot Data Acquisition）面向机器人训练数据采集和驱动调�
 ```bash
 sudo apt-get update
 sudo apt-get install -y git cmake make gcc-11 g++-11 clang-14 clang-format-14 clang-tidy-14 util-linux
+# Ubuntu 24.04 将 Clang 14 的 TSan 运行库单独打包。22.04 随 Clang 安装。
+if [ "$(. /etc/os-release && echo "$VERSION_ID")" = "24.04" ]; then
+    sudo apt-get install -y libclang-rt-14-dev
+fi
 git clone --branch next https://github.com/SiYueY/rodaq.git
 cd rodaq
 bash tools/check_format.sh
