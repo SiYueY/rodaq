@@ -1,0 +1,26 @@
+{
+  "namespace": "Media-2.0",
+  "soname": "libmedia.so.2",
+  "roles": {
+    "Calculator": {
+      "slots": 6,
+      "methods": {
+        "add": "gint32 gint32 >gint64",
+        "sub": "gint32 gint32 >gint64",
+        "mul": "gint32 gint32 >gint64"
+      }
+    },
+    "DataProcessor": {
+      "slots": 6,
+      "methods": {"process": "Packet Output", "checksum": "Packet >gint64"}
+    },
+    "AsyncService": {
+      "slots": 6,
+      "methods": {"submit": "Request Packet", "square": "Request gint32"}
+    },
+    "EventSource": {
+      "slots": 6,
+      "methods": {"subscribe": "Stream guint32", "stop": "guint64", "limit": "guint32 >gint64"}
+    }
+  }
+}

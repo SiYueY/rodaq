@@ -1,0 +1,4 @@
+BasedOnStyle: InheritParentConfig
+IndentWidth: 2
+AccessModifierOffset: -2
+PointerAlignment: Middle

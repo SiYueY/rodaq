@@ -1,0 +1,29 @@
+{
+  "id": "com.example.demo.Flow",
+  "type": "DemoFlow",
+  "major": 1,
+  "index": 2,
+  "shared": false,
+  "slots": 6,
+  "errors": [
+    1,
+    9,
+    6,
+    2,
+    13,
+    15
+  ],
+  "versions": [
+    0
+  ],
+  "methods": [
+    [
+      "run",
+      0,
+      [
+        "DemoInput *"
+      ],
+      1
+    ]
+  ]
+}

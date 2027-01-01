@@ -21,18 +21,50 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          submodules: true
+          fetch-depth: 0
+      - name: Check previously approved interface prefixes
+        if: matrix.preset == 'dev' && github.event_name != 'workflow_dispatch'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ "$BASE" != 0000000000000000000000000000000000000000 ]]; then
+            python3 tests/plugin/compatibility/history.py "$BASE"
+          fi
+      - name: Verify dependency checkout
+        run: |
+          test "$(git rev-parse HEAD:third_party/libpeas)" = "$(git -C third_party/libpeas rev-parse HEAD)"
+          test -z "$(git -C third_party/libpeas status --porcelain)"
       - name: Install toolchain
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             cmake make gcc-11 g++-11 clang-14 clang-format-14 clang-tidy-14 \
-            libclang-rt-14-dev util-linux
+            libclang-rt-14-dev util-linux pkg-config libglib2.0-dev meson ninja-build \
+            python3-dev python-gi-dev python3-gi gobject-introspection libgirepository1.0-dev
+      - name: Prepare pinned libpeas
+        run: |
+          cmake -DPLUGIN_PREFIX="$RUNNER_TEMP/peas" -P cmake/plugin/Libpeas.cmake
+          echo "PKG_CONFIG_PATH=$RUNNER_TEMP/peas/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$RUNNER_TEMP/peas/lib" >> "$GITHUB_ENV"
+          echo "/usr/bin" >> "$GITHUB_PATH"
       - name: Check C and C++ formatting
         if: matrix.preset == 'dev'
-        run: bash tools/check_format.sh
+        run: |
+          for dir in src include tests tools; do
+            cmp examples/plugin/.clang-format "$dir/plugin/.clang-format"
+          done
+          bash tools/check_format.sh
       - name: Configure
         run: cmake --preset ${{ matrix.preset }}
       - name: Build
         run: cmake --build --preset ${{ matrix.preset }} --parallel 2
       - name: Test
         run: ctest --preset ${{ matrix.preset }}
+      - name: Exercise current minor versions independently of any historical baseline
+        if: matrix.preset == 'dev'
+        run: |
+          cmake --install build/dev --prefix "$RUNNER_TEMP/platform"
+          matrix=tests/plugin/compatibility/matrix.py
+          python3 "$matrix" capture "$RUNNER_TEMP/current" "$RUNNER_TEMP/platform"
+          python3 "$matrix" verify "$RUNNER_TEMP/current" "$RUNNER_TEMP/current"

@@ -1,0 +1,17 @@
+{
+  "namespace": "Analysis-1.0",
+  "soname": "libanalysis.so.1",
+  "roles": {
+    "Statistics": {
+      "slots": 10,
+      "methods": {
+        "identity": "gint32 >gint64",
+        "negative": "gint32 >gint64",
+        "increment": "gint32 >gint64",
+        "decrement": "gint32 >gint64",
+        "square": "gint32 >gint64",
+        "bounds": "Samples >gint64 >gint64"
+      }
+    }
+  }
+}

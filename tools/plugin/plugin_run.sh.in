@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+set -eu
+root="$(cd "$(dirname "$0")/.." && pwd)"
+prefixes=("$root")
+while [[ ${1:-} == --prefix ]]; do
+  prefixes+=("$(cd "$2" && pwd)")
+  shift 2
+done
+if [[ $# == 0 ]]; then
+  echo "Usage: plugin-run [--prefix PATH]... PROGRAM [ARGS]..." >&2
+  exit 2
+fi
+for prefix in "${prefixes[@]}"; do
+  lib="$prefix/@CMAKE_INSTALL_LIBDIR@"
+  if [[ -d "$lib/plugin/dependencies" ]]; then
+    export LD_LIBRARY_PATH="$lib/plugin/dependencies${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  fi
+  export LD_LIBRARY_PATH="$lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+  export GI_TYPELIB_PATH="$lib/girepository-1.0${GI_TYPELIB_PATH:+:$GI_TYPELIB_PATH}"
+  export PYTHONPATH="$prefix/@CMAKE_INSTALL_DATADIR@/plugin/python${PYTHONPATH:+:$PYTHONPATH}"
+  if [[ -d "$lib/plugin/loaders/python" ]]; then
+    export PEAS_PLUGIN_LOADERS_DIR="$lib/plugin/loaders"
+  fi
+done
+unset PYTHONHOME
+export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
+exec "$@"

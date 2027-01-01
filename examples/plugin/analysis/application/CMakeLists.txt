@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22)
+project(StatisticsApp LANGUAGES CXX)
+find_package(Analysis CONFIG REQUIRED)
+add_executable(analysis_example main.cpp)
+target_compile_features(analysis_example PRIVATE cxx_std_17)
+target_link_libraries(analysis_example PRIVATE Analysis::Services)
+install(TARGETS analysis_example)

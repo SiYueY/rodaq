@@ -1,0 +1,28 @@
+cmake_minimum_required(VERSION 3.22)
+if(NOT IS_ABSOLUTE "${PLUGIN_PREFIX}")
+  message(FATAL_ERROR "Set PLUGIN_PREFIX to an absolute dependency install directory")
+endif()
+option(PLUGIN_PYTHON "Build the libpeas Python loader" ON)
+find_program(MESON meson REQUIRED)
+get_filename_component(source "${CMAKE_CURRENT_LIST_DIR}/../../third_party/libpeas" ABSOLUTE)
+if(NOT EXISTS "${source}/meson.build")
+  message(FATAL_ERROR "Missing libpeas. Run git submodule update --init -- third_party/libpeas or use the complete source package.")
+endif()
+# A Meson build directory belongs to one toolchain and installation prefix.
+string(SHA256 key "${source};${PLUGIN_PREFIX};${PLUGIN_PYTHON};${CMAKE_HOST_SYSTEM_PROCESSOR};$ENV{CC};$ENV{CFLAGS};$ENV{PKG_CONFIG_PATH}")
+string(SUBSTRING "${key}" 0 16 key)
+set(work "${PLUGIN_PREFIX}/../peas-build-${key}")
+file(MAKE_DIRECTORY "${work}")
+set(loader false)
+if(PLUGIN_PYTHON)
+  set(loader true)
+endif()
+set(reconfigure)
+if(EXISTS "${work}/out/meson-private/coredata.dat")
+  set(reconfigure --reconfigure)
+endif()
+execute_process(COMMAND "${MESON}" setup ${reconfigure} out "${source}"
+  "--prefix=${PLUGIN_PREFIX}" --libdir=lib --buildtype=release --wrap-mode=nodownload
+  -Dpython3=${loader} -Dintrospection=false -Dgjs=false -Dlua51=false -Dvapi=false -Dgtk_doc=false
+  WORKING_DIRECTORY "${work}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${MESON}" install -C "${work}/out" COMMAND_ERROR_IS_FATAL ANY)

@@ -1,0 +1,7 @@
+"""Generated libpeas entry. The author module is never rewritten."""
+from plugin.registration import publish
+from @binding@ import contract
+from _@name@ import @P_CLASS@ as Author
+
+Extension = publish(__name__, Author, contract(@minor@))
+__all__ = ["Extension"]

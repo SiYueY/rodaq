@@ -1,7 +1,7 @@
 # RoDAQ
 
 RoDAQ（Robot Data Acquisition）面向机器人训练数据采集和驱动调试。
-`next` 当前提供 C11 与 C++17 开发环境和工具链测试。运行这些测试无需安装 ROS、MCAP 或 Web 依赖。
+`next` 提供 C11、C++17 工具链测试和[通用插件模块](examples/plugin/README.md)。运行这些测试无需安装 ROS、MCAP 或 Web 依赖。
 
 ## 在 Linux 上开始开发
 
@@ -17,7 +17,14 @@ fi
 git clone --branch next https://github.com/SiYueY/rodaq.git
 cd rodaq
 bash tools/check_format.sh
-cmake --preset dev
+# 仅检查工具链时用 cmake --preset dev -DBUILD_PLUGIN=OFF，跳过下面的依赖准备。
+git submodule update --init -- third_party/libpeas
+# 22.04 需先按插件指南准备独立 GLib 2.74+ 前缀。
+sudo apt-get install -y pkg-config libglib2.0-dev meson ninja-build python3-dev python-gi-dev python3-gi gobject-introspection libgirepository1.0-dev
+cmake -DPLUGIN_PREFIX="$PWD/build/peas" -P cmake/plugin/Libpeas.cmake
+export PKG_CONFIG_PATH="$PWD/build/peas/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export LD_LIBRARY_PATH="$PWD/build/peas/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+cmake --preset dev -DBUILD_PLUGIN=ON -DCMAKE_INSTALL_LIBDIR=lib
 cmake --build --preset dev --parallel 2
 ctest --preset dev
 ```

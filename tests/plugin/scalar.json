@@ -1,0 +1,5 @@
+{
+  "namespace": "Scalar-1.0",
+  "soname": "libscalar.so.1",
+  "roles": {"Scale": {"slots": 6, "methods": {"apply": "gint32 >gint64"}}}
+}

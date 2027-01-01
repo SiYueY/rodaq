@@ -1,0 +1,13 @@
+{
+  "namespace": "Text-1.0",
+  "soname": "libtext.so.1",
+  "roles": {
+    "Formatter": {
+      "slots": 2,
+      "methods": {
+        "upper": {"return": "utf8", "arguments": ["utf8"]},
+        "lower": {"return": "utf8", "arguments": ["utf8"]}
+      }
+    }
+  }
+}

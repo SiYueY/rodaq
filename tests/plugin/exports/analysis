@@ -1,0 +1,8 @@
+analysis_samples_at
+analysis_samples_count
+analysis_samples_get_type
+analysis_samples_new
+analysis_samples_release
+analysis_statistics_descriptor
+analysis_statistics_get_type
+analysis_statistics_query

@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+project(CrossPackage LANGUAGES C)
+find_package(Demo CONFIG REQUIRED)
+find_package(Scalar CONFIG REQUIRED)
+add_executable(cross_package main.c)
+target_compile_features(cross_package PRIVATE c_std_11)
+target_link_libraries(cross_package PRIVATE Demo::Services Scalar::Services)
+install(TARGETS cross_package)

@@ -1,0 +1,44 @@
+"""Typed adapters for @id@."""
+import gi
+
+gi.require_version("@Package@", "@major@.0")
+from gi.repository import @Package@
+
+@PY_SUPPORT@
+_METHODS = @PY_METHODS@
+
+
+def _adapter(name, outputs):
+    def dispatch(self, *inputs):
+        try:
+            result = getattr(self._implementation, name)(*(convert(x) for x in inputs))
+            if not outputs:
+                return 0 if result is None else @INVALID@
+            values = (result,) if outputs == 1 else result
+            if (not isinstance(values, tuple) or len(values) != outputs
+                    or any(type(v) is not int or not -(2**63) <= v < 2**63 for v in values)):
+                return (@RANGE@,) + (0,) * outputs
+            return (0, *values)
+        except BaseException as error:
+            try:
+                code = translate_error(error)
+            except BaseException:
+                code = @EXCEPTION@
+            if type(code) is not int or not @FIRST@ <= code <= @LAST@:
+                code = @EXCEPTION@
+            return (code,) + (0,) * outputs if outputs else code
+    dispatch.__name__ = "do_" + name
+    return dispatch
+
+
+def contract(minor):
+    if minor not in (@VERSIONS@,):
+        raise ValueError("Unsupported contract")
+    interface = @Package@.@Role@
+    visible = {method.get_name() for method in interface.__info__.get_vfuncs()}
+    required = {name: arity for name, (since, arity, _) in _METHODS.items() if since <= minor}
+    if not required.keys() <= visible:
+        raise TypeError(f"Missing GI methods: {required.keys() - visible}")
+    return interface, minor, required, {
+        name: _adapter(name, _METHODS[name][2]) for name in required
+    }

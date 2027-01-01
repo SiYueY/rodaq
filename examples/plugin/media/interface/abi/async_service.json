@@ -1,0 +1,41 @@
+{
+  "id": "com.example.media.AsyncService",
+  "type": "MediaAsyncService",
+  "major": 2,
+  "index": 3,
+  "shared": false,
+  "slots": 6,
+  "errors": [
+    11,
+    10,
+    15,
+    14,
+    13,
+    16
+  ],
+  "versions": [
+    0,
+    1,
+    2
+  ],
+  "methods": [
+    [
+      "submit",
+      0,
+      [
+        "MediaRequest *",
+        "MediaPacket *"
+      ],
+      0
+    ],
+    [
+      "square",
+      1,
+      [
+        "MediaRequest *",
+        "int32_t"
+      ],
+      0
+    ]
+  ]
+}

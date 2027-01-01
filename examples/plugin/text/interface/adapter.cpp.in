@@ -1,0 +1,35 @@
+#include <cpp_adapter.hpp>
+#include <string>
+#include <text/formatter.h>
+#include "@header@"
+
+namespace {
+using Author = @P_CLASS@;
+
+template <auto Method>
+int32_t invoke(void * data, const char * input, char ** output) noexcept {
+  try {
+    const std::string result = (static_cast<Author *>(data)->*Method)(input);
+    if (result.find('\0') != std::string::npos) {
+      return PLUGIN_FAILED;
+    }
+    *output = text_copy(result.c_str());
+    return PLUGIN_OK;
+  } catch (...) {
+    return PLUGIN_EXCEPTION;
+  }
+}
+}  // namespace
+
+extern "C" {
+const text_formatter_ops_t text_formatter_operations = {
+    invoke<&Author::upper>,
+#if @minor@
+    invoke<&Author::lower>
+#else
+    nullptr
+#endif
+};
+void * text_create() { return plugin::construct<Author>(); }
+void text_destroy(void * data) { plugin::destroy<Author>(data); }
+}

@@ -1,0 +1,12 @@
+@PACKAGE_INIT@
+if(NOT TARGET Plugin::Plugin)
+  include("${CMAKE_CURRENT_LIST_DIR}/PluginTargets.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/PluginTools.cmake" OPTIONAL)
+  set_target_properties(Plugin::Plugin PROPERTIES
+    PLUGIN_PYTHON "@PLUGIN_PYTHON@"
+    PLUGIN_TOOLS "@PACKAGE_resources@/tools"
+    PLUGIN_TEMPLATES "@PACKAGE_resources@/cmake/templates"
+    PLUGIN_MODULE_MAP "@PACKAGE_objects@/plugin_module.map")
+  include("${CMAKE_CURRENT_LIST_DIR}/PluginBuild.cmake")
+  include("${CMAKE_CURRENT_LIST_DIR}/PluginInterface.cmake")
+endif()

@@ -1,0 +1,15 @@
+#include <cpp_adapter.hpp>
+#include <@package@/@role@_plugin.h>
+@VIEWS@
+#include "@header@"
+
+namespace {
+using Implementation = @P_CLASS@;
+@ADAPTERS@
+}  // namespace
+
+extern "C" {
+const @prefix@_ops_t @prefix@_operations = { @METHODS@ };
+void *@prefix@_create() { return plugin::construct<Implementation>(); }
+void @prefix@_destroy(void *data) { plugin::destroy<Implementation>(data); }
+}

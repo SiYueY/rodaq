@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22)
+project(ScalarCpp LANGUAGES CXX)
+find_package(Scalar CONFIG REQUIRED)
+plugin_add_library(scalar_cpp INTERFACE Scalar::Scale CLASS Twice HEADER twice.hpp)
+target_sources(scalar_cpp PRIVATE twice.cpp)

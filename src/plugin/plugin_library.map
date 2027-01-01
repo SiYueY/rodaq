@@ -1,0 +1,20 @@
+{
+ global:
+  plugin_manager_create;
+  plugin_manager_destroy;
+  plugin_register_interface;
+  plugin_visit;
+  plugin_rescan;
+  plugin_activate;
+  plugin_deactivate;
+  plugin_acquire;
+  plugin_release;
+  plugin_is_drained;
+  plugin_last_error;
+  plugin_context_push;
+  plugin_context_pop;
+  plugin_context_iteration;
+  plugin_register_extension;
+  plugin_get_instance_data;
+ local: *;
+};

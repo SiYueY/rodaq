@@ -1,0 +1,10 @@
+[Plugin]
+Module=@name@
+Name=@display@
+Version=@P_VERSION@
+@loader@
+X-Platform=1
+X-Contract=@id@
+X-Major=@major@
+X-Minor=@minor@
+@dependencies@

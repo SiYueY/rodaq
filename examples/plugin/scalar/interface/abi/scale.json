@@ -1,0 +1,29 @@
+{
+  "id": "com.example.scalar.Scale",
+  "type": "ScalarScale",
+  "major": 1,
+  "index": 1,
+  "shared": false,
+  "slots": 6,
+  "errors": [
+    1,
+    9,
+    6,
+    2,
+    13,
+    15
+  ],
+  "versions": [
+    0
+  ],
+  "methods": [
+    [
+      "apply",
+      0,
+      [
+        "int32_t"
+      ],
+      1
+    ]
+  ]
+}

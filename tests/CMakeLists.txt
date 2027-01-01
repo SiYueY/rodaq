@@ -13,3 +13,7 @@ endif()
 
 add_test(NAME toolchain.c11_cpp17 COMMAND ${test_launcher} $<TARGET_FILE:rodaq_toolchain_test>)
 set_tests_properties(toolchain.c11_cpp17 PROPERTIES TIMEOUT 10)
+
+if(TARGET plugin)
+    add_subdirectory(plugin)
+endif()

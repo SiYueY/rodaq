@@ -1,0 +1,18 @@
+#include <plugin/plugin_registration.h>
+#include <@package@/@role@_plugin.h>
+#include "@role@_interface.h"
+
+@REVERSE@
+static void install(void *vtable, void *context) {
+  (void)context;
+  @Type@Interface *table = vtable;
+@INSTALL@
+}
+
+void plugin_attach(void *module) {
+  if (@MISSING@) {
+    return;
+  }
+  plugin_register_extension(module, @prefix@_get_type(), install,
+                            @prefix@_create, @prefix@_destroy, PLUGIN_TARGET_MINOR);
+}

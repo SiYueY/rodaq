@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22)
+project(MediaExample LANGUAGES CXX)
+find_package(Media CONFIG REQUIRED)
+add_executable(media_example main.cpp)
+target_compile_features(media_example PRIVATE cxx_std_17)
+target_link_libraries(media_example PRIVATE Media::Services)
+install(TARGETS media_example)

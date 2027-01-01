@@ -1,0 +1,48 @@
+{
+  "id": "com.example.media.EventSource",
+  "type": "MediaEventSource",
+  "major": 2,
+  "index": 4,
+  "shared": false,
+  "slots": 6,
+  "errors": [
+    11,
+    10,
+    15,
+    14,
+    13,
+    16
+  ],
+  "versions": [
+    0,
+    1,
+    2
+  ],
+  "methods": [
+    [
+      "subscribe",
+      0,
+      [
+        "MediaStream *",
+        "uint32_t"
+      ],
+      0
+    ],
+    [
+      "stop",
+      0,
+      [
+        "uint64_t"
+      ],
+      0
+    ],
+    [
+      "limit",
+      1,
+      [
+        "uint32_t"
+      ],
+      1
+    ]
+  ]
+}

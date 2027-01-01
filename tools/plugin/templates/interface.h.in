@@ -1,0 +1,15 @@
+#ifndef @UPPER@_INTERFACE_H_
+#define @UPPER@_INTERFACE_H_
+#include <glib-object.h>
+#include <@package@/visibility.h>
+@OBJECT_HEADER@
+G_BEGIN_DECLS
+#define @PACKAGE_UPPER@_TYPE_@ROLE_UPPER@ (@prefix@_get_type())
+@PACKAGE_UPPER@_PUBLIC G_DECLARE_INTERFACE(@Type@, @prefix@, @PACKAGE_UPPER@, @ROLE_UPPER@, GObject)
+struct _@Type@Interface {
+  GTypeInterface parent;
+@SLOTS@
+@RESERVED@
+};
+G_END_DECLS
+#endif

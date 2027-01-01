@@ -1,0 +1,6 @@
+cmake_minimum_required(VERSION 3.22)
+project(AnalysisPlugins LANGUAGES C CXX)
+find_package(Analysis CONFIG REQUIRED)
+plugin_add_library(stats_c INTERFACE Analysis::Statistics LANGUAGE C SOURCES stats.c STATELESS)
+plugin_add_library(stats_cpp INTERFACE Analysis::Statistics CLASS Statistics HEADER stats.hpp)
+plugin_add_library(stats_python INTERFACE Analysis::Statistics LANGUAGE PYTHON CLASS Statistics SOURCE stats.py)

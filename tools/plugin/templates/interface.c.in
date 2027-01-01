@@ -1,0 +1,53 @@
+#include "@role@_interface.h"
+#include <@package@/@role@_contract.h>
+@PREPARE_HEADER@
+#include <string.h>
+
+G_DEFINE_INTERFACE(@Type@, @prefix@, G_TYPE_OBJECT)
+static void @prefix@_default_init(@Type@Interface *table) { (void)table; }
+
+static uintptr_t interface_type(void) { return @prefix@_get_type(); }
+
+// Both the descriptor and query accept only explicitly published versions.
+static int version_index(uint32_t minor) {
+  static const uint32_t versions[] = { @VERSIONS@ };
+  for (size_t i = 0; i < sizeof(versions) / sizeof(versions[0]); ++i) {
+    if (versions[i] == minor) {
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+static int32_t validate(void *object, uint32_t minor) {
+  if (!object || !@PACKAGE_UPPER@_IS_@ROLE_UPPER@(object) || version_index(minor) < 0) {
+    return 0;
+  }
+  @Type@Interface *table = @UPPER@_GET_IFACE(object);
+  return @VALIDATE@;
+}
+
+const plugin_interface_t *@prefix@_descriptor(void) {
+  static const plugin_interface_t descriptor = {
+    sizeof(plugin_interface_t), @major@, @minor@, @shared@, "@id@", interface_type, validate
+  };
+  return &descriptor;
+}
+
+@FORWARDS@
+
+int32_t @prefix@_query(uint32_t major, uint32_t minor, uint32_t index,
+                      uint32_t bytes, const void **out) {
+  static const @prefix@_ops_t methods = { @FUNCTIONS@ };
+  static const uint32_t sizes[] = { @SIZES@ };
+  if (!out) {
+    return @INVALID@;
+  }
+  *out = NULL;
+  const int i = version_index(minor);
+  if (major != @major@ || i < 0 || index != @index@ || sizes[i] != bytes) {
+    return @ABI@;
+  }
+  *out = &methods;
+  return 0;
+}

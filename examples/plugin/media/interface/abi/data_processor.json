@@ -1,0 +1,40 @@
+{
+  "id": "com.example.media.DataProcessor",
+  "type": "MediaDataProcessor",
+  "major": 2,
+  "index": 2,
+  "shared": false,
+  "slots": 6,
+  "errors": [
+    11,
+    10,
+    15,
+    14,
+    13,
+    16
+  ],
+  "versions": [
+    0,
+    1,
+    2
+  ],
+  "methods": [
+    [
+      "process",
+      0,
+      [
+        "MediaPacket *",
+        "MediaOutput *"
+      ],
+      0
+    ],
+    [
+      "checksum",
+      1,
+      [
+        "MediaPacket *"
+      ],
+      1
+    ]
+  ]
+}

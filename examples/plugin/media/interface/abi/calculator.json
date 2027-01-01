@@ -1,0 +1,50 @@
+{
+  "id": "com.example.media.Calculator",
+  "type": "MediaCalculator",
+  "major": 2,
+  "index": 1,
+  "shared": true,
+  "slots": 6,
+  "errors": [
+    11,
+    10,
+    15,
+    14,
+    13,
+    16
+  ],
+  "versions": [
+    0,
+    1,
+    2
+  ],
+  "methods": [
+    [
+      "add",
+      0,
+      [
+        "int32_t",
+        "int32_t"
+      ],
+      1
+    ],
+    [
+      "sub",
+      1,
+      [
+        "int32_t",
+        "int32_t"
+      ],
+      1
+    ],
+    [
+      "mul",
+      2,
+      [
+        "int32_t",
+        "int32_t"
+      ],
+      1
+    ]
+  ]
+}

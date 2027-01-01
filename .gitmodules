@@ -1,0 +1,3 @@
+[submodule "third_party/libpeas"]
+	path = third_party/libpeas
+	url = https://gitlab.gnome.org/GNOME/libpeas.git

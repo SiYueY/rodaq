@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.22)
+project(TextApp LANGUAGES CXX)
+find_package(Text CONFIG REQUIRED)
+add_executable(text_example main.cpp)
+target_compile_features(text_example PRIVATE cxx_std_17)
+target_link_libraries(text_example PRIVATE Text::Services)
+install(TARGETS text_example)
